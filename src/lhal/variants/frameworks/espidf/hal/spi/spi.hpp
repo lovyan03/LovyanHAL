@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: MIT
+#ifndef LHAL_VARIANTS_FRAMEWORKS_ESPIDF_HAL_SPI_SPI_HPP
+#define LHAL_VARIANTS_FRAMEWORKS_ESPIDF_HAL_SPI_SPI_HPP
+
+#include "../../detail/espidf_version.hpp"
+#include "../../../../../hal/v2/bus/bus.hpp"
+#include "../../../../../hal/v2/bus/hal_backend.hpp"
+#include "../../../../../hal/v2/bus/portable_factory.hpp"
+#include "../../../../../hal/v2/memory/allocator.hpp"
+#include "../../../../../hal/v2/spi/spi.hpp"
+
+namespace lhal::v2::spi::detail_espidf_spi {
+
+// Primitive-only mapping seam kept outside the ESP_PLATFORM guard so native
+// tests can fix the controller/host boundary without faking the ESP-IDF driver.
+constexpr bool hostOrdinalForController(int8_t controller, uint8_t controller_count, int first_host, int& host)
+{
+    if (controller < 0 || static_cast<uint8_t>(controller) >= controller_count) {
+        return false;
+    }
+    host = first_host + controller;
+    return true;
+}
+
+constexpr bool controllerForHostOrdinal(int host, uint8_t controller_count, int first_host, int8_t& controller)
+{
+    const int index = host - first_host;
+    if (index < 0 || index >= static_cast<int>(controller_count)) {
+        return false;
+    }
+    controller = static_cast<int8_t>(index);
+    return true;
+}
+
+constexpr bool slaveHostOrdinal(int8_t controller, uint8_t controller_count, int first_host, int& host)
+{
+    if (controller == -1) {
+        if (controller_count == 0) {
+            return false;
+        }
+        host = first_host;
+        return true;
+    }
+    return hostOrdinalForController(controller, controller_count, first_host, host);
+}
+
+struct ReleaseDriverResult {
+    error::error_t error;
+    bool bus_released;
+};
+
+template <typename RemoveDevice, typename FreeBus>
+ReleaseDriverResult releaseDriver(bool owns_bus, bool bus_free_releases_on_error, RemoveDevice remove_device,
+                                  FreeBus free_bus)
+{
+    auto err = remove_device();
+    if (error::isError(err)) {
+        return {err, false};
+    }
+    if (owns_bus) {
+        err = free_bus();
+        if (error::isError(err)) {
+            if (!bus_free_releases_on_error) {
+                return {err, false};
+            }
+            // Arduino-core 2.x's embedded ESP-IDF 4.4 frees the bus even when
+            // a registered destroy callback fails. Report completion so the
+            // facade does not retain an already-freed backend.
+            return {error::error_t::OK, true};
+        }
+    }
+    return {error::error_t::OK, owns_bus};
+}
+
+}  // namespace lhal::v2::spi::detail_espidf_spi
+
+#if defined(ESP_PLATFORM) && LHAL_ESPIDF_SPI_HAS_MASTER
+
+#include "chunk_pump.hpp"
+
+#include <cstddef>
+#include <driver/spi_master.h>
+#include <freertos/FreeRTOS.h>
+
+namespace lhal::v2::spi {
+
+// Silicon budget for general-purpose SPI on this SoC. SOC_SPI_PERIPH_NUM counts
+// every SPI peripheral including SPI1 (the flash/PSRAM controller), which is not
+// a general-purpose host, so the pool budget excludes it (classic ESP32:
+// SOC_SPI_PERIPH_NUM = 3 -> SPI2 + SPI3 = 2). When the headers do not expose the
+// macro a conservative 2 is used.
+inline uint8_t hardwareControllerCountForSPI(void)
+{
+#if defined(SOC_SPI_PERIPH_NUM)
+    return SOC_SPI_PERIPH_NUM > 1 ? static_cast<uint8_t>(SOC_SPI_PERIPH_NUM - 1) : 1;
+#else
+    return 2;
+#endif
+}
+
+namespace detail_espidf_spi {
+
+inline bool hostForController(int8_t controller, ::spi_host_device_t& host)
+{
+    int ordinal = 0;
+    if (!hostOrdinalForController(controller, hardwareControllerCountForSPI(), static_cast<int>(SPI2_HOST), ordinal)) {
+        return false;
+    }
+    host = static_cast<::spi_host_device_t>(ordinal);
+    return true;
+}
+
+inline bool controllerForHost(::spi_host_device_t host, int8_t& controller)
+{
+    return controllerForHostOrdinal(static_cast<int>(host), hardwareControllerCountForSPI(),
+                                    static_cast<int>(SPI2_HOST), controller);
+}
+
+inline bool hostForSlaveController(int8_t controller, ::spi_host_device_t& host)
+{
+    int ordinal = 0;
+    if (!slaveHostOrdinal(controller, hardwareControllerCountForSPI(), static_cast<int>(SPI2_HOST), ordinal)) {
+        return false;
+    }
+    host = static_cast<::spi_host_device_t>(ordinal);
+    return true;
+}
+
+}  // namespace detail_espidf_spi
+
+// ESP-IDF SPI master bus. CS and D/C are managed by LHAL so the shared
+// MasterAccessor transaction semantics match the Arduino and software
+// variants. Driver-generation differences stay behind detail/espidf_version.hpp
+// and backend includes.
+class Bus_espidf : public spi::IBus {
+public:
+    ~Bus_espidf() override;
+
+    result_t<void> init(const IBusConfig& config);
+    result_t<void> close(void)
+    {
+        return bus::IBus::close();
+    }
+
+    // This backend drives a dedicated ESP-IDF SPI host. The controller
+    // pool assigns the host through the provider-private init helper; the
+    // query API reports it as a zero-based controller index so the resolver's
+    // incumbency check and a holder watching for a downgrade both see the live
+    // state. The index axis is the generic-host axis (SPI2_HOST -> 0,
+    // SPI3_HOST -> 1), excluding SPI1 (flash), to match the budget reported by
+    // hardwareControllerCountForSPI().
+    types::backend_kind_t backendKind(void) const override
+    {
+        return types::backend_kind_t::Hardware;
+    }
+    const char* backendName(void) const override
+    {
+        return "espidf";
+    }
+    int8_t controllerId(void) const override
+    {
+        int8_t controller = -1;
+        return detail_espidf_spi::controllerForHost(_host, controller) ? controller : -1;
+    }
+    uint32_t maxFrequency(void) const override
+    {
+        // ESP32-family SPI master peripheral ceiling (80 MHz). Declares the
+        // capability so a holder can notice a drop after a downgrade to
+        // software, without depending on a SoC-specific macro.
+        return 80000000u;
+    }
+    bus::BusCapabilities capabilities(void) const override
+    {
+        const bool has_mosi = _config.pin_mosi >= 0;
+        const bool has_miso = _config.pin_miso >= 0;
+        return bus::detail::BusCapabilitiesBuilder{bus::IBus::capabilities()}
+            .enable(bus::BusFeature::MasterTransfer)
+            .enable(bus::BusFeature::Transmit, has_mosi)
+            .enable(bus::BusFeature::Receive, has_miso || has_mosi)
+            .enable(bus::BusFeature::FullDuplex, has_mosi && has_miso)
+            // A MOSI-shared receive is chosen per device (DataPath::HalfDuplexSharedMosi),
+            // so a bus that also wires MISO still offers it.
+            .enable(bus::BusFeature::MosiSharedRx, has_mosi)
+            .build();
+    }
+
+    ::spi_host_device_t nativeHost() const
+    {
+        return _host;
+    }
+    ::spi_device_handle_t nativeDevice() const
+    {
+        return _device;
+    }
+
+protected:
+    bool supportsDeferredTx() const override
+    {
+        return _config.pin_mosi >= 0;
+    }
+
+    bus::CloseOutcome closeBackend(void) override
+    {
+        return teardownBackend();
+    }
+    result_t<void> beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
+    result_t<void> endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+    result_t<void> transferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
+                                   const spi::TransferDesc& desc, data::Source* src, size_t tx_len, data::Sink* dst,
+                                   size_t rx_len) override;
+    result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+    bool transferBusyBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+    result_t<bool> deferredTxDrainedBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+
+private:
+    bus::CloseOutcome teardownBackend(void);
+    result_t<void> initBackend(const IBusConfig& config, ::spi_host_device_t host);
+    friend spi::IBus* makeHardwareBackendForSPI(const bus::LocalResourceContext&, const spi::LogicalBusConfig&, int8_t);
+    result_t<void> resetForInitialization(void);
+    result_t<void> _fillQueue(bool polling = false);
+    result_t<bool> _collectChunk(TickType_t wait);
+    result_t<void> _advanceTransfer();
+    result_t<void> _finishTransfer();
+    result_t<void> _takeTransferResult();
+    void _failTransfer(error::error_t err);
+    void _clearTransfer();
+    // true = the device was (re)created (SCK idle level may need settling).
+    result_t<bool> ensureDevice(const spi::MasterAccessConfig& cfg);
+    result_t<void> removeDevice(void);
+
+    ::spi_host_device_t _host     = SPI2_HOST;
+    ::spi_device_handle_t _device = nullptr;
+    // Last accessor-level D/C pin switched to output (-1 = none yet);
+    // avoids a gpio reconfig per transfer on the override path.
+    types::gpio_number_t _last_acc_dc   = -1;
+    bool _owns_bus                      = false;
+    bool _transaction_active            = false;
+    types::gpio_number_t _active_cs_pin = -1;
+    uint32_t _device_freq               = 0;
+    size_t _polling_max_bytes           = 0;
+    Mode _device_mode                   = Mode::Mode0;
+    BitOrder _device_order              = BitOrder::MsbFirst;
+    spi::DataPath _device_data_path     = spi::DataPath::FullDuplex;
+    bool _device_used_interrupts        = false;
+
+    // Two transactions may be queued. A full-duplex chunk borrows a second
+    // slot's bounce for RX and keeps the Sink's single outstanding lend.
+    // TX-only DMA-capable runs pass the source pointer through with no bounce.
+    static constexpr size_t kMaxDmaChunk  = 1280;
+    static constexpr size_t kDmaSlotCount = 2;
+    struct DmaSlot {
+        ::spi_transaction_t transaction{};
+        espidf_detail::DataChunk chunk{};
+        void* bounce_buf = nullptr;
+        data::detail::DmaLease lease{};
+        data::Source* lease_source = nullptr;
+        // Storage of a lease the Source gave up after a failed transfer.
+        data::detail::DetachedDmaStorage detached{};
+    };
+    // The driver keeps pointers to these descriptors until it returns them.
+    // They live in their own internal DMA-capable allocation so that a bus
+    // destroyed with descriptors still queued can leave them, and every
+    // buffer they reference, to the driver.
+    struct DmaSlots {
+        DmaSlot slots[kDmaSlotCount];
+        // Set only when the bus leaves queued descriptors to the driver:
+        // keeps the pool behind their bounce buffers allocated after the
+        // resource domain is gone. Detached runs carry their own owner.
+        memory::AllocatorRef bounce_owner;
+    };
+    struct DmaSlotsDeleter {
+        void operator()(DmaSlots* slots) const;
+    };
+    void _completeChunk(const DmaSlot& slot);
+    void _releaseSlot(size_t index, bool commit_lease);
+    void _detachLeases();
+    result_t<void> _waitForBuffers();
+    memory::Allocator& _bounceAllocator() const;
+
+    // Allocated by the first Access and kept for the bus lifetime. Bounce
+    // storage comes from the bus's resource domain and DMA leases from the
+    // Source, each only while a transaction holds them.
+    std::unique_ptr<DmaSlots, DmaSlotsDeleter> _dma_slots;
+    size_t _max_dma_chunk          = kMaxDmaChunk;
+    size_t _queue_head             = 0;
+    size_t _queued_count           = 0;
+    data::Source* _transfer_src    = nullptr;
+    data::Sink* _transfer_dst      = nullptr;
+    size_t _tx_remaining           = 0;
+    size_t _rx_remaining           = 0;
+    bool _sequential               = false;
+    bool _advancing_transfer       = false;
+    bool _transfer_failed          = false;
+    error::error_t _transfer_error = error::error_t::OK;
+    bus::TransferTotals _transfer_totals{};
+    bus::IAccessor* _transfer_owner = nullptr;
+};
+
+inline result_t<std::unique_ptr<IBus>> makePortableBackend_espidf(const bus::LocalResourceContext& resources,
+                                                                  const IBusConfig& config)
+{
+    return bus::makePortableBackend<IBus, Bus_espidf, IBusConfig>(resources, config);
+}
+
+// hardware backend factory. Builds a Bus_espidf for a logical
+// request, binding the leased controller index to an ESP-IDF SPI host. The pool
+// hands out a zero-based index; this is the only code that knows it maps onto
+// the generic hosts (SPI2_HOST + index), so the kind-generic BusView / pool stay
+// variant-agnostic. SPI1_HOST (flash) is deliberately not in the pool, so index
+// 0 is SPI2_HOST. HalCore wires this into spi::BusView when this variant
+// provides hardware SPI (LHAL_DETAIL_SPI_HAS_HARDWARE_BACKEND_ below).
+inline spi::IBus* makeHardwareBackendForSPI(const bus::LocalResourceContext& resources,
+                                            const spi::LogicalBusConfig& logical, int8_t controller)
+{
+    ::spi_host_device_t host;
+    if (!detail_espidf_spi::hostForController(controller, host)) {
+        return nullptr;
+    }
+    auto* backend = new (std::nothrow) Bus_espidf();
+    if (backend == nullptr) {
+        return nullptr;
+    }
+    backend->bindLocalResources(resources);
+    IBusConfig cfg;
+    cfg.pin_clk  = logical.pin_clk;
+    cfg.pin_mosi = logical.pin_mosi;
+    cfg.pin_miso = logical.pin_miso;
+    auto r       = backend->initBackend(cfg, host);
+    if (!r.has_value()) {
+        delete backend;
+        return nullptr;
+    }
+    return backend;
+}
+
+// Tells HalCore that this build has a poolable hardware SPI backend, so the
+// SPI BusView is wired with the hardware factory + controller pool.
+#define LHAL_DETAIL_SPI_HAS_HARDWARE_BACKEND_ 1
+
+}  // namespace lhal::v2::spi
+
+#endif
+
+#endif

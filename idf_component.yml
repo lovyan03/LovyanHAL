@@ -1,0 +1,36 @@
+description: Hardware Abstraction Layer v2 (LovyanHAL) with frozen C-ABI (lhal_if/v2).
+url: https://github.com/lovyan03/LovyanHAL
+issues: https://github.com/lovyan03/LovyanHAL/issues
+license: MIT
+version: "2.0.0-dev"
+
+dependencies:
+  idf: ">=5.0"
+  m5stack/M5Utility:
+    git: https://github.com/m5stack/M5Utility.git
+    version: "0.2.0"
+
+targets:
+  - esp32
+  - esp32s2
+  - esp32s3
+  - esp32c2
+  - esp32c3
+  - esp32c5
+  - esp32c6
+  - esp32c61
+  - esp32h2
+  - esp32p4
+  - esp32h21
+  - esp32h4
+
+files:
+  exclude:
+    - "docs/**"
+    - "examples/**"
+    - "test/**"
+    - "scripts/**"
+    - ".github/**"
+    - "platformio.ini"
+    - "library.json"
+    - "library.properties"

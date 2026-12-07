@@ -1,32 +1,32 @@
-# LovyanHAL
+# LovyanHAL (v2)
 
-Hardware Abstraction Layer library. (under construction...)
+Portable C++17 Hardware Abstraction Layer (GPIO / I2C / SPI / UART / I2S / PDM / Remote) with a frozen C-ABI (`src/lhal_if/v2/`) for safe cross-library bus sharing.
 
-概要 Overview.
-----------------
-各種マイコンのハードウェア機能の抽象化を目標としたライブラリです。  
-主目的はLovyanGFXのハードウェア依存コードを分離し独立したライブラリとすることです。  
-現在のところESP32・AVR・Arduino汎用を対象にGPIOのデジタル入出力のみが実装されています。  
-SPI / I2C / Parallel 等の通信機能の実装を計画しています。  
+> **Status**: `2.0.0-dev` (active v2 development branch; legacy v0 is preserved at tag `archive/v0`).
 
-Windowsからの利用も可能です。(予めマイコン側に制御用プログラムを書き込んでおく必要があります。)  
- - マイコン側にexamples/UseWithHostを書込む。(ArduinoIDEやVSCodeを使用)  
- - PC側で examples_for_PC/CMake_sample をビルドし実行。(VisualStudio2022を使用)  
+## Directory Layout
 
+- `src/LovyanHAL.hpp`, `src/LovyanHAL_remote.hpp` — Public entry headers
+- `src/lhal_if/v2/` — Frozen C-ABI (`common.h`, `i2c.h`) and header-only C++ convenience wrapper (`i2c.hpp`)
+- `src/lhal/` — Core public headers in `namespace lhal::v2` / `lhal::variants`
+- `src/lovyan_hal/` — Implementation translation units (`LovyanHAL_v2*.cpp`)
+- `impl/lhal/` — Internal `.inl` implementation bodies (kept outside `src/` so Arduino include scanning does not expose internal implementation files)
 
-ライセンス License
-----------------
-main : [FreeBSD](license.txt)  
+## Minimal Example
 
+```cpp
+#include <LovyanHAL.hpp>
 
-実装予定 Unimplemented request
-----------------
-  - MCU
-    - ESP8266
-    - ESP32シリーズ
-    - RP2040
-    - SAMD21
-    - SAMD51
-    - SPRESENSE
-    - STM32シリーズ
+void setup() {
+    auto& hal = lovyan::hal::Lovyan_Hal;
+    (void)hal.begin();
+    auto cfg = lhal::v2::i2c::BusConfig{}.setPinScl(22).setPinSda(21);
+    auto bus = hal.I2C.acquire(cfg);
+}
 
+void loop() {}
+```
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
