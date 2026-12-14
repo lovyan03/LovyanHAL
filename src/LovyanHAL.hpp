@@ -1,18 +1,10 @@
-/*----------------------------------------------------------------------------/
-  Lovyan HAL library - Hardware Abstraction Layer library .
+// SPDX-License-Identifier: MIT
+//
+// Default entry header for LovyanHAL (currently forwards to v2).
+// To pin to v2 explicitly across future major versions, include <LovyanHAL_v2.hpp>.
+#ifndef LOVYAN_HAL_HPP_
+#define LOVYAN_HAL_HPP_
 
-Original Source:
- https://github.com/lovyan03/LovyanHAL/
+#include "LovyanHAL_v2.hpp"
 
-Licence:
- [BSD](https://github.com/lovyan03/LovyanHAL/blob/master/license.txt)
-
-Author:
- [lovyan03](https://twitter.com/lovyan03)
-/----------------------------------------------------------------------------*/
-#ifndef LOVYANHAL_HPP_
-#define LOVYANHAL_HPP_
-
-#include "lhal/init_v0.hpp"
-
-#endif
+#endif  // LOVYAN_HAL_HPP_
