@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-// Arduino-ESP32's public Wire surface used by the M5HAL Arduino I2C backend.
+// Arduino-ESP32's public Wire surface used by the lhal Arduino I2C backend.
 class TwoWire {
 public:
     bool begin();

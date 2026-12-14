@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: MIT
 //
 // Cross-TU downstream integration test for lhal_if/v2/image/display.h:
-// Passes both FramebufferDisplay and PortableSpiDisplay handles into a pure-C11
-// downstream graphics adapter TU that includes only <lhal_if/v2/image/display.h>,
-// verifying that synchronous write_rect() preserves a multi-color stripe image
-// even when the caller immediately clobbers its single shared row buffer after
-// every write_rect() call.
+// Passes both FramebufferDisplay and PortableSpiDisplay handles into a C
+// (C11-compatible) downstream graphics adapter TU that includes only
+// <lhal_if/v2/image/display.h>, verifying (against synchronous host/bus mocks)
+// that synchronous write_rect() preserves a multi-color stripe image even when
+// the caller immediately clobbers its single shared row buffer after every
+// write_rect() call.
 #include <LovyanHAL_v2.hpp>
 #include <gtest/gtest.h>
 #include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 extern "C" {
 lhal_if_v2_status_t downstream_draw_stripes_reusing_row_buf(lhal_if_v2_display_handle_t h, uint16_t x, uint16_t y,

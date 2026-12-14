@@ -16,7 +16,7 @@ struct StaticSemaphore_t {
 using SemaphoreHandle_t = void*;
 
 // Observable argument for provider-contract tests. The fake never blocks,
-// but retaining the requested budget lets the harness verify that M5HAL
+// but retaining the requested budget lets the harness verify that lhal
 // preserves zero, finite and portMAX_DELAY semantics at the FreeRTOS seam.
 inline TickType_t m5hal_fake_last_semaphore_take_ticks = 0;
 
@@ -54,7 +54,7 @@ inline BaseType_t xSemaphoreTake(SemaphoreHandle_t handle, TickType_t ticks)
     return pdTRUE;
 }
 
-// Pulled in by M5HAL's generic FreeRTOS runtime. The host harness constructs
+// Pulled in by lhal's generic FreeRTOS runtime. The host harness constructs
 // Mutex and Event directly to pin their result and timeout-conversion contracts.
 inline SemaphoreHandle_t xSemaphoreCreateMutex()
 {

@@ -2,7 +2,7 @@
 #include "support/transfer_result_assert.hpp"
 //
 // Host POSIX UART variant round-trip test. Uses a pseudo-terminal (pty) as a
-// loopback "serial cable": the test owns the master end, the M5HAL posix UART
+// loopback "serial cable": the test owns the master end, the lhal posix UART
 // Bus opens the managed slave path, and bytes are exchanged both ways.
 // Borrowed-descriptor tests configure the descriptor before acquisition.
 //

@@ -341,7 +341,7 @@ inline uint32_t ulTaskNotifyTake(BaseType_t, TickType_t ticks)
 }
 
 // Pulled in transitively: __has_include(<freertos/FreeRTOS.h>) also flips on
-// M5HAL's own generic `freertos` framework-variant runtime (lhal/variants/
+// lhal's own generic `freertos` framework-variant runtime (lhal/variants/
 // frameworks/freertos/hal/runtime/{mutex,task}.hpp), independent of the I2C
 // espidf backend under test. Its `Task` class is a plain (non-template)
 // class body, so it is TYPE-CHECKED as soon as that header is included --

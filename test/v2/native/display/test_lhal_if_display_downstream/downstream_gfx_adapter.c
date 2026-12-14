@@ -1,10 +1,18 @@
 /* SPDX-License-Identifier: MIT
  *
- * Pure C11 separate translation unit simulating a downstream graphics library
- * (e.g. a panel adapter). It includes ONLY <lhal_if/v2/image/display.h>
+ * C (C11-compatible) separate translation unit simulating a downstream graphics
+ * library (e.g. a panel adapter). It includes ONLY <lhal_if/v2/image/display.h>
  * and has zero knowledge of concrete HAL headers or display providers.
  */
+#if !defined(__STDC_VERSION__) || (__STDC_VERSION__ < 201112L)
+#error "downstream_gfx_adapter.c requires C11 or later"
+#endif
+
 #include <lhal_if/v2/image/display.h>
+
+#if !defined(LHAL_IF_V2_DISPLAY_ABI_ID) || (LHAL_IF_V2_DISPLAY_ABI_ID != 0x02000001u)
+#error "Unexpected lhal_if/v2/image/display.h ABI ID"
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -12,12 +20,15 @@
 /* Draw a horizontal-stripe pattern using a SINGLE reusable row buffer.
  * After each synchronous write_rect() returns, the row buffer is immediately
  * overwritten with a poison pattern (0xDEAD) before moving to the next row,
- * verifying that synchronous write_rect() fully consumes the source before
- * returning and never retains a dangling pointer to caller memory. */
+ * verifying (against synchronous host/bus mocks) that the display provider
+ * consumes the source during write_rect() and does not defer reading caller
+ * memory until a later call such as flush(). (Async bus DMA drain is outside
+ * the scope of the synchronous mock bus.) */
 lhal_if_v2_status_t downstream_draw_stripes_reusing_row_buf(lhal_if_v2_display_handle_t h, uint16_t x, uint16_t y,
                                                             uint16_t w, uint16_t h_rows, const uint16_t* row_colors_be)
 {
-    if (h.ops == NULL || h.token == 0u || row_colors_be == NULL || w == 0u || w > 64u || h_rows == 0u) {
+    if (h.ops == NULL || h.token == 0u || row_colors_be == NULL || w == 0u || w > 64u || h_rows == 0u ||
+        ((uint32_t)y + (uint32_t)h_rows) > 0x10000u) {
         return LHAL_IF_V2_INVALID_ARGUMENT;
     }
 
@@ -50,9 +61,10 @@ lhal_if_v2_status_t downstream_draw_stripes_reusing_row_buf(lhal_if_v2_display_h
     return h.ops->flush(h.ctx, h.token, NULL, UINT32_MAX, 0u);
 }
 
-/* Simulate a setWindow() + multiple writePixels() stream call sequence.
- * Queries EXT_STREAM; when absent (NULL), falls back to row-by-row synchronous
- * write_rect() using a single reusable row buffer. */
+/* Exercise the EXT_STREAM probe and fallback path: queries EXT_STREAM and,
+ * when absent (NULL), falls back to row-by-row synchronous write_rect() using
+ * a single reusable row buffer. (The active EXT_STREAM path is intentionally
+ * unimplemented here until a provider implements EXT_STREAM.) */
 lhal_if_v2_status_t downstream_stream_or_fallback_stripes(lhal_if_v2_display_handle_t h, uint16_t x, uint16_t y,
                                                           uint16_t w, uint16_t h_rows, const uint16_t* row_colors_be,
                                                           int* out_used_ext_stream)

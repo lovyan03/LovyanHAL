@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16.0)
 
-# Hybrid manifest for ESP-IDF component consumers and ESP-IDF standalone project builds (non-IDF host CMake is not supported).
+# ESP-IDF component manifest (standalone non-IDF host CMake is not supported).
 if(COMMAND idf_component_register)
     if("${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}" VERSION_GREATER_EQUAL "5.3")
         set(lhal_gpio_req esp_driver_gpio)

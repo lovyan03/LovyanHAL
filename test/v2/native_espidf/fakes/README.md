@@ -1,7 +1,7 @@
 # ESP-IDF host fake tree
 
 This directory provides the minimum ESP-IDF headers and driver behavior needed
-to run selected M5HAL ESP-IDF backends in native tests. Product backend code is
+to run selected lhal ESP-IDF backends in native tests. Product backend code is
 compiled through explicit host-harness gates; the fake supplies deterministic
 events and driver outcomes.
 

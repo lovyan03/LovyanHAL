@@ -3,7 +3,7 @@
 #define LHAL_TEST_V2_NATIVE_BUS_TEST_SOFTWARE_I2C_I2C_VIRTUAL_BUS_HPP
 
 // Test-local compat layer over lhal::v2::i2c::virtual_bus.hpp (the
-// in-process virtual I2C wire harness, now part of the M5HAL sources).
+// in-process virtual I2C wire harness, now part of the lhal sources).
 // Keeps the `service_proto::` names this test suite was written against,
 // plus two pieces the shared header intentionally does not carry:
 //   - debug helpers (`SlaveEndpoint::received()` / `masterAcks()`) that
