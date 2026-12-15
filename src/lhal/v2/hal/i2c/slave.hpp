@@ -506,7 +506,7 @@ public:
     // onRead / onWrite hook (which run in the ISR, in wire order).
     uint8_t pointer(void) const
     {
-        return _isr_bound ? __atomic_load_n(&_isr_binding.pointer, __ATOMIC_RELAXED) : _pointer;
+        return _isr_bound ? _loadRelaxedByte(_isr_binding.pointer) : _pointer;
     }
 
     // --- Access lifecycle (the queued lifecycle's regmap form). --------------
@@ -550,7 +550,7 @@ public:
             _endSlaveOperationAccess(_access_context, frame_grace,
                                      [&](auto &context, const bus::OperationRuntime &close_budget) -> bus::EndResult {
                                          auto ended = getBus().endOperation(context, close_budget);
-                                         _pointer   = __atomic_load_n(&_isr_binding.pointer, __ATOMIC_RELAXED);
+                                         _pointer   = _loadRelaxedByte(_isr_binding.pointer);
                                          getBus().unbindIsrRegMap(&_isr_binding);
                                          _isr_bound = false;
                                          return ended;
@@ -619,6 +619,15 @@ public:
     size_t composeReply(data::DataSpan dst, size_t offset = 0);
 
 private:
+    static uint8_t _loadRelaxedByte(const uint8_t &src) noexcept
+    {
+#if defined(__GNUC__) || defined(__clang__)
+        return __atomic_load_n(&src, __ATOMIC_RELAXED);
+#else
+        return *static_cast<const volatile uint8_t *>(&src);
+#endif
+    }
+
     result_t<void> _startListeningLocked(void)
     {
         return _beginSlaveOperationAccess(_access_context, [&](auto &context) -> result_t<void> {
