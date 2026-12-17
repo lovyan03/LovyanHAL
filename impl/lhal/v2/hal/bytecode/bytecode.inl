@@ -2426,6 +2426,16 @@ result_t<void> BytecodeRunner::opBusTransfer(data::ConstDataSpan payload)
     const data::ConstDataSpan meta{r.p, meta_size};
     const data::ConstDataSpan src{r.p + meta_size, r.n - meta_size};
 
+    // Reject before allocating: rx_len is a wire value of up to u32.
+    const auto bus_kind = static_cast<types::bus_kind_t>(kind);
+    auto* bus           = binding(bus_kind, bus_id);
+    if (bus == nullptr) {
+        return lhal::v2::make_unexpected(error_t::INVALID_STATE);
+    }
+    if (bus->ops->transfer == nullptr) {
+        return lhal::v2::make_unexpected(error_t::UNSUPPORTED);
+    }
+
     // Resolve the dst buffer: a labeled slot, or a discard buffer.
     Slot* slot = nullptr;
     memory::TempBuffer discard;
@@ -2448,14 +2458,6 @@ result_t<void> BytecodeRunner::opBusTransfer(data::ConstDataSpan payload)
     }
     const data::DataSpan dst{rx_ptr, rx_len};
 
-    const auto bus_kind = static_cast<types::bus_kind_t>(kind);
-    auto* bus           = binding(bus_kind, bus_id);
-    if (bus == nullptr) {
-        return lhal::v2::make_unexpected(error_t::INVALID_STATE);
-    }
-    if (bus->ops->transfer == nullptr) {
-        return lhal::v2::make_unexpected(error_t::UNSUPPORTED);
-    }
     size_t actual_tx_len   = 0;
     size_t actual_rx_len   = 0;
     bus->has_outcome       = false;
