@@ -462,6 +462,7 @@ TEST(BytecodeReceiveProperty, SeededInputsAreDeterministicWithoutActuation)
     std::array<uint8_t, 128> script{};
     bytecode::BytecodeRunner runner;
     runner.setDelayFn(&ignoreDelay);
+    runner.setDelayUsFn(&ignoreDelay);
 
     for (size_t iteration = 0; iteration < 512; ++iteration) {
         const size_t size = next() % (script.size() + 1u);
@@ -511,6 +512,25 @@ struct Rig {
         runner.setDelayFn(&countDelay);
     }
 };
+
+TEST(BytecodeRunnerBinding, UnregisteredBusIsRejectedBeforeAllocatingTheReceiveBuffer)
+{
+    bytecode::BytecodeRunner runner;
+    // rx_len is the largest u32; kind 1, bus 0 has no binding.
+    for (const uint8_t store_id : {uint8_t{0x00}, bytecode::kDiscardStoreId}) {
+        const uint8_t script[] = {0x0A,     static_cast<uint8_t>(bytecode::OpCode::BusTransfer),
+                                  0x01,     0x00,
+                                  store_id, 0xFE,
+                                  0xFF,     0xFF,
+                                  0xFF,     0xFF,
+                                  0x00,     0x00};
+        const auto result      = runner.run({script, sizeof(script)});
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), error_t::INVALID_STATE);
+        // A store slot would show that the buffer was allocated first.
+        EXPECT_EQ(runner.storedCount(), 0u);
+    }
+}
 
 TEST(BytecodeExample, RunsTheArduinoSketchScripts)
 {
