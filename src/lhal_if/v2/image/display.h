@@ -27,20 +27,27 @@ extern "C" {
 
 /* Capability flags reported by get_info(). */
 enum {
-    LHAL_IF_V2_DISPLAY_CAP_READ            = (1u << 0), /* read_rect() supported */
-    LHAL_IF_V2_DISPLAY_CAP_ASYNC_WRITE     = (1u << 1), /* FLAG_ASYNC on write_rect() supported */
-    LHAL_IF_V2_DISPLAY_CAP_DIRECT_FB       = (1u << 2), /* EXT_DIRECT_FB available */
-    LHAL_IF_V2_DISPLAY_CAP_TRANSFORM       = (1u << 3), /* EXT_TRANSFORM available */
-    LHAL_IF_V2_DISPLAY_CAP_POWER           = (1u << 4), /* EXT_POWER available */
-    LHAL_IF_V2_DISPLAY_CAP_PALETTE         = (1u << 5), /* EXT_PALETTE available */
-    LHAL_IF_V2_DISPLAY_CAP_STREAM          = (1u << 6), /* EXT_STREAM available */
-    LHAL_IF_V2_DISPLAY_CAP_DOUBLE_BUFFERED = (1u << 7)  /* flush(NULL) swaps/presents back buffer */
+    LHAL_IF_V2_DISPLAY_CAP_READ        = (1u << 0), /* read_rect() supported */
+    LHAL_IF_V2_DISPLAY_CAP_ASYNC_WRITE = (1u << 1), /* FLAG_ASYNC on write_rect() supported */
+    LHAL_IF_V2_DISPLAY_CAP_DIRECT_FB   = (1u << 2), /* EXT_DIRECT_FB available */
+    LHAL_IF_V2_DISPLAY_CAP_TRANSFORM   = (1u << 3), /* EXT_TRANSFORM available */
+    LHAL_IF_V2_DISPLAY_CAP_POWER       = (1u << 4), /* EXT_POWER available */
+    LHAL_IF_V2_DISPLAY_CAP_PALETTE     = (1u << 5), /* EXT_PALETTE available */
+    LHAL_IF_V2_DISPLAY_CAP_STREAM      = (1u << 6), /* EXT_STREAM available */
+    LHAL_IF_V2_DISPLAY_CAP_DOUBLE_BUFFERED =
+        (1u << 7) /* flush() swaps/presents back buffer; next draw buffer contents are unspecified after present */
 };
 
 /* Transfer flags for write_rect() / stream push_pixels(). */
 enum {
     LHAL_IF_V2_DISPLAY_FLAG_NONE  = 0x00u,
     LHAL_IF_V2_DISPLAY_FLAG_ASYNC = (1u << 0) /* Caller keeps src->data immutable until flush() returns OK */
+};
+
+/* Flags for flush(). Unknown bits MUST return LHAL_IF_V2_INVALID_ARGUMENT. */
+enum {
+    LHAL_IF_V2_DISPLAY_FLUSH_NONE       = 0x00u,
+    LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT = (1u << 0) /* Drain pending async writes only; do not swap/present */
 };
 
 typedef struct lhal_if_v2_display_info_s {
@@ -118,10 +125,16 @@ typedef struct lhal_if_v2_display_ops_s {
      * - When flush() returns LHAL_IF_V2_OK, ALL prior async write_rect()
      *   source buffers on this handle may be reused regardless of `rect`.
      *   On LHAL_IF_V2_TIMEOUT_ERROR / BUSY, completion is not confirmed.
+     * - If no non-empty write (`write_rect`, `fill_rect`, or `unlock_fb` with
+     *   a non-empty dirty rect) has occurred since the last successful present,
+     *   flush() MUST NOT swap/rotate the presented buffer; it waits for any
+     *   pending completion and returns LHAL_IF_V2_OK.
      * - `rect` is a presentation hint (NULL = full display).
      * - `timeout_us == 0`: non-blocking poll (LHAL_IF_V2_BUSY if pending).
      * - `timeout_us == UINT32_MAX`: wait indefinitely.
-     * - `flags` is reserved (must be 0; unknown bits return INVALID_ARGUMENT).
+     * - `flags`: bitmask of `LHAL_IF_V2_DISPLAY_FLUSH_*` (unknown bits return
+     *   LHAL_IF_V2_INVALID_ARGUMENT). `LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT`
+     *   waits for pending async writes without presenting/swapping buffers.
      */
     lhal_if_v2_status_t (*flush)(void* ctx, uint64_t token, const lhal_if_v2_image_rect_t* rect, uint32_t timeout_us,
                                  uint32_t flags);
@@ -168,6 +181,13 @@ typedef struct lhal_if_v2_display_ops_s {
      *   across tasks while a scope is active. This includes nested
      *   begin_access() calls: they only count, without waiting or checking the
      *   calling task.
+     *   Exception: the C++ `lhal::v2::display::StripSession` wrapper (in its
+     *   `SpiPipeline` mode over `PortableSpiDisplay`) may advance the active
+     *   SPI DMA stream from other producer tasks inside `borrow()` / `commit()`
+     *   while serializing all bus progress under its internal mutex; opening
+     *   the session (`beginFrame()`), `endFrame()`, `finish()`, and destroying
+     *   the session (which closes the underlying `end_access()`) remain
+     *   restricted to the owning task.
      * - Sticky error: any non-OK, non-BUSY error inside the scope (including
      *   argument/unsupported errors) is latched as the scope's first error.
      *   Every subsequent call in the scope except get_info(), query_ext()

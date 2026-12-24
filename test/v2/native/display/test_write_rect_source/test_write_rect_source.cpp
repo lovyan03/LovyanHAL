@@ -1475,7 +1475,7 @@ TEST(PortableSpiDisplayAccess, ErrorInsideScopeSticksUntilEndAccessAndRecovers)
 
     // Invalid flush flags inside a healthy scope also latch as the first error.
     ASSERT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
-    EXPECT_EQ(h.flush(nullptr, UINT32_MAX, 1u), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(h.flush(nullptr, UINT32_MAX, 1u << 1), LHAL_IF_V2_INVALID_ARGUMENT);
     EXPECT_EQ(h.writeRect(0u, 0u, view), LHAL_IF_V2_INVALID_ARGUMENT);
     consumed = false;
     EXPECT_EQ(h.endAccess(&consumed), LHAL_IF_V2_INVALID_ARGUMENT);
@@ -1931,6 +1931,33 @@ TEST(PortableSpiDisplayAccess, EndWithNestedScopeResetsTheCountForTheNextSession
     EXPECT_EQ(panel.bus->accesses, accesses + 1u);
     EXPECT_EQ(h.endAccess(&consumed), LHAL_IF_V2_OK);
     EXPECT_TRUE(consumed);
+    EXPECT_EQ(panel.bus->open_accesses, 0u);
+}
+
+TEST(PortableSpiDisplayAccess, FlagAsyncWriteRectAdvertisesCapAndFlushesInScope)
+{
+    ChunkPanel panel{8u, 4u, kRgb565(), 4096u, &v2::memory::defaultAllocator()};
+    auto h = panel.display.handle();
+
+    lhal_if_v2_display_info_t info{};
+    ASSERT_EQ(h.getInfo(info), LHAL_IF_V2_OK);
+    EXPECT_NE(info.caps & LHAL_IF_V2_DISPLAY_CAP_ASYNC_WRITE, 0u);
+
+    auto px0 = patternBytes(8u * 2u * 2u);
+    auto px1 = patternBytes(8u * 2u * 2u);
+    lhal_if::v2::ImageConstView v0{px0.data(), kRgb565(), 8u, 2u};
+    lhal_if::v2::ImageConstView v1{px1.data(), kRgb565(), 8u, 2u};
+
+    // Outside Access scope: accepted and completed synchronously.
+    EXPECT_EQ(h.writeRect(0u, 0u, v0, LHAL_IF_V2_DISPLAY_FLAG_ASYNC), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.bus->open_accesses, 0u);
+
+    // Inside Access scope: back-to-back async writes + flush + endAccess.
+    ASSERT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
+    EXPECT_EQ(h.writeRect(0u, 0u, v0, LHAL_IF_V2_DISPLAY_FLAG_ASYNC), LHAL_IF_V2_OK);
+    EXPECT_EQ(h.writeRect(0u, 2u, v1, LHAL_IF_V2_DISPLAY_FLAG_ASYNC), LHAL_IF_V2_OK);
+    EXPECT_EQ(h.flush(), LHAL_IF_V2_OK);
+    EXPECT_EQ(h.endAccess(), LHAL_IF_V2_OK);
     EXPECT_EQ(panel.bus->open_accesses, 0u);
 }
 

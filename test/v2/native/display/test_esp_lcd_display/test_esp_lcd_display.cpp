@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Native fake test for EspLcdDisplay (command-mode + RGB/DPI direct-FB mode).
 #include <gtest/gtest.h>
+#include <lhal/v2/hal/display/blitter.hpp>
+#include <lhal/v2/hal/display/strip_session.hpp>
 #include <lhal/v2/variants/frameworks/espidf/hal/display/esp_lcd_display.hpp>
 
 #include <array>
@@ -604,6 +606,354 @@ TEST(EspLcdDisplayTest, SetTransformBusyDuringAsyncAndDirectFbLock)
         ASSERT_EQ(dfb->unlock_fb(h.raw.ctx, h.raw.token, nullptr), LHAL_IF_V2_OK);
         EXPECT_EQ(tx->set_transform(h.raw.ctx, h.raw.token, LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X), LHAL_IF_V2_OK);
     }
+}
+
+TEST(EspLcdDisplayTest, MultiFbBlitterAndNoOpSecondFlush)
+{
+    esp_lcd_panel_t fake_panel;
+    fake_panel.width  = 8u;
+    fake_panel.height = 4u;
+    fake_panel.vram.assign(8u * 4u * 2u, 0u);
+
+    std::array<uint8_t, 8 * 4 * 2> fb0{};
+    std::array<uint8_t, 8 * 4 * 2> fb1{};
+    std::array<uint8_t, 8 * 4 * 2> fb2{};
+    void* fbs[3] = {fb0.data(), fb1.data(), fb2.data()};
+
+    lhal::v2::display::CpuBlitter cpu;
+    int vsync_calls = 0;
+
+    EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+    cfg.setFrameBuffers(fbs, 3u)
+        .setBlitter(cpu.handle())
+        .setUserCtx(&vsync_calls)
+        .setWaitVsyncCb([](void* ctx, uint32_t) -> lhal_if_v2_status_t {
+            ++(*static_cast<int*>(ctx));
+            return LHAL_IF_V2_OK;
+        });
+
+    EspLcdDisplay disp;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    DisplayHandle h = disp.handle();
+
+    lhal_if_v2_display_info_t info{};
+    ASSERT_EQ(h.getInfo(info), LHAL_IF_V2_OK);
+    EXPECT_NE(info.caps & LHAL_IF_V2_DISPLAY_CAP_DOUBLE_BUFFERED, 0u);
+    EXPECT_EQ(info.caps & LHAL_IF_V2_DISPLAY_CAP_DIRECT_FB, 0u);
+    EXPECT_EQ(h.extDirectFb(), nullptr);
+
+    // Use StripSession with explicit non-native input format (RGB565_BE -> RGB565_LE via CpuBlitter)
+    lhal::v2::display::StripSession session{h, 2u, 2u, lhal_if_v2_pixel_format_rgb565_be()};
+    // Existing StripSession(h, 0) overload must remain unambiguous
+    lhal::v2::display::StripSession zero_rows{h, 0};
+    EXPECT_FALSE(zero_rows.valid());
+    ASSERT_TRUE(session.valid());
+    EXPECT_EQ(session.mode(), lhal::v2::display::StripSession::Mode::GenericWriteRect);
+
+    ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+    while (auto strip = session.borrow()) {
+        auto* p = static_cast<uint8_t*>(strip.view().raw.data);
+        for (uint16_t i = 0u; i < strip.height() * 8u; ++i) {
+            p[i * 2u + 0u] = 0xABu;
+            p[i * 2u + 1u] = 0xCDu;
+        }
+        ASSERT_EQ(strip.commit(), LHAL_IF_V2_OK);
+    }
+    ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+    // Frame 1 drew into fb1 and presented once (CpuBlitter is not DMA_VISIBLE -> full height sync)
+    EXPECT_EQ(fake_panel.draw_calls, 1);
+    EXPECT_EQ(vsync_calls, 1);
+    EXPECT_EQ(fake_panel.draw_rects[0][3], 4);
+    EXPECT_EQ(fb1[0], 0xCDu);
+    EXPECT_EQ(fb1[1], 0xABu);
+
+    // Second flush via finish() with NO writes MUST NOT rotate or re-present
+    ASSERT_EQ(session.finish(), LHAL_IF_V2_OK);
+    EXPECT_EQ(fake_panel.draw_calls, 1);
+    EXPECT_EQ(vsync_calls, 1);
+
+    // Frame 2 draws into fb2
+    ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+    while (auto strip = session.borrow()) {
+        auto* p = static_cast<uint8_t*>(strip.view().raw.data);
+        std::memset(p, 0x55, strip.height() * 8u * 2u);
+        ASSERT_EQ(strip.commit(), LHAL_IF_V2_OK);
+    }
+    ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+    EXPECT_EQ(fake_panel.draw_calls, 2);
+    EXPECT_EQ(vsync_calls, 2);
+    EXPECT_EQ(fb2[0], 0x55u);
+}
+
+TEST(EspLcdDisplayTest, MultiFbDmaVisibleBlitterUsesSingleRowPresent)
+{
+    struct DmaVisibleBlitter {
+        lhal::v2::display::CpuBlitter cpu;
+        lhal_if::v2::BlitterHandle handle() noexcept
+        {
+            static const lhal_if_v2_blitter_ops_t kOps{&opGetInfo, &opBlit, nullptr, nullptr};
+            return lhal_if::v2::BlitterHandle{lhal_if_v2_blitter_handle_t{this, &kOps, 1u}};
+        }
+        static lhal_if_v2_status_t opGetInfo(void*, uint64_t, lhal_if_v2_blitter_info_t* out) noexcept
+        {
+            out->caps           = LHAL_IF_V2_BLITTER_CAP_BYTE_SWAP | LHAL_IF_V2_BLITTER_CAP_DMA_VISIBLE;
+            out->dst_addr_align = 1u;
+            out->dst_size_align = 1u;
+            return LHAL_IF_V2_OK;
+        }
+        static lhal_if_v2_status_t opBlit(void* ctx, uint64_t, const lhal_if_v2_image_view_t* dst,
+                                          const lhal_if_v2_image_const_view_t* src, uint32_t flags) noexcept
+        {
+            auto* self = static_cast<DmaVisibleBlitter*>(ctx);
+            return self->cpu.handle().blit(ImageView{*dst}, ImageConstView{*src}, flags);
+        }
+    };
+
+    esp_lcd_panel_t fake_panel;
+    fake_panel.width  = 8u;
+    fake_panel.height = 4u;
+    fake_panel.vram.assign(8u * 4u * 2u, 0u);
+
+    std::array<uint8_t, 8 * 4 * 2> fb0{};
+    std::array<uint8_t, 8 * 4 * 2> fb1{};
+    void* fbs[2] = {fb0.data(), fb1.data()};
+
+    DmaVisibleBlitter dma_blitter;
+    int vsync_calls = 0;
+
+    EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+    cfg.setFrameBuffers(fbs, 2u)
+        .setBlitter(dma_blitter.handle())
+        .setUserCtx(&vsync_calls)
+        .setWaitVsyncCb([](void* ctx, uint32_t) -> lhal_if_v2_status_t {
+            ++(*static_cast<int*>(ctx));
+            return LHAL_IF_V2_OK;
+        });
+
+    EspLcdDisplay disp;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    DisplayHandle h = disp.handle();
+
+    std::array<uint8_t, 8 * 4 * 2> src_mem{};
+    ImageConstView src(src_mem.data(), lhal_if_v2_pixel_format_rgb565_be(), 8u, 4u);
+    ASSERT_EQ(h.writeRect(0u, 0u, src), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.flush(), LHAL_IF_V2_OK);
+
+    // 2-FB waits 2 VSYNCs, and DMA_VISIBLE blitter uses 1-row O(1) present rect
+    EXPECT_EQ(fake_panel.draw_calls, 1);
+    EXPECT_EQ(fake_panel.draw_rects[0][3], 1);
+    EXPECT_EQ(vsync_calls, 2);
+}
+
+TEST(EspLcdDisplayTest, MultiFbVsyncSeqSkipsWaitWhenAlreadyFree)
+{
+    struct VsyncState {
+        uint32_t seq   = 10u;
+        int wait_calls = 0;
+    } vs;
+
+    esp_lcd_panel_t fake_panel;
+    fake_panel.width  = 8u;
+    fake_panel.height = 4u;
+    fake_panel.vram.assign(8u * 4u * 2u, 0u);
+
+    std::array<uint8_t, 8 * 4 * 2> fb0{}, fb1{}, fb2{};
+    void* fbs[3] = {fb0.data(), fb1.data(), fb2.data()};
+
+    lhal::v2::display::CpuBlitter cpu;
+    EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+    cfg.setFrameBuffers(fbs, 3u)
+        .setBlitter(cpu.handle())
+        .setUserCtx(&vs)
+        .setGetVsyncSeqCb([](void* ctx) -> uint32_t { return static_cast<VsyncState*>(ctx)->seq; })
+        .setWaitVsyncCb([](void* ctx, uint32_t) -> lhal_if_v2_status_t {
+            auto* s = static_cast<VsyncState*>(ctx);
+            ++s->wait_calls;
+            ++s->seq;
+            return LHAL_IF_V2_OK;
+        });
+
+    EspLcdDisplay disp;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    DisplayHandle h = disp.handle();
+    std::array<uint8_t, 8 * 4 * 2> src_mem{};
+    ImageConstView src(src_mem.data(), lhal_if_v2_pixel_format_rgb565_be(), 8u, 4u);
+
+    // Frame 1 (fb1 presented, fb0 released at seq=10): next is fb2 (never released) -> 0 waits
+    ASSERT_EQ(h.writeRect(0u, 0u, src), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.flush(), LHAL_IF_V2_OK);
+    EXPECT_EQ(vs.wait_calls, 0);
+
+    // Advance 3 VSYNCs (slow 40ms frame); Frame 2 (fb2 presented, fb1 released at seq=13):
+    // next is fb0 (released at seq=10, now seq=13, diff=3 >= 2) -> 0 waits!
+    vs.seq += 3u;
+    ASSERT_EQ(h.writeRect(0u, 0u, src), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.flush(), LHAL_IF_V2_OK);
+    EXPECT_EQ(vs.wait_calls, 0);
+
+    // Fast frame (0 VSYNCs elapsed): Frame 3 (fb0 presented, fb2 released at seq=13):
+    // next is fb1 (released at seq=13, now seq=13, diff=0 < 2) -> waits 2 VSYNCs!
+    ASSERT_EQ(h.writeRect(0u, 0u, src), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.flush(), LHAL_IF_V2_OK);
+    EXPECT_EQ(vs.wait_calls, 2);
+}
+
+TEST(EspLcdDisplayTest, MultiFbTwoBufferFirstFlushWaitsAndResumeOnBusy)
+{
+    struct VsyncState {
+        uint32_t seq   = 0u;
+        int wait_calls = 0;
+        bool fail_next = true;
+    } vs;
+
+    esp_lcd_panel_t fake_panel;
+    fake_panel.width  = 8u;
+    fake_panel.height = 4u;
+    fake_panel.vram.assign(8u * 4u * 2u, 0u);
+    std::array<uint8_t, 8 * 4 * 2> fb0{}, fb1{};
+    void* fbs[2] = {fb0.data(), fb1.data()};
+
+    lhal::v2::display::CpuBlitter cpu;
+    EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+    cfg.setFrameBuffers(fbs, 2u, 0, true)
+        .setBlitter(cpu.handle())
+        .setUserCtx(&vs)
+        .setGetVsyncSeqCb([](void* ctx) -> uint32_t { return static_cast<VsyncState*>(ctx)->seq; })
+        .setWaitVsyncCb([](void* ctx, uint32_t) -> lhal_if_v2_status_t {
+            auto* s = static_cast<VsyncState*>(ctx);
+            ++s->wait_calls;
+            if (s->fail_next) {
+                s->fail_next = false;
+                return LHAL_IF_V2_BUSY;
+            }
+            ++s->seq;
+            return LHAL_IF_V2_OK;
+        });
+
+    EspLcdDisplay disp;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    DisplayHandle h = disp.handle();
+    std::array<uint8_t, 8 * 4 * 2> src_mem{};
+    ImageConstView src(src_mem.data(), lhal_if_v2_pixel_format_rgb565_be(), 8u, 4u);
+
+    // lock_fb held -> blitter writeRect returns BUSY (H06)
+    lhal_if_v2_image_view_t locked{};
+    ASSERT_EQ(h.extDirectFb()->lock_fb(h.raw.ctx, h.raw.token, &locked, 0u), LHAL_IF_V2_OK);
+    EXPECT_EQ(h.writeRect(0u, 0u, src), LHAL_IF_V2_BUSY);
+    ASSERT_EQ(h.extDirectFb()->unlock_fb(h.raw.ctx, h.raw.token, nullptr), LHAL_IF_V2_OK);
+
+    // First flush on 2-FB releases fb0 and must wait 2 VSYNCs (H02).
+    // First wait fails with BUSY -> panel already switched (draw_calls=1),
+    // subsequent writeRect returns BUSY, retry flush resumes wait without re-presenting (H03).
+    ASSERT_EQ(h.flush(), LHAL_IF_V2_BUSY);
+    EXPECT_EQ(fake_panel.draw_calls, 1);
+    EXPECT_EQ(h.writeRect(0u, 0u, src), LHAL_IF_V2_BUSY);
+    ASSERT_EQ(h.flush(), LHAL_IF_V2_OK);
+    EXPECT_EQ(fake_panel.draw_calls, 1);
+    EXPECT_EQ(vs.seq, 2u);
+}
+
+namespace {
+struct FakeAsyncDisplayBlitter {
+    int submit_calls = 0;
+    int wait_calls   = 0;
+
+    lhal_if::v2::BlitterHandle handle() noexcept
+    {
+        return lhal_if::v2::BlitterHandle{lhal_if_v2_blitter_handle_t{this, &kOps, 1u}};
+    }
+    static lhal_if_v2_status_t opGetInfo(void*, uint64_t, lhal_if_v2_blitter_info_t* out) noexcept
+    {
+        out->caps           = LHAL_IF_V2_BLITTER_CAP_DMA_VISIBLE | LHAL_IF_V2_BLITTER_CAP_ASYNC;
+        out->dst_addr_align = 1u;
+        out->dst_size_align = 1u;
+        return LHAL_IF_V2_OK;
+    }
+    static lhal_if_v2_status_t opBlit(void*, uint64_t, const lhal_if_v2_image_view_t*,
+                                      const lhal_if_v2_image_const_view_t*, uint32_t) noexcept
+    {
+        return LHAL_IF_V2_OK;
+    }
+    static lhal_if_v2_status_t extSubmit(void* ctx, uint64_t, const lhal_if_v2_image_view_t*,
+                                         const lhal_if_v2_image_const_view_t*, uint32_t) noexcept
+    {
+        ++static_cast<FakeAsyncDisplayBlitter*>(ctx)->submit_calls;
+        return LHAL_IF_V2_OK;
+    }
+    static lhal_if_v2_status_t extWait(void* ctx, uint64_t, uint32_t) noexcept
+    {
+        ++static_cast<FakeAsyncDisplayBlitter*>(ctx)->wait_calls;
+        return LHAL_IF_V2_OK;
+    }
+    static const void* opQueryExt(void*, uint64_t, uint32_t ext_id) noexcept
+    {
+        return (ext_id == LHAL_IF_V2_BLITTER_EXT_ASYNC) ? &kExt : nullptr;
+    }
+    static constexpr lhal_if_v2_blitter_ext_async_t kExt{&extSubmit, &extWait};
+    static constexpr lhal_if_v2_blitter_ops_t kOps{&opGetInfo, &opBlit, nullptr, &opQueryExt};
+};
+}  // namespace
+
+TEST(EspLcdDisplayTest, AsyncBlitterFlushNoPresentAndOneVsyncGuard)
+{
+    esp_lcd_panel_t fake_panel;
+    fake_panel.width  = 8u;
+    fake_panel.height = 4u;
+    fake_panel.vram.assign(8u * 4u * 2u, 0u);
+    std::array<uint8_t, 8 * 4 * 2> fb0{};
+    std::array<uint8_t, 8 * 4 * 2> fb1{};
+    std::array<uint8_t, 8 * 4 * 2> fb2{};
+    void* fbs[3] = {fb0.data(), fb1.data(), fb2.data()};
+
+    struct VsyncState {
+        uint32_t seq = 0u;
+    } vs;
+    FakeAsyncDisplayBlitter blitter;
+
+    EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+    cfg.setFrameBuffers(fbs, 3u)
+        .setBlitter(blitter.handle())
+        .setUserCtx(&vs)
+        .setGetVsyncSeqCb([](void* ctx) -> uint32_t { return static_cast<VsyncState*>(ctx)->seq; })
+        .setWaitVsyncCb([](void* ctx, uint32_t) -> lhal_if_v2_status_t {
+            ++static_cast<VsyncState*>(ctx)->seq;
+            return LHAL_IF_V2_OK;
+        })
+        .setVsyncGuardEdges(1u);
+
+    EspLcdDisplay disp;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    DisplayHandle h = disp.handle();
+
+    lhal_if_v2_display_info_t info{};
+    ASSERT_EQ(h.getInfo(info), LHAL_IF_V2_OK);
+    EXPECT_NE(info.caps & LHAL_IF_V2_DISPLAY_CAP_ASYNC_WRITE, 0u);
+
+    std::array<uint8_t, 8 * 4 * 2> src_mem{};
+    ImageConstView src(src_mem.data(), lhal_if_v2_pixel_format_rgb565_be(), 8u, 4u);
+
+    // Async writeRect submits without blocking; setTransform must return BUSY while pending
+    ASSERT_EQ(h.writeRect(0u, 0u, src, LHAL_IF_V2_DISPLAY_FLAG_ASYNC), LHAL_IF_V2_OK);
+    EXPECT_EQ(blitter.submit_calls, 1);
+    EXPECT_EQ(blitter.wait_calls, 0);
+    const auto* xform = h.extTransform();
+    ASSERT_NE(xform, nullptr);
+    EXPECT_EQ(xform->set_transform(h.raw.ctx, h.raw.token, LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X), LHAL_IF_V2_BUSY);
+    ASSERT_EQ(h.flush(nullptr, UINT32_MAX, LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT), LHAL_IF_V2_OK);
+    EXPECT_EQ(blitter.wait_calls, 1);
+    EXPECT_EQ(fake_panel.draw_calls, 0);
+
+    // Full flush presents fb1 (releases fb0 at seq=0); next draw is fb2 (unreleased -> 0 VSYNC waits)
+    ASSERT_EQ(h.flush(), LHAL_IF_V2_OK);
+    EXPECT_EQ(fake_panel.draw_calls, 1);
+    EXPECT_EQ(vs.seq, 0u);
+
+    // Write fb2 and flush -> releases fb1, next draw is fb0 (guard=1 -> waits only 1 VSYNC)
+    ASSERT_EQ(h.writeRect(0u, 0u, src, LHAL_IF_V2_DISPLAY_FLAG_ASYNC), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.flush(), LHAL_IF_V2_OK);
+    EXPECT_EQ(blitter.wait_calls, 2);
+    EXPECT_EQ(fake_panel.draw_calls, 2);
+    EXPECT_EQ(vs.seq, 1u);
 }
 
 int main(int argc, char** argv)

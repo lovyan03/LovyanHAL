@@ -1381,6 +1381,15 @@ protected:
     // does not prove that the driver has returned its descriptors. An error
     // here means reaping failed and the backend has detached caller buffers.
     virtual result_t<bool> deferredTxDrainedBackend(bus::OperationContext<MasterAccessConfig>& context);
+    // Advance a deferred transfer by blocking at most once for an in-flight
+    // DMA chunk and draining any already-completed chunks, returning true if
+    // the transfer still has work remaining. Deferred-TX backends override this
+    // to block until a queued descriptor completes; the default implementation
+    // does not block and delegates to transferBusyBackend().
+    virtual result_t<bool> waitTransferStepBackend(bus::OperationContext<MasterAccessConfig>& context)
+    {
+        return transferBusyBackend(context);
+    }
 
     static result_t<void> beginOperationOn(IBus& backend, bus::OperationContext<MasterAccessConfig>& context)
     {
@@ -1408,6 +1417,10 @@ protected:
     static result_t<bool> deferredTxDrainedOn(IBus& backend, bus::OperationContext<MasterAccessConfig>& context)
     {
         return backend.deferredTxDrainedBackend(context);
+    }
+    static result_t<bool> waitTransferStepOn(IBus& backend, bus::OperationContext<MasterAccessConfig>& context)
+    {
+        return backend.waitTransferStepBackend(context);
     }
 
     IBusConfig _config;
@@ -1485,6 +1498,9 @@ struct DeferredTx {
     static result_t<void> begin(MasterAccessor& accessor, bool deferred_tx, bus::EndResult& ending);
     static result_t<void> begin(MasterAccessor& accessor, bool deferred_tx, bus::EndResult& ending, bus::Wait wait);
     static result_t<bool> poll(MasterAccessor& accessor);
+    // Wait for one queued DMA descriptor to complete and advance the queue.
+    // Returns true if the transfer is still active, false when finished.
+    static result_t<bool> waitStep(MasterAccessor& accessor);
     static bus::EndResult finishStuck(MasterAccessor& accessor, error::error_t error);
     static bus::EndResult recover(MasterAccessor& accessor);
 };
@@ -1655,6 +1671,13 @@ protected:
         auto* backend = this->backend();
         if (backend == nullptr) return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
         return deferredTxDrainedOn(*backend, context);
+    }
+
+    result_t<bool> waitTransferStepBackend(bus::OperationContext<MasterAccessConfig>& context) override
+    {
+        auto* backend = this->backend();
+        if (backend == nullptr) return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
+        return waitTransferStepOn(*backend, context);
     }
 
 private:

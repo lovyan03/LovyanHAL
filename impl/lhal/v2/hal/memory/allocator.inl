@@ -70,7 +70,7 @@ void* AllocatorState::mallocFallback(size_t size, usage_t usage)
         return malloc_fn(size, usage);
     }
 #if defined(ESP_PLATFORM)
-    if (usage == usage_t::Temp) {
+    if (usage == usage_t::Temp || usage == usage_t::PersistentDma) {
         return allocateEspidfTemp(size);
     }
 #endif

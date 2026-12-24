@@ -223,6 +223,38 @@ result_t<void> detail::DeferredTx::requireSupport(MasterAccessor& accessor)
     return {};
 }
 
+result_t<bool> detail::DeferredTx::waitStep(MasterAccessor& accessor)
+{
+    if (!accessor._inOperationAccess() || accessor._bus == nullptr) {
+        return false;
+    }
+    if (accessor._advancing_transfer) {
+        return lhal::v2::make_unexpected(error::error_t::BUSY);
+    }
+    if (accessor._last_transfer_status.completion != bus::CompletionLevel::Accepted) {
+        return false;
+    }
+    auto& bus     = accessor.getBus();
+    auto& context = accessor._context;
+    if (!bus._operation_slot.valid(context, &bus, bus._lock_owner)) {
+        return false;
+    }
+    detail::TransferProgressScope progress{accessor._advancing_transfer};
+    auto stepped = IBus::waitTransferStepOn(bus, context);
+    if (!stepped.has_value()) {
+        (void)accessor.finishTransfer();
+        return stepped;
+    }
+    if (stepped.value()) {
+        return true;
+    }
+    auto finished = accessor.finishTransfer();
+    if (!finished.has_value()) {
+        return lhal::v2::make_unexpected(finished.error());
+    }
+    return false;
+}
+
 result_t<void> detail::DeferredTx::begin(MasterAccessor& accessor, bool deferred_tx, bus::EndResult& ending)
 {
     return begin(accessor, deferred_tx, ending, accessor.getConfig().lock_wait);

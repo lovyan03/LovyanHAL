@@ -10,6 +10,7 @@
 #define LHAL_V2_VARIANTS_FRAMEWORKS_ESPIDF_HAL_DISPLAY_ESP_LCD_DISPLAY_HPP_
 
 #include "../../../../../hal/display/detail.hpp"
+#include "../../../../../../../lhal_if/v2/image/blitter.hpp"
 #include "../../../../../../../lhal_if/v2/image/display_source.h"
 #if !defined(LHAL_IF_V2_DISPLAY_SOURCE_ABI_ID) || (LHAL_IF_V2_DISPLAY_SOURCE_ABI_ID != 0x02000001u)
 #error "Incompatible lhal_if/v2/image/display_source.h included"
@@ -21,6 +22,15 @@
 
 #include <esp_err.h>
 #include <esp_lcd_panel_ops.h>
+#if defined(ESP_PLATFORM) && defined(__has_include)
+#if __has_include(<esp_cache.h>)
+#include <esp_cache.h>
+#define LHAL_V2_ESP_LCD_HAS_CACHE_MSYNC 1
+#endif
+#endif
+#ifndef LHAL_V2_ESP_LCD_HAS_CACHE_MSYNC
+#define LHAL_V2_ESP_LCD_HAS_CACHE_MSYNC 0
+#endif
 #if defined(__has_include)
 #if __has_include(<esp_idf_version.h>)
 #include <esp_idf_version.h>
@@ -114,6 +124,41 @@ struct EspLcdDisplayConfig {
     void* user_ctx       = nullptr;
     bool allow_transform = true;  ///< Disable non-identity transforms for fixed panel offsets.
 
+    /// Optional multi-framebuffer pool (2..3 non-owning panel framebuffers for
+    /// full-frame double/triple buffering; appended after existing members to
+    /// preserve positional aggregate initialization). When `num_frame_buffers >= 2`,
+    /// `CAP_DOUBLE_BUFFERED` is reported (next draw buffer contents are unspecified
+    /// after present) and `flush()` rotates only when a non-empty write occurred.
+    /// Supply `wait_vsync_cb` (or custom `present_cb`) for tear-free pacing; note
+    /// that 2-FB with 2-VSYNC guard caps throughput at 1/2 refresh rate (use 3-FB
+    /// for full refresh rate).
+    static constexpr size_t kMaxFrameBuffers = 3u;
+    void* frame_buffers[kMaxFrameBuffers]{};
+    uint8_t num_frame_buffers         = 0u;
+    int32_t frame_buffer_stride       = 0;
+    bool expose_direct_fb_on_multi_fb = false;
+
+    /// Optional 2D blitter handle (e.g. `EspPpaBlitter` or `FallbackBlitter`).
+    /// When set on a framebuffer-backed display (`direct_fb` or `frame_buffers`),
+    /// `write_rect()` routes pixel transfers through the blitter (enabling
+    /// non-native formats such as `RGB565_BE -> RGB565_LE`).
+    /// Lifetime: the blitter object MUST outlive `EspLcdDisplay` (or `end()`
+    /// must be called on `EspLcdDisplay` before destroying the blitter) because
+    /// `end()` drains any pending asynchronous blit.
+    lhal_if::v2::BlitterHandle blitter{};
+
+    /// Optional VSYNC wait hook for built-in multi-FB presentation (`present_cb == nullptr`).
+    /// When `get_vsync_seq_cb` is also set, tracks the VSYNC sequence at which
+    /// each buffer was released from scan-out and waits only until
+    /// `vsync_guard_edges` VSYNC edges have elapsed before reusing that buffer.
+    lhal_if_v2_status_t (*wait_vsync_cb)(void* user_ctx, uint32_t timeout_us) = nullptr;
+    uint32_t (*get_vsync_seq_cb)(void* user_ctx)                              = nullptr;
+    /// Minimum VSYNC edges elapsed after a buffer leaves front scan-out before
+    /// reusing it (effective only when `get_vsync_seq_cb != nullptr`; `0` uses
+    /// default `2`, values >= 2 clamp to `2`). Guard `1` is safe when using
+    /// 3 frame buffers or when `on_refresh_done` fires after DMA buffer latch.
+    uint8_t vsync_guard_edges = 2u;
+
     constexpr EspLcdDisplayConfig& setAlign(uint16_t x, uint16_t y) & noexcept
     {
         align_x = x;
@@ -194,6 +239,68 @@ struct EspLcdDisplayConfig {
     {
         direct_fb        = fb;
         direct_fb_stride = stride;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setFrameBuffers(void* const* fbs, uint8_t count, int32_t stride = 0,
+                                                   bool expose_direct_fb = false) & noexcept
+    {
+        num_frame_buffers            = (count > kMaxFrameBuffers) ? static_cast<uint8_t>(kMaxFrameBuffers) : count;
+        frame_buffer_stride          = stride;
+        expose_direct_fb_on_multi_fb = expose_direct_fb;
+        for (size_t i = 0u; i < kMaxFrameBuffers; ++i) {
+            frame_buffers[i] = (fbs != nullptr && i < num_frame_buffers) ? fbs[i] : nullptr;
+        }
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setFrameBuffers(void* const* fbs, uint8_t count, int32_t stride = 0,
+                                                  bool expose_direct_fb = false) && noexcept
+    {
+        (void)setFrameBuffers(fbs, count, stride, expose_direct_fb);
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setBlitter(lhal_if::v2::BlitterHandle h) & noexcept
+    {
+        blitter = h;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setBlitter(lhal_if::v2::BlitterHandle h) && noexcept
+    {
+        blitter = h;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setWaitVsyncCb(lhal_if_v2_status_t (*cb)(void*, uint32_t)) & noexcept
+    {
+        wait_vsync_cb = cb;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setWaitVsyncCb(lhal_if_v2_status_t (*cb)(void*, uint32_t)) && noexcept
+    {
+        wait_vsync_cb = cb;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setGetVsyncSeqCb(uint32_t (*cb)(void*)) & noexcept
+    {
+        get_vsync_seq_cb = cb;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setGetVsyncSeqCb(uint32_t (*cb)(void*)) && noexcept
+    {
+        get_vsync_seq_cb = cb;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setVsyncGuardEdges(uint8_t v) & noexcept
+    {
+        vsync_guard_edges = v;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setVsyncGuardEdges(uint8_t v) && noexcept
+    {
+        vsync_guard_edges = v;
         return *this;
     }
 
@@ -310,20 +417,87 @@ public:
 
         end();
 
-        _cfg           = cfg;
-        _cfg.align_x   = (cfg.align_x == 0u) ? 1u : cfg.align_x;
-        _cfg.align_y   = (cfg.align_y == 0u) ? 1u : cfg.align_y;
-        _transform     = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
-        _async_pending = false;
-        _has_direct_fb = false;
+        _cfg                   = cfg;
+        _cfg.align_x           = (cfg.align_x == 0u) ? 1u : cfg.align_x;
+        _cfg.align_y           = (cfg.align_y == 0u) ? 1u : cfg.align_y;
+        _transform             = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+        _async_pending         = false;
+        _has_direct_fb         = false;
+        _has_fb_backing        = false;
+        _num_fbs               = 0u;
+        _presented_fb          = 0u;
+        _draw_fb               = 0u;
+        _draw_dirty            = false;
+        _draw_cpu_dirty        = false;
+        _draw_blitter_dirty    = false;
+        _blitter_dma_vis       = false;
+        _blitter_async         = false;
+        _blitter_async_pending = false;
+        _pending_vsync_wait    = false;
+        _pending_vsync_rem     = 0u;
+        _vsync_guard_edges     = (_cfg.vsync_guard_edges == 1u) ? 1u : 2u;
+        _fb_stride             = 0;
+        for (size_t i = 0u; i < EspLcdDisplayConfig::kMaxFrameBuffers; ++i) {
+            _fb_released_seq[i] = 0u;
+            _fb_has_released[i] = false;
+        }
 
-        if (_cfg.direct_fb != nullptr) {
+        if (_cfg.blitter.valid()) {
+            lhal_if_v2_blitter_info_t binfo{};
+            if (_cfg.blitter.getInfo(binfo) == LHAL_IF_V2_OK) {
+                _blitter_dma_vis = (binfo.caps & LHAL_IF_V2_BLITTER_CAP_DMA_VISIBLE) != 0u;
+            }
+            _blitter_async = (_cfg.blitter.extAsync() != nullptr);
+        }
+
+        if (_cfg.num_frame_buffers >= 2u) {
+            if (_cfg.num_frame_buffers > EspLcdDisplayConfig::kMaxFrameBuffers) {
+                return LHAL_IF_V2_INVALID_ARGUMENT;
+            }
+            for (uint8_t i = 0u; i < _cfg.num_frame_buffers; ++i) {
+                if (_cfg.frame_buffers[i] == nullptr) {
+                    return LHAL_IF_V2_INVALID_ARGUMENT;
+                }
+            }
+            const int32_t stride =
+                (_cfg.frame_buffer_stride != 0)
+                    ? _cfg.frame_buffer_stride
+                    : static_cast<int32_t>(lhal_if_v2_pixel_row_bytes(_cfg.native_format, _cfg.width));
+            if (stride < 0) {
+                return LHAL_IF_V2_UNSUPPORTED;
+            }
+            // Assume panel initially scans fb[0]; start drawing into fb[1].
+            _num_fbs      = _cfg.num_frame_buffers;
+            _presented_fb = 0u;
+            _draw_fb      = 1u;
+            _fb_stride    = stride;
             const lhal_if_v2_status_t st =
-                _fb.begin(_cfg.direct_fb, _cfg.width, _cfg.height, _cfg.native_format, _cfg.direct_fb_stride);
+                _fb.begin(_cfg.frame_buffers[_draw_fb], _cfg.width, _cfg.height, _cfg.native_format, _fb_stride);
             if (st != LHAL_IF_V2_OK) {
+                _num_fbs = 0u;
                 return st;
             }
-            _has_direct_fb = true;
+            _has_fb_backing = true;
+            _has_direct_fb  = _cfg.expose_direct_fb_on_multi_fb;
+        } else if (_cfg.direct_fb != nullptr) {
+            const int32_t stride =
+                (_cfg.direct_fb_stride != 0)
+                    ? _cfg.direct_fb_stride
+                    : static_cast<int32_t>(lhal_if_v2_pixel_row_bytes(_cfg.native_format, _cfg.width));
+            if (_cfg.blitter.valid() && stride < 0) {
+                return LHAL_IF_V2_UNSUPPORTED;
+            }
+            _num_fbs   = 1u;
+            _draw_fb   = 0u;
+            _fb_stride = stride;
+            const lhal_if_v2_status_t st =
+                _fb.begin(_cfg.direct_fb, _cfg.width, _cfg.height, _cfg.native_format, _fb_stride);
+            if (st != LHAL_IF_V2_OK) {
+                _num_fbs = 0u;
+                return st;
+            }
+            _has_fb_backing = true;
+            _has_direct_fb  = true;
         }
 
         _token = lhal::v2::display::detail::nextToken();
@@ -333,15 +507,30 @@ public:
     void end() noexcept
     {
         _token = 0u;
+        if (_blitter_async_pending) {
+            (void)drainBlitterAsyncIfPending(UINT32_MAX);
+        }
+        _blitter_async_pending = false;
         if (_async_pending) {
             (void)waitSyncIfNeeded(UINT32_MAX);
         }
         _async_pending = false;
-        if (_has_direct_fb) {
+        if (_has_fb_backing) {
             _fb.end();
-            _has_direct_fb = false;
+            _has_fb_backing = false;
         }
-        _cfg.panel = nullptr;
+        _has_direct_fb      = false;
+        _num_fbs            = 0u;
+        _presented_fb       = 0u;
+        _draw_fb            = 0u;
+        _draw_dirty         = false;
+        _draw_cpu_dirty     = false;
+        _draw_blitter_dirty = false;
+        _blitter_dma_vis    = false;
+        _blitter_async      = false;
+        _pending_vsync_wait = false;
+        _pending_vsync_rem  = 0u;
+        _cfg.panel          = nullptr;
     }
 
     lhal_if::v2::DisplayHandle handle() noexcept
@@ -441,12 +630,20 @@ private:
         if (out_info == nullptr) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
-        uint32_t caps = LHAL_IF_V2_DISPLAY_CAP_TRANSFORM | LHAL_IF_V2_DISPLAY_CAP_POWER;
-        if (self->_cfg.wait_done_cb != nullptr) {
+        uint32_t caps                = LHAL_IF_V2_DISPLAY_CAP_TRANSFORM | LHAL_IF_V2_DISPLAY_CAP_POWER;
+        const bool sync_only_fb_path = (self->_num_fbs >= 2u) || (self->_has_fb_backing && self->_cfg.blitter.valid());
+        if ((self->_cfg.wait_done_cb != nullptr && !sync_only_fb_path) ||
+            (self->_has_fb_backing && self->_blitter_async)) {
             caps |= LHAL_IF_V2_DISPLAY_CAP_ASYNC_WRITE;
         }
+        if (self->_has_fb_backing) {
+            caps |= LHAL_IF_V2_DISPLAY_CAP_READ;
+        }
         if (self->_has_direct_fb) {
-            caps |= LHAL_IF_V2_DISPLAY_CAP_READ | LHAL_IF_V2_DISPLAY_CAP_DIRECT_FB;
+            caps |= LHAL_IF_V2_DISPLAY_CAP_DIRECT_FB;
+        }
+        if (self->_num_fbs >= 2u) {
+            caps |= LHAL_IF_V2_DISPLAY_CAP_DOUBLE_BUFFERED;
         }
         out_info->width         = self->logicalWidth();
         out_info->height        = self->logicalHeight();
@@ -471,7 +668,9 @@ private:
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         const bool is_async = (flags & LHAL_IF_V2_DISPLAY_FLAG_ASYNC) != 0u;
-        if (is_async && self->_cfg.wait_done_cb == nullptr) {
+        const bool can_async_write =
+            (self->_cfg.wait_done_cb != nullptr) || (self->_has_fb_backing && self->_blitter_async);
+        if (is_async && !can_async_write) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
         if (src->width == 0u || src->height == 0u) {
@@ -480,7 +679,8 @@ private:
         if (src->data == nullptr || src->format == nullptr || src->stride_bytes == 0) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
-        if (!lhal_if_v2_pixel_format_equals(src->format, self->_cfg.native_format)) {
+        const bool use_blitter = self->_has_fb_backing && self->_cfg.blitter.valid();
+        if (!use_blitter && !lhal_if_v2_pixel_format_equals(src->format, self->_cfg.native_format)) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
         if (!self->checkRect(dst_x, dst_y, src->width, src->height)) {
@@ -499,6 +699,82 @@ private:
             if (dst != LHAL_IF_V2_OK) {
                 return dst;
             }
+        }
+
+        // Framebuffer-backed path with injected 2D blitter (supports non-native conversion).
+        if (use_blitter) {
+            if (is_async && !self->_blitter_async) {
+                return LHAL_IF_V2_UNSUPPORTED;
+            }
+            if (self->_pending_vsync_wait || self->_fb.isLocked()) {
+                return LHAL_IF_V2_BUSY;
+            }
+            void* draw_ptr = self->currentDrawFbPtr();
+            // If prior CPU writes remain un-flushed on this draw buffer, flush
+            // them before invoking the blitter regardless of CAP_DMA_VISIBLE
+            // (a composite blitter without sync_cb may still run PPA SRM, which
+            // invalidates full destination row spans without C2M).
+            if (self->_draw_cpu_dirty) {
+                const lhal_if_v2_status_t dst_drain = self->drainBlitterAsyncIfPending(UINT32_MAX);
+                if (dst_drain != LHAL_IF_V2_OK) {
+                    return dst_drain;
+                }
+                const lhal_if_v2_status_t sst = self->syncDrawFbCpuCache(draw_ptr);
+                if (sst != LHAL_IF_V2_OK) {
+                    return sst;
+                }
+                self->_draw_cpu_dirty = false;
+            }
+            lhal_if_v2_image_view_t dst_view{
+                draw_ptr, self->_cfg.native_format, self->_fb_stride, src->width, src->height, dst_x, dst_y};
+            const lhal_if_v2_status_t st =
+                is_async
+                    ? self->_cfg.blitter.submitBlit(lhal_if::v2::ImageView{dst_view}, lhal_if::v2::ImageConstView{*src})
+                    : self->_cfg.blitter.blit(lhal_if::v2::ImageView{dst_view}, lhal_if::v2::ImageConstView{*src});
+            if (st == LHAL_IF_V2_OK) {
+                if (is_async) {
+                    self->_blitter_async_pending = true;
+                } else {
+                    self->_blitter_async_pending = false;
+                }
+                self->_draw_dirty         = true;
+                self->_draw_blitter_dirty = true;
+                if (!self->_blitter_dma_vis) {
+                    self->_draw_cpu_dirty = true;
+                }
+                return LHAL_IF_V2_OK;
+            }
+            if (st == LHAL_IF_V2_UNSUPPORTED && lhal_if_v2_pixel_format_equals(src->format, self->_cfg.native_format)) {
+                const lhal_if_v2_status_t dst_drain = self->drainBlitterAsyncIfPending(UINT32_MAX);
+                if (dst_drain != LHAL_IF_V2_OK) {
+                    return dst_drain;
+                }
+                const lhal_if_v2_status_t fst =
+                    self->_fb.handle().writeRect(dst_x, dst_y, lhal_if::v2::ImageConstView{*src}, 0u);
+                if (fst == LHAL_IF_V2_OK) {
+                    self->_draw_dirty     = true;
+                    self->_draw_cpu_dirty = true;
+                }
+                return fst;
+            }
+            return st;
+        }
+
+        // Multi-FB CPU fallback when no blitter is injected (native format only).
+        if (self->_num_fbs >= 2u) {
+            if (is_async) {
+                return LHAL_IF_V2_UNSUPPORTED;
+            }
+            if (self->_pending_vsync_wait || self->_fb.isLocked()) {
+                return LHAL_IF_V2_BUSY;
+            }
+            const lhal_if_v2_status_t st =
+                self->_fb.handle().writeRect(dst_x, dst_y, lhal_if::v2::ImageConstView{*src}, 0u);
+            if (st == LHAL_IF_V2_OK) {
+                self->_draw_dirty     = true;
+                self->_draw_cpu_dirty = true;
+            }
+            return st;
         }
 
         const uint32_t packed_row = lhal_if_v2_pixel_row_bytes(self->_cfg.native_format, src->width);
@@ -631,8 +907,12 @@ private:
         if (dst == nullptr) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
-        if (!self->_has_direct_fb) {
+        if (!self->_has_fb_backing) {
             return LHAL_IF_V2_UNSUPPORTED;
+        }
+        const lhal_if_v2_status_t bdrain = self->drainBlitterAsyncIfPending(UINT32_MAX);
+        if (bdrain != LHAL_IF_V2_OK) {
+            return bdrain;
         }
         return self->_fb.handle().readRect(src_x, src_y, lhal_if::v2::ImageView{*dst});
     }
@@ -659,8 +939,38 @@ private:
                 return dst;
             }
         }
-        if (self->_has_direct_fb) {
-            return self->_fb.handle().fillRect(*rect, raw_color, 0u);
+        if (self->_has_fb_backing) {
+            if (self->_pending_vsync_wait || self->_fb.isLocked()) {
+                return LHAL_IF_V2_BUSY;
+            }
+            const lhal_if_v2_status_t bdrain = self->drainBlitterAsyncIfPending(UINT32_MAX);
+            if (bdrain != LHAL_IF_V2_OK) {
+                return bdrain;
+            }
+            if (self->_cfg.blitter.valid()) {
+                void* draw_ptr = self->currentDrawFbPtr();
+                lhal_if_v2_image_view_t dst_view{
+                    draw_ptr, self->_cfg.native_format, self->_fb_stride, rect->w, rect->h, rect->x, rect->y};
+                const lhal_if_v2_status_t bst =
+                    self->_cfg.blitter.fillRect(lhal_if::v2::ImageView{dst_view}, raw_color, 0u);
+                if (bst == LHAL_IF_V2_OK) {
+                    self->_draw_dirty         = true;
+                    self->_draw_blitter_dirty = true;
+                    if (!self->_blitter_dma_vis) {
+                        self->_draw_cpu_dirty = true;
+                    }
+                    return LHAL_IF_V2_OK;
+                }
+                if (bst != LHAL_IF_V2_UNSUPPORTED) {
+                    return bst;
+                }
+            }
+            const lhal_if_v2_status_t fst = self->_fb.handle().fillRect(*rect, raw_color, 0u);
+            if (fst == LHAL_IF_V2_OK) {
+                self->_draw_dirty     = true;
+                self->_draw_cpu_dirty = true;
+            }
+            return fst;
         }
 
         const uint8_t bpx         = self->_cfg.native_format->bytes_per_pixel;
@@ -765,8 +1075,15 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
-        if (flags != 0u) {
+        if ((flags & ~static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT)) != 0u) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        const bool no_present = (flags & LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT) != 0u;
+        if (self->_blitter_async_pending) {
+            const lhal_if_v2_status_t bst = self->drainBlitterAsyncIfPending(timeout_us);
+            if (bst != LHAL_IF_V2_OK) {
+                return bst;
+            }
         }
         if (self->_async_pending) {
             const lhal_if_v2_status_t st = self->waitSyncIfNeeded(timeout_us);
@@ -777,18 +1094,92 @@ private:
                 return st;
             }
         }
+        if (no_present) {
+            return LHAL_IF_V2_OK;
+        }
+        if (self->_num_fbs >= 2u) {
+            // If a prior present already switched the panel and is still
+            // waiting for the next draw buffer to leave scan-out, resume only
+            // the VSYNC wait without re-presenting.
+            if (self->_pending_vsync_wait) {
+                return self->waitForNextDrawFbFree(timeout_us);
+            }
+            // Contract: a flush with no writes since the last successful present
+            // MUST NOT swap/rotate the presented buffer.
+            if (!self->_draw_dirty) {
+                return LHAL_IF_V2_OK;
+            }
+            if (self->_fb.isLocked()) {
+                return LHAL_IF_V2_BUSY;
+            }
+            if (self->_cfg.present_cb != nullptr) {
+                const lhal_if_v2_image_rect_t* hint = rect;
+                lhal_if_v2_image_rect_t fb_dirty{};
+                if (hint == nullptr && !self->_draw_blitter_dirty && self->_fb.hasDirtyRect()) {
+                    fb_dirty = self->_fb.dirtyRect();
+                    hint     = &fb_dirty;
+                }
+                const lhal_if_v2_status_t pst = self->_cfg.present_cb(self->_cfg.user_ctx, hint, timeout_us);
+                if (pst == LHAL_IF_V2_OK) {
+                    self->advanceMultiFbAfterPresent();
+                }
+                return pst;
+            }
+            // Built-in multi-FB present: switch panel `cur_fb_index` via
+            // `esp_lcd_panel_draw_bitmap`. Pass 1 row when writes are already
+            // DMA-visible (O(1) swap without full-FB cache writeback), or full
+            // height when CPU writes need C2M sync.
+            void* present_fb      = self->_cfg.frame_buffers[self->_draw_fb];
+            const int sync_height = self->_draw_cpu_dirty ? static_cast<int>(self->_cfg.height) : 1;
+            const esp_err_t err =
+                esp_lcd_panel_draw_bitmap(self->_cfg.panel, 0, 0, self->_cfg.width, sync_height, present_fb);
+            if (err != ESP_OK) {
+                return mapEspErr(err);
+            }
+            // Panel `cur_fb_index` is now committed to `present_fb`. Record
+            // when the previously presented FB was released from front scan-out,
+            // advance `_draw_fb` immediately so callers can never overwrite the
+            // newly presented FB, then wait until the new `_draw_fb` is free.
+            const uint8_t prev_presented = self->_presented_fb;
+            if (self->_cfg.get_vsync_seq_cb != nullptr) {
+                self->_fb_released_seq[prev_presented] = self->_cfg.get_vsync_seq_cb(self->_cfg.user_ctx);
+                self->_fb_has_released[prev_presented] = true;
+            } else if (self->_cfg.wait_vsync_cb != nullptr) {
+                self->_pending_vsync_rem = (self->_num_fbs == 2u) ? 2u : 1u;
+            }
+            self->advanceMultiFbAfterPresent();
+            self->_pending_vsync_wait = (self->_cfg.wait_vsync_cb != nullptr);
+            if (!self->_pending_vsync_wait) {
+                return LHAL_IF_V2_OK;
+            }
+            return self->waitForNextDrawFbFree(timeout_us);
+        }
         if (self->_cfg.present_cb != nullptr) {
             const lhal_if_v2_image_rect_t* hint = rect;
             lhal_if_v2_image_rect_t fb_dirty{};
-            if (hint == nullptr && self->_has_direct_fb && self->_fb.hasDirtyRect()) {
+            if (hint == nullptr && self->_has_direct_fb && !self->_draw_blitter_dirty && self->_fb.hasDirtyRect()) {
                 fb_dirty = self->_fb.dirtyRect();
                 hint     = &fb_dirty;
             }
             const lhal_if_v2_status_t pst = self->_cfg.present_cb(self->_cfg.user_ctx, hint, timeout_us);
-            if (pst == LHAL_IF_V2_OK && self->_has_direct_fb) {
+            if (pst == LHAL_IF_V2_OK && self->_has_fb_backing) {
                 self->_fb.clearDirtyRect();
+                self->_draw_dirty         = false;
+                self->_draw_cpu_dirty     = false;
+                self->_draw_blitter_dirty = false;
             }
             return pst;
+        }
+        if (self->_has_fb_backing && self->_draw_cpu_dirty) {
+            const esp_err_t err = esp_lcd_panel_draw_bitmap(self->_cfg.panel, 0, 0, self->_cfg.width, self->_cfg.height,
+                                                            self->_cfg.direct_fb);
+            if (err != ESP_OK) {
+                return mapEspErr(err);
+            }
+            self->_fb.clearDirtyRect();
+            self->_draw_dirty         = false;
+            self->_draw_cpu_dirty     = false;
+            self->_draw_blitter_dirty = false;
         }
         return LHAL_IF_V2_OK;
     }
@@ -824,6 +1215,13 @@ private:
         if (!self->_has_direct_fb) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
+        if (self->_pending_vsync_wait) {
+            return LHAL_IF_V2_BUSY;
+        }
+        const lhal_if_v2_status_t bdrain = self->drainBlitterAsyncIfPending(timeout_us);
+        if (bdrain != LHAL_IF_V2_OK) {
+            return bdrain;
+        }
         auto h = self->_fb.handle();
         return h.extDirectFb()->lock_fb(h.raw.ctx, h.raw.token, out_view, timeout_us);
     }
@@ -838,8 +1236,13 @@ private:
         if (!self->_has_direct_fb) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
-        auto h = self->_fb.handle();
-        return h.extDirectFb()->unlock_fb(h.raw.ctx, h.raw.token, dirty_rect);
+        auto h                       = self->_fb.handle();
+        const lhal_if_v2_status_t st = h.extDirectFb()->unlock_fb(h.raw.ctx, h.raw.token, dirty_rect);
+        if (st == LHAL_IF_V2_OK && (dirty_rect == nullptr || (dirty_rect->w > 0u && dirty_rect->h > 0u))) {
+            self->_draw_dirty     = true;
+            self->_draw_cpu_dirty = true;
+        }
+        return st;
     }
 
     static lhal_if_v2_status_t extSetTransform(void* ctx, uint64_t token, uint32_t transform_flags) noexcept
@@ -853,13 +1256,13 @@ private:
         if ((transform_flags & ~kAll) != 0u) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
-        if (self->_async_pending || (self->_has_direct_fb && self->_fb.isLocked())) {
+        if (self->_async_pending || self->_blitter_async_pending || (self->_has_direct_fb && self->_fb.isLocked())) {
             return LHAL_IF_V2_BUSY;
         }
         if (!self->_cfg.allow_transform && transform_flags != 0u) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
-        if (self->_has_direct_fb && (transform_flags & LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY) != 0u) {
+        if (self->_has_fb_backing && (transform_flags & LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY) != 0u) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
         const bool swap_xy  = (transform_flags & LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY) != 0u;
@@ -921,6 +1324,10 @@ private:
         const uint32_t row_bytes = lhal_if_v2_pixel_row_bytes(self->_cfg.native_format, rect->w);
         if (rect->h > SIZE_MAX / row_bytes) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        const lhal_if_v2_status_t bdrained = self->drainBlitterAsyncIfPending(UINT32_MAX);
+        if (bdrained != LHAL_IF_V2_OK) {
+            return bdrained;
         }
         const lhal_if_v2_status_t drained = self->drainAsyncIfPending();
         if (drained != LHAL_IF_V2_OK) {
@@ -995,12 +1402,112 @@ private:
         &EspLcdDisplay::extWriteRectFrom,
     };
 
+    void* currentDrawFbPtr() const noexcept
+    {
+        return (_num_fbs >= 2u) ? _cfg.frame_buffers[_draw_fb] : _cfg.direct_fb;
+    }
+
+    lhal_if_v2_status_t syncDrawFbCpuCache(void* draw_ptr) const noexcept
+    {
+#if LHAL_V2_ESP_LCD_HAS_CACHE_MSYNC
+        if (draw_ptr == nullptr || _fb_stride <= 0) {
+            return LHAL_IF_V2_OK;
+        }
+        const size_t bytes = static_cast<size_t>(_fb_stride) * static_cast<size_t>(_cfg.height);
+        const esp_err_t err =
+            esp_cache_msync(draw_ptr, bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+        if (err == ESP_OK || err == ESP_ERR_INVALID_ARG) {
+            return LHAL_IF_V2_OK;
+        }
+        return LHAL_IF_V2_IO_ERROR;
+#else
+        (void)draw_ptr;
+        return LHAL_IF_V2_OK;
+#endif
+    }
+
+    void advanceMultiFbAfterPresent() noexcept
+    {
+        _fb.clearDirtyRect();
+        _draw_dirty         = false;
+        _draw_cpu_dirty     = false;
+        _draw_blitter_dirty = false;
+        _presented_fb       = _draw_fb;
+        _draw_fb            = static_cast<uint8_t>((_draw_fb + 1u) % _num_fbs);
+        (void)_fb.begin(_cfg.frame_buffers[_draw_fb], _cfg.width, _cfg.height, _cfg.native_format, _fb_stride);
+    }
+
+    lhal_if_v2_status_t waitForNextDrawFbFree(uint32_t timeout_us) noexcept
+    {
+        if (_cfg.wait_vsync_cb == nullptr) {
+            _pending_vsync_wait = false;
+            _pending_vsync_rem  = 0u;
+            return LHAL_IF_V2_OK;
+        }
+        if (_cfg.get_vsync_seq_cb != nullptr) {
+            if (_fb_has_released[_draw_fb]) {
+                while (static_cast<uint32_t>(_cfg.get_vsync_seq_cb(_cfg.user_ctx) - _fb_released_seq[_draw_fb]) <
+                       static_cast<uint32_t>(_vsync_guard_edges)) {
+                    if (timeout_us == 0u) {
+                        return LHAL_IF_V2_BUSY;
+                    }
+                    const lhal_if_v2_status_t st = _cfg.wait_vsync_cb(_cfg.user_ctx, timeout_us);
+                    if (st != LHAL_IF_V2_OK) {
+                        return st;
+                    }
+                }
+            }
+            _pending_vsync_wait = false;
+            return LHAL_IF_V2_OK;
+        }
+        while (_pending_vsync_rem > 0u) {
+            const lhal_if_v2_status_t st = _cfg.wait_vsync_cb(_cfg.user_ctx, timeout_us);
+            if (st != LHAL_IF_V2_OK) {
+                if (timeout_us == 0u && st == LHAL_IF_V2_TIMEOUT_ERROR) {
+                    return LHAL_IF_V2_BUSY;
+                }
+                return st;
+            }
+            --_pending_vsync_rem;
+        }
+        _pending_vsync_wait = false;
+        return LHAL_IF_V2_OK;
+    }
+
+    lhal_if_v2_status_t drainBlitterAsyncIfPending(uint32_t timeout_us) noexcept
+    {
+        if (!_blitter_async_pending) {
+            return LHAL_IF_V2_OK;
+        }
+        const lhal_if_v2_status_t st = _cfg.blitter.waitIdle(timeout_us);
+        if (st == LHAL_IF_V2_OK) {
+            _blitter_async_pending = false;
+        }
+        return st;
+    }
+
     EspLcdDisplayConfig _cfg{nullptr, 0u, 0u, nullptr};
     lhal::v2::display::FramebufferDisplay _fb{};
-    uint64_t _token     = 0u;
-    uint32_t _transform = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
-    bool _async_pending = false;
-    bool _has_direct_fb = false;
+    uint64_t _token            = 0u;
+    uint32_t _transform        = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+    int32_t _fb_stride         = 0;
+    uint8_t _num_fbs           = 0u;
+    uint8_t _presented_fb      = 0u;
+    uint8_t _draw_fb           = 0u;
+    uint8_t _pending_vsync_rem = 0u;
+    uint8_t _vsync_guard_edges = 2u;
+    uint32_t _fb_released_seq[EspLcdDisplayConfig::kMaxFrameBuffers]{};
+    bool _fb_has_released[EspLcdDisplayConfig::kMaxFrameBuffers]{};
+    bool _async_pending         = false;
+    bool _has_direct_fb         = false;
+    bool _has_fb_backing        = false;
+    bool _draw_dirty            = false;
+    bool _draw_cpu_dirty        = false;
+    bool _draw_blitter_dirty    = false;
+    bool _blitter_dma_vis       = false;
+    bool _blitter_async         = false;
+    bool _blitter_async_pending = false;
+    bool _pending_vsync_wait    = false;
 };
 
 }  // namespace lhal::v2::variants::frameworks::espidf::display

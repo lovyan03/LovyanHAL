@@ -19,6 +19,7 @@ enum class usage_t : uint8_t {
     Temp,
     Persistent,
     PersistentSlow,
+    PersistentDma,
 };
 
 struct FallbackOps {
@@ -134,10 +135,13 @@ public:
 
     /// Allocates a buffer.
     ///
-    /// Temporary allocations use the internal fixed-block pool first and
-    /// fall back to the configured fallback allocator when the pool cannot
-    /// satisfy the request.
-    /// On ESP-IDF, Temp returns 64-byte-aligned, DMA-capable internal RAM.
+    /// Temporary allocations (`usage_t::Temp`) use the internal fixed-block
+    /// pool first and fall back to the configured fallback allocator when the
+    /// pool cannot satisfy the request.
+    /// `usage_t::PersistentDma` bypasses the shared temp pool and allocates
+    /// long-lived DMA-capable memory directly from the fallback allocator.
+    /// On ESP-IDF, both `Temp` and `PersistentDma` return 64-byte-aligned,
+    /// DMA-capable internal RAM.
     void* allocate(size_t size, usage_t usage = usage_t::Temp);
 
     /// Reallocates a buffer while preserving existing data.

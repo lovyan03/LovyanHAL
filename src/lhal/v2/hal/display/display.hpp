@@ -7,9 +7,11 @@
 #ifndef LHAL_V2_HAL_DISPLAY_DISPLAY_HPP_
 #define LHAL_V2_HAL_DISPLAY_DISPLAY_HPP_
 
+#include "blitter.hpp"
 #include "framebuffer.hpp"
 #include "spi_display.hpp"
 #include "spi_panel_config.hpp"
+#include "strip_session.hpp"
 #include "write_rect_source.hpp"
 
 // When defined, LHAL_CONFIG_DISPLAY_ESP_LCD must have a numeric value of 0 or 1.
@@ -32,6 +34,7 @@
 
 namespace lhal::v2::display {
 
+using lhal_if::v2::BlitterHandle;
 using lhal_if::v2::DisplayHandle;
 using lhal_if::v2::ImageConstView;
 using lhal_if::v2::ImageView;

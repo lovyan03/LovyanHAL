@@ -252,9 +252,10 @@ TEST(LhalIfDisplay, ValidationErrorsAndTokenLifecycle)
     lhal_if_v2_image_const_view_t zero_stride{px.data(), lhal_if_v2_pixel_format_gray8(), 0, 2u, 2u, 0u, 0u};
     EXPECT_EQ(h.raw.ops->write_rect(h.raw.ctx, h.raw.token, 0u, 0u, &zero_stride, 0u), LHAL_IF_V2_INVALID_ARGUMENT);
 
-    // Reserved flags rejected
+    // Reserved flags rejected (bit 0 is FLUSH_NO_PRESENT)
     EXPECT_EQ(h.fillRect({0u, 0u, 1u, 1u}, 0xFFu, 1u), LHAL_IF_V2_INVALID_ARGUMENT);
-    EXPECT_EQ(h.flush(nullptr, 0u, 1u), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(h.flush(nullptr, 0u, LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT), LHAL_IF_V2_OK);
+    EXPECT_EQ(h.flush(nullptr, 0u, 1u << 1), LHAL_IF_V2_INVALID_ARGUMENT);
 
     // Non-native format & FLAG_ASYNC -> UNSUPPORTED
     ImageConstView wrong_fmt(px.data(), lhal_if_v2_pixel_format_rgb565_le(), 1u, 1u);

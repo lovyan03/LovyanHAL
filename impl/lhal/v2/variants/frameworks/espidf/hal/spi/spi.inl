@@ -248,7 +248,11 @@ void Bus_espidf::_releaseSlot(size_t index, bool commit_lease)
         }
     };
     returnPoolBlock(slot);
-    if (!_queued_count) returnPoolBlock(slots[index ^ 1u]);
+    if (!_queued_count) {
+        for (size_t i = 0; i < kDmaSlotCount; ++i) {
+            returnPoolBlock(slots[i]);
+        }
+    }
     slot.chunk       = {};
     slot.transaction = {};
 }
@@ -359,12 +363,21 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
             if (lease.len != 0) {
                 data::detail::SourceZeroCopy::releaseDmaLease(*_transfer_src, lease, false);
             }
-            // Do not fall through to peek()-based bounce staging while an
-            // earlier zero-copy lease is still in flight: peek() reads from the
+            // Do not fall through to peek()-based bounce staging while any
+            // zero-copy lease is still in flight: peek() reads from the
             // committed cursor, which does not advance until that lease completes.
-            if (_queued_count != 0 && slots[_queue_head].lease_source != nullptr) {
-                return {};
+            for (size_t i = 0; i < _queued_count; ++i) {
+                if (slots[(_queue_head + i) % kDmaSlotCount].lease_source != nullptr) {
+                    return {};
+                }
             }
+        }
+
+        // Bounce-staged chunks stay bounded to 2 in-flight descriptors so they
+        // never consume more than two temp-pool blocks at once; only zero-copy
+        // DMA leases expand up to kDmaSlotCount.
+        if (_queued_count >= 2u) {
+            return {};
         }
 
         // Borrow staging memory only for the lengths this chunk will put on
@@ -373,14 +386,43 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
         uint8_t* tx_buf = nullptr;
         uint8_t* rx_buf = nullptr;
         auto acquire    = [&](size_t tx_len, size_t rx_len, uint8_t*& tx_stage) {
-            // A single available buffer can follow the rotating queue head.
-            // Never move storage while either descriptor belongs to the driver.
-            auto& other        = slots[index ^ 1u];
+            // Available fallback buffers on idle slots can follow the rotating
+            // queue head so repeated bounce chunks reuse at most 2 fallback
+            // buffers across the 6-slot ring. Never move storage that belongs
+            // to an in-flight descriptor.
+            const size_t other_index = (index + 1u) % kDmaSlotCount;
+            auto& other              = slots[other_index];
+            auto isSlotInFlight      = [&](size_t s) {
+                for (size_t q = 0u; q < _queued_count; ++q) {
+                    if ((_queue_head + q) % kDmaSlotCount == s) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto reuseFallback = [&](DmaSlot& target, size_t needed, size_t exclude_a, size_t exclude_b) {
+                if (needed == 0u || target.bounce_capacity >= needed) {
+                    return;
+                }
+                for (size_t i = 0; i < kDmaSlotCount; ++i) {
+                    if (i == exclude_a || i == exclude_b || isSlotInFlight(i)) {
+                        continue;
+                    }
+                    auto& cand = slots[i];
+                    if (cand.bounce_capacity >= needed) {
+                        std::swap(target.bounce_buf, cand.bounce_buf);
+                        std::swap(target.bounce_capacity, cand.bounce_capacity);
+                        return;
+                    }
+                }
+            };
             const size_t first = tx_len ? tx_len : rx_len;
-            if (!_queued_count && slot.bounce_capacity < first && other.bounce_capacity >= first &&
-                (!tx_len || slot.bounce_capacity >= rx_len)) {
-                std::swap(slot.bounce_buf, other.bounce_buf);
-                std::swap(slot.bounce_capacity, other.bounce_capacity);
+            if (tx_len != 0u && rx_len != 0u) {
+                // Full-duplex chunks only run when _queued_count == 0.
+                reuseFallback(slot, first, index, other_index);
+                reuseFallback(other, rx_len, index, other_index);
+            } else {
+                reuseFallback(slot, first, index, index);
             }
             if (tx_len != 0) {
                 tx_buf = staging(slot, tx_len);
@@ -1235,6 +1277,32 @@ result_t<bool> Bus_espidf::deferredTxDrainedBackend(bus::OperationContext<spi::M
     auto advanced = _advanceTransfer();
     if (!advanced.has_value()) return lhal::v2::make_unexpected(advanced.error());
     return _queued_count == 0 && _tx_remaining == 0 && _rx_remaining == 0;
+}
+
+result_t<bool> Bus_espidf::waitTransferStepBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
+{
+    auto* owner = &bus::OperationSlot::contextOwner(context);
+    if (_transfer_owner != owner) {
+        return false;
+    }
+    if (_advancing_transfer) {
+        return lhal::v2::make_unexpected(error::error_t::BUSY);
+    }
+    if (_queued_count == 0 && _tx_remaining == 0 && _rx_remaining == 0) {
+        return false;
+    }
+    if (_queued_count != 0) {
+        auto collected = _collectChunk(portMAX_DELAY);
+        if (!collected.has_value()) {
+            _failTransfer(collected.error());
+            return lhal::v2::make_unexpected(collected.error());
+        }
+    }
+    auto advanced = _advanceTransfer();
+    if (!advanced.has_value()) {
+        return lhal::v2::make_unexpected(advanced.error());
+    }
+    return _queued_count != 0 || _tx_remaining != 0 || _rx_remaining != 0;
 }
 
 }  // namespace lhal::v2::spi

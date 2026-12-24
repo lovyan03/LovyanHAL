@@ -399,7 +399,7 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
-        if (flags != 0u) {
+        if ((flags & ~static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT)) != 0u) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         if (self->_locked) {

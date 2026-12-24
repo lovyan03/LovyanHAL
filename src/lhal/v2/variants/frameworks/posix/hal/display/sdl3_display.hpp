@@ -425,6 +425,9 @@ private:
         if (st != LHAL_IF_V2_OK) {
             return st;
         }
+        if ((flags & LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT) != 0u) {
+            return LHAL_IF_V2_OK;
+        }
         return self->presentToSdl();
     }
 

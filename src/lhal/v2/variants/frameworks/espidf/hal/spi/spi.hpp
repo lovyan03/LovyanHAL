@@ -220,6 +220,7 @@ protected:
     result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
     bool transferBusyBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
     result_t<bool> deferredTxDrainedBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+    result_t<bool> waitTransferStepBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
 
 private:
     bus::CloseOutcome teardownBackend(void);
@@ -296,14 +297,16 @@ private:
     bool _access_dc_configured          = false;
     uint8_t _access_unsupported_flags   = 0u;
 
-    // Two transactions may be queued. A full-duplex chunk borrows a second
-    // slot's bounce for RX and keeps the Sink's single outstanding lend.
-    // TX-only DMA-capable runs pass the source pointer through with no bounce
-    // and can therefore use larger zero-copy DMA chunks up to kMaxZeroCopyChunk
-    // (32767 & ~63 = 32704: strictly below the 18-bit length field boundary).
+    // Up to kDmaSlotCount zero-copy TX DMA leases may be queued concurrently;
+    // bounce-staged chunks stay bounded to 2 in-flight slots. A full-duplex
+    // chunk borrows a second slot's bounce for RX and keeps the Sink's single
+    // outstanding lend. TX-only DMA-capable runs pass the source pointer
+    // through with no bounce and can therefore use larger zero-copy DMA chunks
+    // up to kMaxZeroCopyChunk (32767 & ~63 = 32704: strictly below the 18-bit
+    // length field boundary).
     static constexpr size_t kMaxDmaChunk      = 1280;
     static constexpr size_t kMaxZeroCopyChunk = 32704;
-    static constexpr size_t kDmaSlotCount     = 2;
+    static constexpr size_t kDmaSlotCount     = 6;
     struct DmaSlot {
         ::spi_transaction_t transaction{};
         espidf_detail::DataChunk chunk{};

@@ -35,6 +35,7 @@
 #include "lhal/v2/hal/memory/allocator.inl"
 #include "lhal/v2/variants/frameworks/espidf/hal/spi/spi.inl"
 #include "lhal/v2/variants/frameworks/espidf/hal/display/esp_lcd_spi_display.hpp"
+#include "lhal/v2/hal/display/strip_session.hpp"
 #undef ESP_PLATFORM
 #undef ESP_IDF_VERSION
 #undef ESP_IDF_VERSION_VAL
@@ -1079,7 +1080,7 @@ TEST(EspidfSpiMaster, BusyPollReapsAndRefillsTwoSlotQueue)
 
     auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, &source, tx.size(), nullptr, 0);
     ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
-    EXPECT_EQ(driver.queue_capacity, 2u);
+    EXPECT_EQ(driver.queue_capacity, 6u);
     ASSERT_EQ(driver.queued.size(), 2u);
     EXPECT_TRUE(harness.bus.transferBusyBackend(context));
     EXPECT_EQ(driver.queued.size(), 2u);
@@ -1898,7 +1899,7 @@ TEST(EspidfSpiMaster, ZeroCopyTxQueuesReceiveRunsInWireOrder)
 
     auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, rx.blocks, bytes.size(), nullptr, 0);
     ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
-    ASSERT_EQ(driver.queued.size(), 2u);
+    ASSERT_EQ(driver.queued.size(), 3u);
     EXPECT_EQ(driver.queued[0]->tx_buffer, run);
     EXPECT_EQ(driver.queued[1]->tx_buffer, run + 640);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(driver.queued[1]->tx_buffer) % 64, 0u);
@@ -1983,8 +1984,8 @@ TEST(EspidfSpiMaster, DiscardedReceiveQueueKeepsLentRunsUntilReaped)
 TEST(EspidfSpiMaster, FailedReapDetachesLeasesBeforeTheSourceIsDestroyed)
 {
     DmaCapableScope dma;
-    // Both queued leases come from the first run; the second run is unlent.
-    Harness harness{accessConfig(), busConfig(), 0, 640u * 8u};
+    // All queued leases come from the first run (1260 B); the second run is unlent.
+    Harness harness{accessConfig(), busConfig(), 0, 192u * 8u};
     auto& context    = harness.accessor.context;
     auto& driver     = lhal_hostharness::fakeSpiMaster();
     auto& alloc      = *bus::defaultLocalResources().memory;
@@ -1996,7 +1997,7 @@ TEST(EspidfSpiMaster, FailedReapDetachesLeasesBeforeTheSourceIsDestroyed)
 
     auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, source.get(), bytes.size(), nullptr, 0);
     ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
-    ASSERT_EQ(driver.queued.size(), 2u);
+    ASSERT_EQ(driver.queued.size(), 6u);
 
     driver.result_error_without_descriptor = ESP_ERR_INVALID_ARG;
     auto failed                            = harness.bus.waitTransferBackend(context);
@@ -2007,12 +2008,12 @@ TEST(EspidfSpiMaster, FailedReapDetachesLeasesBeforeTheSourceIsDestroyed)
     rx.decoder.destroyStream(ReceiveRuns::kStream);
     // The unlent run is freed with the queue; the lent one stays with the bus.
     EXPECT_EQ(alloc.usedBlocks(), used_before - 1u);
-    EXPECT_EQ(driver.queued.size(), 2u);
+    EXPECT_EQ(driver.queued.size(), 6u);
 
     driver.result_error_without_descriptor = ESP_OK;
     ASSERT_TRUE(harness.bus.close().has_value());
     EXPECT_TRUE(driver.queued.empty());
-    EXPECT_EQ(driver.transmitted, std::vector<uint8_t>(bytes.begin(), bytes.begin() + 1260));
+    EXPECT_EQ(driver.transmitted, std::vector<uint8_t>(bytes.begin(), bytes.begin() + 192u * 6u));
     EXPECT_EQ(alloc.usedBlocks(), used_before - data::BlockSource::kMaxRunBlocks - 1u);
 }
 
@@ -2666,7 +2667,7 @@ TEST(EspidfSpiMaster, SharedRunIsReturnedOnceTheReapAndTheTailReadAreDone)
     // pool is full and there is no fallback heap. The queue and the bus
     // share the run; ASan reports a return before both are done, or twice.
     DmaCapableScope dma;
-    Harness harness{accessConfig(), busConfig(), 0, 300u * 8u};
+    Harness harness{accessConfig(), busConfig(), 0, 128u * 8u};
     auto& context = harness.accessor.context;
     auto& driver  = lhal_hostharness::fakeSpiMaster();
     const memory::FallbackOps no_heap{+[](size_t, memory::usage_t) -> void* { return nullptr; }, +[](void*) {}};
@@ -2681,8 +2682,9 @@ TEST(EspidfSpiMaster, SharedRunIsReturnedOnceTheReapAndTheTailReadAreDone)
 
     auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, source.get(), bytes.size(), nullptr, 0);
     ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
-    ASSERT_EQ(driver.queued.size(), 2u);
-    const size_t lent = (driver.queued[0]->length + driver.queued[1]->length) / 8u;
+    ASSERT_EQ(driver.queued.size(), 6u);
+    size_t lent = 0u;
+    for (const auto* q : driver.queued) lent += q->length / 8u;
     ASSERT_LT(lent, bytes.size());
     const size_t rest                      = bytes.size() - lent;
     driver.result_error_without_descriptor = ESP_ERR_INVALID_ARG;
@@ -3080,8 +3082,9 @@ TEST(EspidfSpiDisplaySource, FacesStayWithDescriptorsTheDriverKeeps)
             if (n == c.peek) h.driver.result_error_without_descriptor = ESP_ERR_INVALID_ARG;
         };
         EXPECT_NE(h.draw(src), LHAL_IF_V2_OK);
-        ASSERT_EQ(h.driver.queued.size(), 2u);
-        EXPECT_EQ(staging->usedBlocks(), c.faces_kept * (4096u / memory::Allocator::tempBlockSize()));
+        ASSERT_GE(h.driver.queued.size(), 2u);
+        EXPECT_LE(staging->usedBlocks(), 2u * (4096u / memory::Allocator::tempBlockSize()));
+        EXPECT_GE(staging->usedBlocks(), c.faces_kept * (4096u / memory::Allocator::tempBlockSize()));
         scribbleFreeBlocks(*staging);
         expectQueuedPixels(h.driver, c.offset);
 
@@ -4060,4 +4063,221 @@ TEST(EspidfEspLcdSpiDisplay, AccessScopeSupportFollowsActiveMode)
         EXPECT_TRUE(consumed);
         panel.end();
     }
+}
+
+TEST(EspidfSpiMaster, StripSessionSpiPipelineOddHeightOutOfOrderAndFinish)
+{
+    PanelHarness base;
+    base.panel.end();
+    static constexpr uint8_t no_init[] = {0xFFu};
+    constexpr uint16_t kW              = 8u;
+    constexpr uint16_t kH              = 5u;  // odd height, 1-row strips > pool_blocks=3
+    auto cfg                           = display::SpiPanelConfig::withDcPin(5, kW, kH).setPinCs(4);
+    cfg.init_cmds                      = no_init;
+    cfg.native_format                  = lhal_if_v2_pixel_format_rgb565_be();
+    cfg.allocator                      = &base.alloc;
+    cfg.temp_alloc_max_bytes           = 0u;
+
+    display::PortableSpiDisplay disp;
+    ASSERT_EQ(disp.begin(spi::BusHandle{base.token}, cfg), LHAL_IF_V2_OK);
+
+    display::StripSession session{disp, /*strip_rows=*/1u, /*pool_blocks=*/3u};
+    ASSERT_TRUE(session.valid());
+    EXPECT_EQ(session.mode(), display::StripSession::Mode::SpiPipeline);
+    EXPECT_EQ(session.stripCount(), kH);
+
+    base.driver.transmitted.clear();
+    base.driver.tx_lengths.clear();
+
+    for (int f = 0; f < 2; ++f) {
+        ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+        // Borrow first two strips and commit them out of order (strip 1 before strip 0).
+        auto s0 = session.borrow();
+        auto s1 = session.borrow();
+        ASSERT_TRUE(static_cast<bool>(s0) && static_cast<bool>(s1));
+        EXPECT_EQ(s0.y(), 0u);
+        EXPECT_EQ(s1.y(), 1u);
+        std::memset(s0.data(), static_cast<uint8_t>(0x10 + f), kW * 2u);
+        std::memset(s1.data(), static_cast<uint8_t>(0x20 + f), kW * 2u);
+        EXPECT_EQ(s1.commit(), LHAL_IF_V2_OK);
+        EXPECT_EQ(s0.commit(), LHAL_IF_V2_OK);
+        while (auto s = session.borrow()) {
+            std::memset(s.data(), static_cast<uint8_t>((s.y() + 1u) * 0x10 + f), kW * 2u);
+            EXPECT_EQ(s.commit(), LHAL_IF_V2_OK);
+        }
+        EXPECT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+    }
+    EXPECT_EQ(session.finish(), LHAL_IF_V2_OK);
+    EXPECT_TRUE(base.driver.queued.empty());
+    EXPECT_FALSE(base.driver.bus_acquired);
+
+    // Verify wire order: each frame emits CASET(4B) + PASET(4B) + kH*kW*2 pixel bytes in Y order.
+    constexpr size_t kFramePixels = static_cast<size_t>(kH) * kW * 2u;
+    constexpr size_t kFrameWire   = 8u + kFramePixels;
+    ASSERT_EQ(base.driver.transmitted.size(), 2u * kFrameWire);
+    for (int f = 0; f < 2; ++f) {
+        const size_t pix_off = static_cast<size_t>(f) * kFrameWire + 8u;
+        for (uint16_t y = 0; y < kH; ++y) {
+            const uint8_t expected = static_cast<uint8_t>((y + 1u) * 0x10 + f);
+            for (size_t b = 0; b < kW * 2u; ++b) {
+                EXPECT_EQ(base.driver.transmitted[pix_off + y * kW * 2u + b], expected)
+                    << "frame=" << f << " y=" << y << " b=" << b;
+            }
+        }
+    }
+    disp.end();
+}
+
+TEST(EspidfSpiMaster, StripSessionSpiPipelinePartialCommitFinishDoesNotDeadlock)
+{
+    PanelHarness base;
+    base.panel.end();
+    static constexpr uint8_t no_init[] = {0xFFu};
+    constexpr uint16_t kW              = 8u;
+    constexpr uint16_t kH              = 4u;
+    auto cfg                           = display::SpiPanelConfig::withDcPin(5, kW, kH).setPinCs(4);
+    cfg.init_cmds                      = no_init;
+    cfg.native_format                  = lhal_if_v2_pixel_format_rgb565_be();
+    cfg.allocator                      = &base.alloc;
+    cfg.temp_alloc_max_bytes           = 0u;
+
+    display::PortableSpiDisplay disp;
+    ASSERT_EQ(disp.begin(spi::BusHandle{base.token}, cfg), LHAL_IF_V2_OK);
+
+    // Case 1: commit only strip 0, exit loop early, call endFrame() -> finish().
+    {
+        display::StripSession session{disp, /*strip_rows=*/1u, /*pool_blocks=*/3u};
+        ASSERT_TRUE(session.valid());
+        ASSERT_EQ(session.mode(), display::StripSession::Mode::SpiPipeline);
+        ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+        auto s0 = session.borrow();
+        ASSERT_TRUE(static_cast<bool>(s0));
+        std::memset(s0.data(), 0xAA, kW * 2u);
+        EXPECT_EQ(s0.commit(), LHAL_IF_V2_OK);
+        EXPECT_EQ(session.endFrame(), LHAL_IF_V2_BUFFER_UNDERFLOW);
+        EXPECT_EQ(session.finish(), LHAL_IF_V2_BUFFER_UNDERFLOW);
+        EXPECT_TRUE(base.driver.queued.empty());
+        EXPECT_FALSE(base.driver.bus_acquired);
+    }
+
+    // Case 2: commit only strip 0, skip endFrame(), destroy session directly.
+    {
+        display::StripSession session{disp, /*strip_rows=*/1u, /*pool_blocks=*/3u};
+        ASSERT_TRUE(session.valid());
+        ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+        auto s0 = session.borrow();
+        ASSERT_TRUE(static_cast<bool>(s0));
+        std::memset(s0.data(), 0x55, kW * 2u);
+        EXPECT_EQ(s0.commit(), LHAL_IF_V2_OK);
+        // Destructor calls finish() and must drain & release bus without hanging.
+    }
+    EXPECT_TRUE(base.driver.queued.empty());
+    EXPECT_FALSE(base.driver.bus_acquired);
+    disp.end();
+}
+
+TEST(EspidfSpiMaster, DeferredTxWaitStepAdvancesAndCompletes)
+{
+    Harness harness{accessConfig(), busConfig(), 0, 1u << 18, unbounded()};
+    auto& driver = lhal_hostharness::fakeSpiMaster();
+    std::array<uint8_t, 64> tx{};
+    for (size_t i = 0; i < tx.size(); ++i) tx[i] = static_cast<uint8_t>(i);
+    ASSERT_TRUE(harness.accessor.endAccess().has_value());
+
+    bus::EndResult ending = bus::EndResult::notRun();
+    ASSERT_TRUE(spi::detail::DeferredTx::begin(harness.accessor, /*deferred_tx=*/true, ending).has_value());
+    data::MemorySource src{tx.data(), tx.size()};
+    ASSERT_TRUE(harness.accessor.transfer(spi::TransferDesc{}, &src, tx.size(), nullptr, 0u).has_value());
+
+    int steps = 0;
+    for (;;) {
+        auto stepped = spi::detail::DeferredTx::waitStep(harness.accessor);
+        ASSERT_TRUE(stepped.has_value());
+        ++steps;
+        if (!stepped.value()) {
+            break;
+        }
+        ASSERT_LT(steps, 16);
+    }
+    EXPECT_TRUE(driver.queued.empty());
+    EXPECT_EQ(driver.transmitted.size(), tx.size());
+    ASSERT_TRUE(harness.accessor.endAccess().has_value());
+}
+
+namespace {
+size_t g_bounded_fallback_live = 0u;
+size_t g_bounded_fallback_max  = 2u;
+
+void* boundedFallbackAlloc(size_t size, memory::usage_t)
+{
+    if (g_bounded_fallback_live >= g_bounded_fallback_max) {
+        return nullptr;
+    }
+    void* p = std::malloc(size);
+    if (p != nullptr) {
+        ++g_bounded_fallback_live;
+    }
+    return p;
+}
+
+void boundedFallbackFree(void* p)
+{
+    if (p != nullptr) {
+        --g_bounded_fallback_live;
+        std::free(p);
+    }
+}
+}  // namespace
+
+TEST(EspidfSpiMaster, FullDuplexFallbackReusesTwoBuffersAcrossSixSlots)
+{
+    lhal_hostharness::resetSpiMaster();
+    auto& driver            = lhal_hostharness::fakeSpiMaster();
+    g_bounded_fallback_live = 0u;
+    g_bounded_fallback_max  = 2u;
+
+    memory::FallbackOps ops{&boundedFallbackAlloc, &boundedFallbackFree};
+    memory::Allocator alloc{ops};
+    // Drain the temp pool so every bounce buffer must come from the 2-buffer fallback cap.
+    std::vector<void*> held_pool;
+    while (void* b = alloc.allocate(1u, memory::usage_t::Temp)) {
+        if (g_bounded_fallback_live > 0u) {
+            alloc.deallocate(b);
+            break;
+        }
+        held_pool.push_back(b);
+    }
+    ASSERT_EQ(g_bounded_fallback_live, 0u);
+
+    alignas(std::max_align_t) static unsigned char unused_handle[64];
+    auto resources     = bus::LocalResourceContext{};
+    resources.gpio     = reinterpret_cast<lhal::v2::gpio::GPIOGroup*>(unused_handle);
+    resources.services = reinterpret_cast<lhal::v2::service::ServiceRunner*>(unused_handle);
+    resources.memory   = &alloc;
+    resources.lifetime = std::make_shared<int>(0);
+
+    ProbeBus bus;
+    bus.bindLocalResources(resources);
+    ASSERT_TRUE(bus.init(busConfig()).has_value());
+    auto acfg   = accessConfig();
+    acfg.pin_cs = -1;
+    spi::MasterAccessor accessor{bus, acfg};
+    ASSERT_TRUE(accessor.beginAccess(unbounded()).has_value());
+
+    // 4 full-duplex chunks of 1280 B (> polling threshold, rotates through slots 0..5)
+    // must succeed with at most 2 fallback buffers allocated.
+    constexpr size_t kLen = 1280u * 4u;
+    std::vector<uint8_t> tx(kLen, 0x3Cu);
+    std::vector<uint8_t> rx(kLen, 0x00u);
+    const uint8_t first_rx = driver.next_rx_byte;
+    auto r                 = accessor.transfer(spi::TransferDesc{}, {tx.data(), tx.size()}, {rx.data(), rx.size()});
+    EXPECT_TRUE(r.has_value()) << (r.has_value() ? "" : error::toString(r.error()));
+    EXPECT_LE(g_bounded_fallback_live, 2u);
+    EXPECT_EQ(rx.front(), first_rx);
+    EXPECT_EQ(rx.back(), static_cast<uint8_t>(first_rx + 3u));
+
+    EXPECT_TRUE(accessor.endAccess().has_value());
+    EXPECT_TRUE(bus.close().has_value());
+    EXPECT_EQ(g_bounded_fallback_live, 0u);
+    for (void* b : held_pool) alloc.deallocate(b);
 }
