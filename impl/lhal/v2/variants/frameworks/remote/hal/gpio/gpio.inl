@@ -127,7 +127,7 @@ void Port_remote::_writePortMasked(uint32_t set_mask, uint32_t clear_mask)
     remote::RemoteSessionHandle::Lease lease{*_session};
     if (lease) {
         uint32_t cached = _cached.load(std::memory_order_relaxed);
-        while (!_cached.compare_exchange_weak(cached, (cached | set_mask) & ~clear_mask, std::memory_order_relaxed)) {
+        while (!_cached.compare_exchange_weak(cached, (cached & ~clear_mask) | set_mask, std::memory_order_relaxed)) {
         }
         (void)lease.session().requestNoResponse({script_buf, script.written()});
     }
@@ -235,8 +235,14 @@ result_t<void> GPIO_remote::subscribeAll()
 
 void GPIO_remote::onGpioEvent(void* ctx, types::gpio_number_t pin, bool level)
 {
-    auto* self       = static_cast<GPIO_remote*>(ctx);
-    auto local       = types::extractLocalPin(pin);
+    auto* self = static_cast<GPIO_remote*>(ctx);
+    if (self->_port_count == 0 || types::extractSlot(pin) != self->_ports[0]._device_slot) {
+        return;
+    }
+    auto local = types::extractLocalPin(pin);
+    if (local >= self->_pin_count) {
+        return;
+    }
     uint8_t port_idx = local >> 5;
     if (port_idx >= self->_port_count) {
         return;

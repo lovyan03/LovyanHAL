@@ -16,10 +16,10 @@
 
 namespace {
 
-#define ASSERT_RESULT_OK(expr)                                                                     \
-    do {                                                                                           \
-        auto result_ok = (expr);                                                                   \
-        ASSERT_TRUE(lhal_test_support::resultCompleted(result_ok))                                \
+#define ASSERT_RESULT_OK(expr)                                                                 \
+    do {                                                                                       \
+        auto result_ok = (expr);                                                               \
+        ASSERT_TRUE(lhal_test_support::resultCompleted(result_ok))                             \
             << "err=" << lhal::v2::error::toString(lhal_test_support::resultError(result_ok)); \
     } while (false)
 
@@ -77,9 +77,8 @@ public:
         return result;
     }
 
-    lhal::v2::result_t<size_t> writeBackend(
-        lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context, lhal::v2::data::Source* tx,
-        size_t len) override
+    lhal::v2::result_t<size_t> writeBackend(lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context,
+                                            lhal::v2::data::Source* tx, size_t len) override
     {
         last_owner  = operationOwner(context);
         last_cfg    = context.config;
@@ -103,9 +102,8 @@ public:
         return done;
     }
 
-    lhal::v2::result_t<size_t> readBackend(
-        lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context, lhal::v2::data::Sink* rx,
-        size_t len) override
+    lhal::v2::result_t<size_t> readBackend(lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context,
+                                           lhal::v2::data::Sink* rx, size_t len) override
     {
         last_owner  = operationOwner(context);
         last_cfg    = context.config;
@@ -162,8 +160,7 @@ public:
 class InspectableUartAccessor : public lhal::v2::bus::IAccessor {
 public:
     InspectableUartAccessor(RecordingIBus& bus,
-                            const lhal::v2::uart::AccessConfig& config =
-                                lhal::v2::uart::AccessConfig{})
+                            const lhal::v2::uart::AccessConfig& config = lhal::v2::uart::AccessConfig{})
         : lhal::v2::bus::IAccessor{bus}, _typed_bus{bus}, _context{makeOperationContext(config)}
     {
     }
@@ -180,8 +177,7 @@ public:
 
     lhal::v2::result_t<void> begin(lhal::v2::bus::OperationMode mode)
     {
-        _channel = mode == lhal::v2::bus::OperationMode::Tx ? lhal::v2::uart::Channel::Tx
-                                                               : lhal::v2::uart::Channel::Rx;
+        _channel = mode == lhal::v2::bus::OperationMode::Tx ? lhal::v2::uart::Channel::Tx : lhal::v2::uart::Channel::Rx;
         return _beginOperationAccess(
             _context, ::lhal::v2::bus::WaitFor::us(0), mode,
             [&](uint32_t) { return _typed_bus.lockFor(*this, _channel); },
@@ -211,10 +207,10 @@ public:
         return {};
     }
 
-    bool fail_first                             = false;
-    size_t first_count                          = 3;
+    bool fail_first                          = false;
+    size_t first_count                       = 3;
     lhal::v2::error::error_t following_error = lhal::v2::error::error_t::TIMEOUT_ERROR;
-    size_t write_calls                          = 0;
+    size_t write_calls                       = 0;
 
 protected:
     lhal::v2::result_t<size_t> rawWrite(const uint8_t*, size_t len, uint32_t) override
@@ -367,7 +363,7 @@ TEST(BusStreamingWrite, FullBufferWithoutProgressReturnsTimeout)
     cfg.lock_wait = lhal::v2::bus::WaitFor::ms(0);
     lhal::v2::uart::TxAccessor tx{backend, cfg};
     const uint8_t byte = 1;
-    auto result = tx.write(&byte, 1);
+    auto result        = tx.write(&byte, 1);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), lhal::v2::error::error_t::TIMEOUT_ERROR);
 }
@@ -599,8 +595,7 @@ TEST(IBus, DefaultTransferComposesWriteThenRead)
 
     const uint8_t tx[] = {0x10, 0x11, 0x12, 0x13};
     uint8_t rx[3]      = {};
-    auto result =
-        dev.transfer(lhal::v2::data::ConstDataSpan{tx, sizeof(tx)}, lhal::v2::data::DataSpan{rx, sizeof(rx)});
+    auto result = dev.transfer(lhal::v2::data::ConstDataSpan{tx, sizeof(tx)}, lhal::v2::data::DataSpan{rx, sizeof(rx)});
 
     ASSERT_TRUE(result.has_value()) << "err=" << lhal::v2::error::toString(result.error());
     EXPECT_EQ(result->tx, sizeof(tx));
@@ -791,8 +786,8 @@ public:
         ASSERT_NE(tx_runtime, nullptr);
         ASSERT_NE(rx_runtime, nullptr);
         rx_wait_forever = rx_runtime->budget.forever();
-        tx_start  = tx_runtime->started_us;
-        rx_start  = rx_runtime->started_us;
+        tx_start        = tx_runtime->started_us;
+        rx_start        = rx_runtime->started_us;
     }
     lhal::v2::result_t<void> beginOperationBackend(
         lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context) override
@@ -871,7 +866,7 @@ TEST(CompositeAccessBudget, BothChannelsHaveNoLocalIoDeadline)
 
 class RollbackStuckBus : public RecordingIBus {
 public:
-    bool stuck = true;
+    bool stuck                 = true;
     unsigned recovery_attempts = 0;
 
 protected:
@@ -881,7 +876,6 @@ protected:
         if (stuck) return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_STATE);
         return {};
     }
-
 
     lhal::v2::result_t<void> endOperationBackend(
         lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context) override
@@ -904,7 +898,7 @@ TEST(CompositeAccessBudget, FailedRollbackRetriesRecoveryBeforeReacquiring)
     backend.fail_begin_rx = false;
     EXPECT_EQ(accessor.beginAccess(bus::WaitFor::ms(0)).error(), lhal::v2::error::error_t::INVALID_STATE);
     EXPECT_EQ(accessor.beginAccess(bus::WaitFor::ms(0)).error(), lhal::v2::error::error_t::INVALID_STATE);
-    backend.stuck = false;
+    backend.stuck  = false;
     auto recovered = accessor.beginAccess(bus::WaitFor::ms(0));
     ASSERT_TRUE(recovered.has_value()) << lhal::v2::error::toString(recovered.error());
     EXPECT_EQ(backend.recovery_attempts, 3u);
@@ -972,4 +966,41 @@ TEST(CompositeAccessBudget, OwnRxIsRejectedBeforeWaitingForAnotherTasksTx)
     EXPECT_FALSE(duplicate.has_value());
     EXPECT_EQ(duplicate.error(), lhal::v2::error::error_t::INVALID_STATE);
     EXPECT_LT(elapsed, std::chrono::milliseconds(100));
+}
+
+TEST(UartAccessorNullSpan, RejectsNonEmptyNullSpanBeforeAccess)
+{
+    namespace io    = lhal::v2::uart;
+    namespace data  = lhal::v2::data;
+    namespace error = lhal::v2::error;
+    RecordingIBus backend;
+    io::AccessConfig cfg{};
+    io::Accessor accessor{backend, cfg};
+
+    auto w = accessor.write(data::ConstDataSpan{nullptr, 4});
+    ASSERT_FALSE(w.has_value());
+    EXPECT_EQ(w.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_TRUE(backend.lifecycle_order.empty());
+
+    auto r = accessor.read(data::DataSpan{nullptr, 4});
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_TRUE(backend.lifecycle_order.empty());
+
+    auto t_tx = accessor.transfer(data::ConstDataSpan{nullptr, 4}, {});
+    ASSERT_FALSE(t_tx.has_value());
+    EXPECT_EQ(t_tx.error(), error::error_t::INVALID_ARGUMENT);
+
+    auto t_rx = accessor.transfer({}, data::DataSpan{nullptr, 4});
+    ASSERT_FALSE(t_rx.has_value());
+    EXPECT_EQ(t_rx.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_TRUE(backend.lifecycle_order.empty());
+
+    auto w0 = accessor.write(data::ConstDataSpan{nullptr, 0});
+    ASSERT_TRUE(w0.has_value()) << error::toString(w0.error());
+    EXPECT_EQ(w0.value(), 0u);
+
+    auto r0 = accessor.read(data::DataSpan{nullptr, 0});
+    ASSERT_TRUE(r0.has_value()) << error::toString(r0.error());
+    EXPECT_EQ(r0.value(), 0u);
 }

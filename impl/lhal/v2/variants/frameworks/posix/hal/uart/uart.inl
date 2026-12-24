@@ -16,6 +16,8 @@
 #include <limits.h>
 #include <new>
 #include <string.h>
+#include <time.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
@@ -148,20 +150,52 @@ bool sameConfig(const uart::AccessConfig& lhs, const uart::AccessConfig& rhs)
 }
 
 // Block until `fd` is readable / writable for up to `timeout_ms`.
-// Returns >0 when ready, 0 on timeout, <0 on error.
+// Returns >0 when ready, 0 on timeout, <0 on error. poll(2) has no
+// FD_SETSIZE ceiling, so descriptors above that limit still wait correctly.
 int waitFd(int fd, bool for_write, uint32_t timeout_ms)
 {
-    fd_set fds;
-    FD_ZERO(&fds);
-    FD_SET(fd, &fds);
-    struct timeval tv;
-    tv.tv_sec  = static_cast<time_t>(timeout_ms / 1000);
-    tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000) * 1000);
-    int r;
-    do {
-        r = ::select(fd + 1, for_write ? nullptr : &fds, for_write ? &fds : nullptr, nullptr, &tv);
-    } while (r < 0 && errno == EINTR);
-    return r;
+    const bool forever = timeout_ms == types::TIMEOUT_FOREVER;
+    struct timespec started {};
+    ::clock_gettime(CLOCK_MONOTONIC, &started);
+    const uint64_t deadline_ms =
+        static_cast<uint64_t>(started.tv_sec) * 1000u + static_cast<uint64_t>(started.tv_nsec) / 1000000u + timeout_ms;
+    bool polled = false;
+    for (;;) {
+        int timeout = -1;
+        if (!forever) {
+            struct timespec now {};
+            ::clock_gettime(CLOCK_MONOTONIC, &now);
+            const uint64_t now_ms =
+                static_cast<uint64_t>(now.tv_sec) * 1000u + static_cast<uint64_t>(now.tv_nsec) / 1000000u;
+            if (now_ms >= deadline_ms) {
+                if (polled) {
+                    return 0;
+                }
+                timeout = 0;  // a zero timeout still polls once
+            } else {
+                const uint64_t remaining = deadline_ms - now_ms;
+                timeout = static_cast<int>(remaining > static_cast<uint64_t>(INT_MAX) ? INT_MAX : remaining);
+            }
+        }
+        struct pollfd pfd {};
+        pfd.fd      = fd;
+        pfd.events  = static_cast<short>(for_write ? POLLOUT : POLLIN);
+        const int r = ::poll(&pfd, 1, timeout);
+        polled      = true;
+        if (r < 0 && errno == EINTR) {
+            continue;  // the loop recomputes the remaining budget
+        }
+        if (r == 0 && !forever) {
+            // poll's own timeout was clamped to INT_MAX; keep waiting
+            // until the real deadline (the loop head enforces it).
+            continue;
+        }
+        if (r > 0 && (pfd.revents & POLLNVAL) != 0) {
+            errno = EBADF;
+            return -1;
+        }
+        return r;
+    }
 }
 
 error::error_t posixIOError()
@@ -467,6 +501,16 @@ result_t<void> Bus_posix::adoptOwnedNative(int fd, const IBusConfig& config, siz
     _begun             = false;
     _config            = config;
     _tx_coalesce       = tx_coalesce_bytes;
+    auto initialized   = markInitializationSucceeded(false);
+    if (!initialized.has_value()) {
+        // Do not tear down here: teardown would close the new descriptor,
+        // which the caller's PendingFd still owns and would close again.
+        // Leave ownership with the caller by dropping only our reference.
+        _owns_fd = false;
+        _fd      = -1;
+        _begun   = false;
+        return initialized;
+    }
     return {};
 }
 
@@ -589,6 +633,9 @@ result_t<void> Bus_posix::applyConfig(bus::IAccessor* owner, Channel entered, co
         if (cfg.baud_rate == 0 || cfg.data_bits != 8 || (cfg.stop_bits != 1 && cfg.stop_bits != 2)) {
             return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
+        if (cfg.invert) {
+            return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
+        }
 
         if (!_begun) {
             // First apply on this fd: no other owner can be mid-transfer yet
@@ -685,7 +732,7 @@ result_t<void> Bus_posix::applyConfigLocked(const uart::AccessConfig& cfg)
             return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     tio.c_cflag |= static_cast<tcflag_t>(CLOCAL | CREAD);
-    // Non-blocking semantics; timeouts are enforced by impl_posix::waitFd()/select().
+    // Non-blocking semantics; timeouts are enforced by impl_posix::waitFd()/poll().
     tio.c_cc[VMIN]  = 0;
     tio.c_cc[VTIME] = 0;
 

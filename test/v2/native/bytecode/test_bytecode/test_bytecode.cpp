@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Native gtest for the bytecode encoder + runner (hal/v2/bytecode/).
+// Native gtest for the bytecode encoder + runner (lhal/v2/hal/bytecode/).
 //
 // Mechanically verifies the wire contract of spec/design/bytecode.md:
 // LenVar boundaries, encode -> run roundtrips for every core opcode
@@ -823,6 +823,37 @@ TEST(BytecodeRunner, I2CConfigurationRequiresTheWireWaitField)
     EXPECT_EQ(run.error(), error_t::PROTOCOL_ERROR);
 }
 
+TEST(BytecodeRunner, DiscardAndReleasePoolAcrossRuns)
+{
+    Rig rig;
+    rig.i2c_bus.rx_script.assign(137, 0xa5);
+    const auto releases = ::lhal::v2::memory::defaultAllocator().tempReleaseCount();
+    for (uint8_t id : {uint8_t{7}, bytecode::kDiscardStoreId, uint8_t{8}}) {
+        uint8_t buf[64] = {};
+        data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
+        bytecode::BytecodeEncoder enc{sink};
+        auto encoded = enc.transfer(0, i2c::TransferDesc{uint8_t{0xd0}}, {}, 137, id);
+        ASSERT_TRUE(encoded.has_value()) << error::toString(encoded.error());
+        auto end = enc.end();
+        ASSERT_TRUE(end.has_value()) << error::toString(end.error());
+        auto run = rig.runner.run(data::ConstDataSpan{buf, sizeof(buf)});
+        ASSERT_TRUE(run.has_value()) << error::toString(run.error());
+        if (id == bytecode::kDiscardStoreId) {
+            EXPECT_EQ(rig.runner.storedCount(), 0u);
+            EXPECT_EQ(rig.runner.storedData(7).size, 0u);
+        } else {
+            auto span = rig.runner.storedData(id);
+            ASSERT_EQ(span.size, 137u);
+            EXPECT_EQ(span.data[136], 0xa5);
+            EXPECT_TRUE(::lhal::v2::memory::defaultAllocator().isTempPoolAllocation(span.data));
+        }
+    }
+    EXPECT_EQ(rig.i2c_bus.transfer_count, 3u);
+    EXPECT_EQ(::lhal::v2::memory::defaultAllocator().tempReleaseCount(), releases + 1);
+    rig.runner.clearStored();
+    EXPECT_EQ(::lhal::v2::memory::defaultAllocator().tempReleaseCount(), releases + 2);
+}
+
 TEST(BytecodeRunner, I2CTransferRoundtrip)
 {
     Rig rig;
@@ -1053,6 +1084,155 @@ TEST(BytecodeRunner, UARTTransferTracksActualReadCount)
     ASSERT_EQ(rig.uart_bus.tx_bytes.size(), sizeof(tx));
     EXPECT_EQ(std::memcmp(rig.uart_bus.tx_bytes.data(), tx, sizeof(tx)), 0);
     EXPECT_EQ(rig.runner.storedData(4).size, 2u);  // short read keeps the actual count
+}
+
+TEST(BytecodeRunner, UARTOneDirectionBindingsRejectTheMissingDirectionBeforeIo)
+{
+    auto script = [](uint8_t* buf, size_t cap, auto build) {
+        data::MemorySink sink{data::DataSpan{buf, cap}};
+        bytecode::BytecodeEncoder enc{sink};
+        auto built = build(enc);
+        EXPECT_TRUE(built.has_value()) << error::toString(built.error());
+        auto ended = enc.end();
+        EXPECT_TRUE(ended.has_value()) << error::toString(ended.error());
+        return data::ConstDataSpan{buf, sink.written()};
+    };
+    const uint8_t tx[] = {0x55, 0x66, 0x77};
+
+    {
+        CaptureUartBus bus;
+        bus.rx_script = {0x01, 0x02};
+        uart::TxAccessor tx_acc{bus, uart::AccessConfig{}};
+        bytecode::BytecodeRunner runner;
+        auto registered = runner.registerUART(0, tx_acc);
+        ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
+        auto caps = RunnerAccess::busCapabilities(runner, types::bus_kind_t::UART, 0);
+        ASSERT_TRUE(caps.has_value()) << error::toString(caps.error());
+        EXPECT_FALSE(caps->supports(bus::BusFeature::Receive));
+
+        uint8_t buf[64] = {};
+        auto ran        = runner.run(script(buf, sizeof(buf), [&](auto& enc) {
+            return enc.uartTransfer(0, {tx, sizeof(tx)}, 0, bytecode::kDiscardStoreId);
+        }));
+        ASSERT_TRUE(ran.has_value()) << error::toString(ran.error());
+        EXPECT_EQ(bus.tx_bytes, (std::vector<uint8_t>{0x55, 0x66, 0x77}));
+
+        // A read on the TX-only binding fails without sending the TX part.
+        bus.tx_bytes.clear();
+        ran = runner.run(
+            script(buf, sizeof(buf), [&](auto& enc) { return enc.uartTransfer(0, {tx, sizeof(tx)}, 2, 4); }));
+        ASSERT_FALSE(ran.has_value());
+        EXPECT_EQ(ran.error(), error_t::UNSUPPORTED);
+        EXPECT_TRUE(bus.tx_bytes.empty());
+
+        // BusConfigure reaches the single registered direction.
+        ran = runner.run(script(buf, sizeof(buf),
+                                [&](auto& enc) { return enc.configure(0, uart::AccessConfig{}.setBaudRate(9600)); }));
+        ASSERT_TRUE(ran.has_value()) << error::toString(ran.error());
+        EXPECT_EQ(tx_acc.getConfig().baud_rate, 9600u);
+    }
+    {
+        CaptureUartBus bus;
+        bus.rx_script = {0x01, 0x02};
+        uart::RxAccessor rx_acc{bus, uart::AccessConfig{}};
+        bytecode::BytecodeRunner runner;
+        auto registered = runner.registerUART(0, rx_acc);
+        ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
+        auto caps = RunnerAccess::busCapabilities(runner, types::bus_kind_t::UART, 0);
+        ASSERT_TRUE(caps.has_value()) << error::toString(caps.error());
+        EXPECT_FALSE(caps->supports(bus::BusFeature::Transmit));
+
+        uint8_t buf[64] = {};
+        auto ran = runner.run(script(buf, sizeof(buf), [&](auto& enc) { return enc.uartTransfer(0, {}, 2, 4); }));
+        ASSERT_TRUE(ran.has_value()) << error::toString(ran.error());
+        EXPECT_EQ(runner.storedData(4).size, 2u);
+
+        ran = runner.run(script(buf, sizeof(buf), [&](auto& enc) {
+            return enc.uartTransfer(0, {tx, sizeof(tx)}, 0, bytecode::kDiscardStoreId);
+        }));
+        ASSERT_FALSE(ran.has_value());
+        EXPECT_EQ(ran.error(), error_t::UNSUPPORTED);
+        EXPECT_TRUE(bus.tx_bytes.empty());
+
+        ran = runner.run(script(buf, sizeof(buf),
+                                [&](auto& enc) { return enc.configure(0, uart::AccessConfig{}.setBaudRate(9600)); }));
+        ASSERT_TRUE(ran.has_value()) << error::toString(ran.error());
+        EXPECT_EQ(rx_acc.getConfig().baud_rate, 9600u);
+    }
+}
+
+// nextInstruction() is constexpr, so its framing rules are checked at compile time.
+namespace next_instruction_check {
+using bytecode::InstructionStatus;
+using bytecode::nextInstruction;
+constexpr uint8_t kOne[]       = {0x03, 0x12, 0xAA, 0xBB, 0x00};
+constexpr uint8_t kReserved[]  = {0xFF, 0x00};
+constexpr uint8_t kShortLen[]  = {0xFD, 0x01};
+constexpr uint8_t kShortBody[] = {0x03, 0x12, 0xAA};
+constexpr auto kFirst          = nextInstruction({kOne, sizeof(kOne)});
+static_assert(kFirst.status == InstructionStatus::Ok && kFirst.opcode == 0x12 && kFirst.size == 4);
+static_assert(kFirst.payload.data == kOne + 2 && kFirst.payload.size == 2);
+constexpr auto kTerminator = nextInstruction({kOne + 4, 1});
+static_assert(kTerminator.status == InstructionStatus::End && kTerminator.size == 1);
+static_assert(nextInstruction({kReserved, sizeof(kReserved)}).status == InstructionStatus::Malformed);
+static_assert(nextInstruction({kShortLen, sizeof(kShortLen)}).status == InstructionStatus::Truncated);
+static_assert(nextInstruction({kShortBody, sizeof(kShortBody)}).status == InstructionStatus::Truncated);
+}  // namespace next_instruction_check
+
+TEST(BytecodeRunner, UARTOneDirectionEmptyTransferStillOpensAnAccess)
+{
+    CaptureUartBus bus;
+    uart::TxAccessor tx_acc{bus, uart::AccessConfig{}};
+    uart::TxAccessor holder{bus, uart::AccessConfig{}};
+    bytecode::BytecodeRunner runner;
+    auto registered = runner.registerUART(0, tx_acc);
+    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
+
+    uint8_t buf[64] = {};
+    data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
+    bytecode::BytecodeEncoder enc{sink};
+    auto built = enc.uartTransfer(0, {}, 0, bytecode::kDiscardStoreId);
+    ASSERT_TRUE(built.has_value()) << error::toString(built.error());
+    auto ended = enc.end();
+    ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
+    const data::ConstDataSpan script{buf, sink.written()};
+
+    auto ran = runner.run(script);
+    EXPECT_TRUE(ran.has_value()) << error::toString(ran.error());
+
+    // While another accessor holds the bus, the empty transfer reports the
+    // failed acquisition instead of succeeding without touching the bus.
+    auto held = holder.beginAccess(bus::WaitFor::ms(1000));
+    ASSERT_TRUE(held.has_value()) << error::toString(held.error());
+    RunnerAccess::setRequestWait(runner, bus::WaitFor::us(0));
+    ran = runner.run(script);
+    EXPECT_FALSE(ran.has_value());
+    auto released = holder.endAccess();
+    EXPECT_TRUE(released.has_value()) << error::toString(released.error());
+}
+
+TEST(BytecodeEncoder, I2sAndPdmConfigureOverloadsMatchTheOlderSpellings)
+{
+    uint8_t typed[64]{};
+    uint8_t named[64]{};
+    data::MemorySink typed_sink{typed, sizeof(typed)};
+    data::MemorySink named_sink{named, sizeof(named)};
+    bytecode::BytecodeEncoder typed_encoder{typed_sink};
+    bytecode::BytecodeEncoder named_encoder{named_sink};
+    lhal::v2::i2s::AccessConfig i2s_cfg{};
+    i2s_cfg.sample_rate_hz = 22050;
+    lhal::v2::pdm::AccessConfig pdm_cfg{};
+    auto encoded = typed_encoder.configure(0, i2s_cfg);
+    ASSERT_TRUE(encoded.has_value()) << error::toString(encoded.error());
+    encoded = typed_encoder.configure(1, pdm_cfg);
+    ASSERT_TRUE(encoded.has_value()) << error::toString(encoded.error());
+    encoded = named_encoder.i2sConfig(0, i2s_cfg);
+    ASSERT_TRUE(encoded.has_value()) << error::toString(encoded.error());
+    encoded = named_encoder.pdmConfig(1, pdm_cfg);
+    ASSERT_TRUE(encoded.has_value()) << error::toString(encoded.error());
+    ASSERT_GT(typed_sink.written(), 0u);
+    ASSERT_EQ(typed_sink.written(), named_sink.written());
+    EXPECT_EQ(std::memcmp(typed, named, typed_sink.written()), 0);
 }
 
 TEST(BytecodeRunner, UARTStreamTransferChunkReportsShortWriteForCarry)

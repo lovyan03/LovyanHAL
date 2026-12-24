@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Native gtest for StreamSource / StreamSink (hal/v2/data/stream.hpp).
+// Native gtest for StreamSource / StreamSink (lhal/v2/hal/data/stream.hpp).
 //
 // Mechanically verifies the adapter contract on top of scripted fake
 // streams: `peek` is idempotent and monotonically non-decreasing, an
@@ -56,6 +56,7 @@ public:
     result_t<size_t> read(DataSpan dst) override
     {
         ++read_calls;
+        last_request = dst.size;
         if (_has_error) {
             _has_error = false;
             return lhal::v2::make_unexpected(_armed_error);
@@ -67,10 +68,15 @@ public:
     }
     result_t<size_t> readableBytes(void) override
     {
+        if (readable_error != error_t::OK) {
+            return lhal::v2::make_unexpected(readable_error);
+        }
         return _pending.size();
     }
 
-    size_t read_calls = 0;
+    size_t read_calls      = 0;
+    size_t last_request    = 0;
+    error_t readable_error = error_t::OK;
 
 private:
     std::vector<uint8_t> _pending;
@@ -248,6 +254,62 @@ TEST(StreamSource, PeekIsCappedByScratchCapacity)
     ASSERT_TRUE(peeked.has_value());
     EXPECT_EQ(peeked->size, 4u);
     EXPECT_EQ(peeked->data[3], 0x33);
+}
+
+// A reader such as a UART waits until the whole request has arrived. Asking it
+// for the rest of the scratch buffer would hold a complete frame back until
+// that much more data came in.
+TEST(StreamSource, PeekWaitsOnlyForTheMissingBytes)
+{
+    FakeStreamReader reader;
+    uint8_t scratch[64];
+    StreamSource src{reader, DataSpan{scratch, sizeof scratch}};
+
+    reader.feedCounting(3, 0x10);
+    ASSERT_TRUE(src.peek(8).has_value());
+    EXPECT_EQ(reader.last_request, 8u);
+
+    reader.feedCounting(2, 0x13);
+    auto grown = src.peek(8);
+    ASSERT_TRUE(grown.has_value());
+    EXPECT_EQ(grown->size, 5u);
+    EXPECT_EQ(reader.last_request, 5u);
+}
+
+TEST(StreamSource, PeekTakesEverythingThatAlreadyArrivedInOneRead)
+{
+    FakeStreamReader reader;
+    uint8_t scratch[64];
+    StreamSource src{reader, DataSpan{scratch, sizeof scratch}};
+
+    reader.feedCounting(40, 0x10);
+    auto peeked = src.peek(8);
+    ASSERT_TRUE(peeked.has_value());
+    EXPECT_EQ(peeked->size, 8u);
+    EXPECT_EQ(src.buffered(), 40u);
+    EXPECT_EQ(reader.read_calls, 1u);
+
+    // More than the buffer can hold is capped by the room that is left.
+    ASSERT_TRUE(src.advance(36).has_value());
+    reader.feedCounting(100, 0x38);
+    ASSERT_TRUE(src.peek(8).has_value());
+    EXPECT_EQ(reader.last_request, 60u);
+    EXPECT_EQ(src.buffered(), 64u);
+}
+
+// The readable count only sizes the read; read() itself reports the failure.
+TEST(StreamSource, PeekStillReadsWhenTheReadableCountIsUnavailable)
+{
+    FakeStreamReader reader;
+    uint8_t scratch[64];
+    StreamSource src{reader, DataSpan{scratch, sizeof scratch}};
+
+    reader.feedCounting(40, 0x10);
+    reader.readable_error = error_t::IO_ERROR;
+    auto peeked           = src.peek(8);
+    ASSERT_TRUE(peeked.has_value());
+    EXPECT_EQ(peeked->size, 8u);
+    EXPECT_EQ(reader.last_request, 8u);
 }
 
 TEST(StreamSource, AdvanceConsumesBufferedBytes)

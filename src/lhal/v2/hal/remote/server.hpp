@@ -84,6 +84,8 @@ public:
     /// Register a connection-local SPI accessor. Connections may share its bus.
     lhal::v2::result_t<void> registerSPI(uint8_t bus_id, spi::MasterAccessor& acc);
     lhal::v2::result_t<void> registerUART(uint8_t bus_id, uart::Accessor& acc);
+    lhal::v2::result_t<void> registerUART(uint8_t bus_id, uart::TxAccessor& acc);
+    lhal::v2::result_t<void> registerUART(uint8_t bus_id, uart::RxAccessor& acc);
     lhal::v2::result_t<void> registerI2S(uint8_t bus_id, i2s::Accessor& acc);
     lhal::v2::result_t<void> registerI2S(uint8_t bus_id, i2s::TxAccessor& acc);
     lhal::v2::result_t<void> registerI2S(uint8_t bus_id, i2s::RxAccessor& acc);

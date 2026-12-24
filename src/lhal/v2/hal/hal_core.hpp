@@ -14,8 +14,9 @@
 // until `end()`:
 //   - Local: `DefaultHal.begin()` (or `Hal hal; hal.begin()` for an isolated
 //     domain, `Hal hal{domain}` to share one).
-//   - Remote: `Hal remote; remote.begin("uart:/dev/ttyUSB0")`. begin
-//     establishes the transport and creates a RemoteBackend; afterwards
+//   - Remote: `Hal remote; remote::connect(remote, "uart:/dev/ttyUSB0")`
+//     (declared in remote/remote_connection.hpp). connect establishes the
+//     transport and creates a RemoteBackend; afterwards
 //     `remote.I2C.acquire()` creates proxy buses on the remote peer and
 //     `remote.Gpio.tryGetPin(5)` is pin 5 of that peer.
 //
@@ -87,7 +88,7 @@ struct LocalConnectionState;
   DefaultHal.begin();
   scanI2C(DefaultHal);      // local
   Hal remote;
-  remote.begin("uart:/dev/ttyUSB0");
+  auto connected = remote::connect(remote, "uart:/dev/ttyUSB0");  // remote/remote_connection.hpp
   scanI2C(remote);      // the device on the other end
   @endcode
 
@@ -180,10 +181,11 @@ public:
     }
 
     /*!
-      @name Binding (decided once by begin, released by end).
+      @name Binding (decided once, released by end).
 
       A `Hal` is the window to exactly one device. `begin()` binds it
-      to the MCU (or host) this code runs on; `begin(endpoint)` names
+      to the MCU (or host) this code runs on; `remote::connect(hal,
+      endpoint)` (remote/remote_connection.hpp) names
       the device: `nullptr`, `""` or `"local"` for this one,
       `"uart:<path>"` for a serial link (e.g. "uart:/dev/ttyUSB0",
       "uart:COM5") and `"tcp:<host>:<port>"` for TCP

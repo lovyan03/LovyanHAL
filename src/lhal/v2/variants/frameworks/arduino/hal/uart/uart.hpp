@@ -80,6 +80,9 @@ protected:
 private:
     ::Stream* _serial = nullptr;
     bool _hw_serial   = false;
+    // Whether the port has ever reported free TX space. Set while it is lent
+    // and by the TX channel owner; a port that never does is written directly.
+    bool _reports_space = false;
     runtime::Mutex _state_mutex;
 };
 

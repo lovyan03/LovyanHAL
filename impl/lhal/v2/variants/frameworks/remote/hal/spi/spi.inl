@@ -29,6 +29,9 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<spi::Mast
 {
     context.runtime.ending = bus::EndState::NotRun;
     const auto& cfg        = context.config;
+    if (cfg.freq == 0) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     remote::BusLifecycle::Operation operation{*_lifecycle,
                                               bus::remainingTimeout(context.runtime, service::sharedNowUs())};
     if (!operation) return lhal::v2::make_unexpected(operation.error());

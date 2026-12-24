@@ -37,6 +37,8 @@ namespace service {
 class SpinBackoff {
 public:
     static constexpr uint32_t kDefaultYieldBudgetUs = 200;
+    //! Consecutive steps with an unchanged clock reading before sleeping anyway.
+    static constexpr uint8_t kMaxStalledYields = 64;
 
     constexpr SpinBackoff() = default;
     explicit constexpr SpinBackoff(uint32_t yield_budget_us) : _yield_budget_us{yield_budget_us}
@@ -49,8 +51,19 @@ public:
         if (!_started) {
             _started  = true;
             _yield_t0 = now;
+            _last_now = now;
+            _stalled  = 0;
+        } else if (now != _last_now) {
+            _last_now = now;
+            _stalled  = 0;
+        } else if (_stalled < kMaxStalledYields) {
+            ++_stalled;
         }
-        if (now - _yield_t0 < _yield_budget_us) {
+        // A runtime whose clock only advances inside a delay (the stub
+        // runtime) would otherwise never leave the yield phase. Only steps
+        // that saw no clock movement at all count toward this limit, so a
+        // real clock keeps its full time budget however fast yield returns.
+        if (now - _yield_t0 < _yield_budget_us && _stalled < kMaxStalledYields) {
             runtime::yield();
         } else {
             runtime::delayMs(1);
@@ -64,6 +77,8 @@ public:
 private:
     uint32_t _yield_budget_us = kDefaultYieldBudgetUs;
     uint32_t _yield_t0        = 0;
+    uint32_t _last_now        = 0;
+    uint8_t _stalled          = 0;
     bool _started             = false;
 };
 

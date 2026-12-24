@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 //
-// Zero-dependency in-memory framebuffer provider implementing the frozen
+// Zero-dependency in-memory framebuffer provider implementing the fixed
 // lhal_if/v2/image/display.h C-ABI contract.
 #ifndef LHAL_V2_HAL_DISPLAY_FRAMEBUFFER_HPP_
 #define LHAL_V2_HAL_DISPLAY_FRAMEBUFFER_HPP_
 
+#include "detail.hpp"
 #include "../../../../lhal_if/v2/image/display.hpp"
+#include "fill_pixels.hpp"
 
-#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -24,8 +25,9 @@ public:
     /// Bind an externally owned pixel buffer.
     /// If `stride_bytes == 0`, uses packed row length for `width`.
     /// For negative `stride_bytes`, `buffer` must point to logical row 0.
-    lhal_if_v2_status_t begin(void* buffer, uint16_t width, uint16_t height, lhal_if_v2_pixel_format_t format,
-                              int32_t stride_bytes = 0) noexcept
+    /// Returns 0 (LHAL_IF_V2_OK) on success or a negative status on failure.
+    [[nodiscard]] lhal_if_v2_status_t begin(void* buffer, uint16_t width, uint16_t height,
+                                            lhal_if_v2_pixel_format_t format, int32_t stride_bytes = 0) noexcept
     {
         if (buffer == nullptr || format == nullptr || width == 0u || height == 0u || format->pixels_per_unit == 0u ||
             format->bytes_per_unit == 0u) {
@@ -36,7 +38,7 @@ public:
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         const int32_t resolved_stride = (stride_bytes != 0) ? stride_bytes : static_cast<int32_t>(min_row);
-        if (absStride(resolved_stride) < min_row) {
+        if (detail::absStride(resolved_stride) < min_row) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         // Only power-of-two sub-byte depths (1/2/4) or byte-multiple depths (8/16/24/32) are supported.
@@ -44,19 +46,23 @@ public:
         if (!(bpp == 1u || bpp == 2u || bpp == 4u || bpp == 8u || bpp == 16u || bpp == 24u || bpp == 32u)) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
-        if (!isFormatConsistent(format)) {
+        if (!detail::isFormatConsistent(format)) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
 
-        _data         = static_cast<uint8_t*>(buffer);
-        _format       = format;
-        _stride_bytes = resolved_stride;
-        _width        = width;
-        _height       = height;
-        _locked       = false;
-        _has_dirty    = false;
-        _dirty_rect   = {0u, 0u, 0u, 0u};
-        _token        = nextToken();
+        // Palette storage belongs to the previous binding.
+        _palette_data     = nullptr;
+        _palette_format   = nullptr;
+        _palette_capacity = 0u;
+        _data             = static_cast<uint8_t*>(buffer);
+        _format           = format;
+        _stride_bytes     = resolved_stride;
+        _width            = width;
+        _height           = height;
+        _locked           = false;
+        _has_dirty        = false;
+        _dirty_rect       = {0u, 0u, 0u, 0u};
+        _token            = detail::nextToken();
         return LHAL_IF_V2_OK;
     }
 
@@ -115,37 +121,6 @@ public:
     }
 
 private:
-    static uint32_t absStride(int32_t s) noexcept
-    {
-        return (s < 0) ? static_cast<uint32_t>(-static_cast<int64_t>(s)) : static_cast<uint32_t>(s);
-    }
-
-    static bool isFormatConsistent(lhal_if_v2_pixel_format_t format) noexcept
-    {
-        if (format == nullptr) {
-            return false;
-        }
-        const uint8_t bpp = format->bits_per_pixel;
-        if (bpp >= 8u) {
-            return format->pixels_per_unit == 1u && format->bytes_per_unit == format->bytes_per_pixel &&
-                   static_cast<uint32_t>(format->bytes_per_pixel) * 8u == static_cast<uint32_t>(bpp);
-        }
-        if (bpp == 0u || (8u % bpp) != 0u) {
-            return false;
-        }
-        return format->bytes_per_unit == 1u && format->pixels_per_unit == static_cast<uint8_t>(8u / bpp);
-    }
-
-    static uint64_t nextToken() noexcept
-    {
-        static std::atomic<uint32_t> counter{1u};
-        uint32_t v = counter.fetch_add(1u, std::memory_order_relaxed);
-        if (v == 0u) {
-            v = counter.fetch_add(1u, std::memory_order_relaxed);
-        }
-        return static_cast<uint64_t>(v);
-    }
-
     bool checkToken(uint64_t token) const noexcept
     {
         return _token != 0u && token == _token && _data != nullptr;
@@ -190,6 +165,19 @@ private:
             std::memcpy(dst_row + static_cast<size_t>(dst_x) * bpx, src_row + static_cast<size_t>(src_x) * bpx,
                         static_cast<size_t>(w) * bpx);
             return;
+        }
+        const uint8_t unit = fmt->pixels_per_unit;
+        if ((src_x | dst_x | w) % unit == 0u) {
+            auto* dst          = dst_row + dst_x / unit;
+            const auto* src    = src_row + src_x / unit;
+            const size_t bytes = w / unit;
+            const auto da      = reinterpret_cast<uintptr_t>(dst);
+            const auto sa      = reinterpret_cast<uintptr_t>(src);
+            // Overlapping views retain the forward pixel loop's copy order.
+            if ((da >= sa ? da - sa : sa - da) >= bytes) {
+                std::memcpy(dst, src, bytes);
+                return;
+            }
         }
         const uint8_t order = fmt->bit_order;
         for (uint16_t i = 0u; i < w; ++i) {
@@ -282,7 +270,7 @@ private:
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         const uint32_t min_src_stride = lhal_if_v2_pixel_row_bytes(src->format, static_cast<uint16_t>(req_end));
-        if (absStride(src->stride_bytes) < min_src_stride) {
+        if (detail::absStride(src->stride_bytes) < min_src_stride) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
 
@@ -329,7 +317,7 @@ private:
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         const uint32_t min_dst_stride = lhal_if_v2_pixel_row_bytes(dst->format, static_cast<uint16_t>(req_end));
-        if (absStride(dst->stride_bytes) < min_dst_stride) {
+        if (detail::absStride(dst->stride_bytes) < min_dst_stride) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
 
@@ -369,44 +357,32 @@ private:
                               static_cast<uint8_t>((raw_color >> 16) & 0xFFu),
                               static_cast<uint8_t>((raw_color >> 24) & 0xFFu)};
 
-        for (uint16_t row = 0u; row < rect->h; ++row) {
-            uint8_t* dst_row =
-                self->_data + static_cast<intptr_t>(rect->y + row) * static_cast<intptr_t>(self->_stride_bytes);
-            if (bpp == 8u) {
-                std::memset(dst_row + rect->x, c[0], rect->w);
-            } else if (bpp == 16u) {
-                uint8_t* p    = dst_row + static_cast<size_t>(rect->x) * 2u;
-                uint16_t px16 = 0u;
-                std::memcpy(&px16, c, 2u);
-                const uint32_t pair32 = static_cast<uint32_t>(px16) | (static_cast<uint32_t>(px16) << 16);
-                size_t i              = 0u;
-                for (; i + 1u < static_cast<size_t>(rect->w); i += 2u) {
-                    std::memcpy(p + i * 2u, &pair32, 4u);
+        if (bpp != 0u && bpp <= 32u && bpp % 8u == 0u) {
+            const size_t bpx = bpp / 8u;
+            detail::fillPixelRows(self->_data +
+                                      static_cast<intptr_t>(rect->y) * static_cast<intptr_t>(self->_stride_bytes) +
+                                      static_cast<size_t>(rect->x) * bpx,
+                                  self->_stride_bytes, rect->h, c, bpx, rect->w);
+        } else {
+            const uint8_t order   = self->_format->bit_order;
+            const uint8_t val     = static_cast<uint8_t>(raw_color & ((1u << bpp) - 1u));
+            const uint8_t unit    = self->_format->pixels_per_unit;
+            const uint8_t pattern = static_cast<uint8_t>(val * (255u / ((1u << bpp) - 1u)));
+            const uint16_t end    = rect->x + rect->w;
+            for (uint16_t row = 0u; row < rect->h; ++row) {
+                uint8_t* dst_row =
+                    self->_data + static_cast<intptr_t>(rect->y + row) * static_cast<intptr_t>(self->_stride_bytes);
+                uint16_t x = rect->x;
+                while (x < end && x % unit != 0u) {
+                    writeSubBytePixel(dst_row, x++, val, bpp, order);
                 }
-                if (i < static_cast<size_t>(rect->w)) {
-                    std::memcpy(p + i * 2u, &px16, 2u);
+                const size_t bytes = (end - x) / unit;
+                if (bytes != 0u) {
+                    std::memset(dst_row + x / unit, pattern, bytes);
+                    x += bytes * unit;
                 }
-            } else if (bpp == 24u) {
-                uint8_t* p = dst_row + static_cast<size_t>(rect->x) * 3u;
-                for (uint16_t i = 0u; i < rect->w; ++i) {
-                    p[0] = c[0];
-                    p[1] = c[1];
-                    p[2] = c[2];
-                    p += 3u;
-                }
-            } else if (bpp == 32u) {
-                uint8_t* p    = dst_row + static_cast<size_t>(rect->x) * 4u;
-                uint32_t px32 = 0u;
-                std::memcpy(&px32, c, 4u);
-                for (uint16_t i = 0u; i < rect->w; ++i) {
-                    std::memcpy(p, &px32, 4u);
-                    p += 4u;
-                }
-            } else {
-                const uint8_t order = self->_format->bit_order;
-                const uint8_t val   = static_cast<uint8_t>(raw_color & ((1u << bpp) - 1u));
-                for (uint16_t i = 0u; i < rect->w; ++i) {
-                    writeSubBytePixel(dst_row, static_cast<uint16_t>(rect->x + i), val, bpp, order);
+                while (x < end) {
+                    writeSubBytePixel(dst_row, x++, val, bpp, order);
                 }
             }
         }
@@ -555,8 +531,14 @@ private:
     }
 
     static constexpr lhal_if_v2_display_ops_t kOps = {
-        &FramebufferDisplay::opGetInfo,  &FramebufferDisplay::opWriteRect, &FramebufferDisplay::opReadRect,
-        &FramebufferDisplay::opFillRect, &FramebufferDisplay::opFlush,     &FramebufferDisplay::opQueryExt,
+        &FramebufferDisplay::opGetInfo,
+        &FramebufferDisplay::opWriteRect,
+        &FramebufferDisplay::opReadRect,
+        &FramebufferDisplay::opFillRect,
+        &FramebufferDisplay::opFlush,
+        &FramebufferDisplay::opQueryExt,
+        nullptr,
+        nullptr,
     };
 
     static constexpr lhal_if_v2_display_ext_direct_fb_t kExtDirectFb = {

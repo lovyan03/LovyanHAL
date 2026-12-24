@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// PC verification SDL3 concrete provider implementing the frozen
+// PC verification SDL3 concrete provider implementing the fixed
 // lhal_if/v2/image/display.h C-ABI contract.
 //
 // Composes FramebufferDisplay internally in the target device's exact native
@@ -45,7 +45,7 @@ public:
     Sdl3Display(const Sdl3Display&)            = delete;
     Sdl3Display& operator=(const Sdl3Display&) = delete;
 
-    lhal_if_v2_status_t begin(const Sdl3DisplayConfig& cfg) noexcept
+    [[nodiscard]] lhal_if_v2_status_t begin(const Sdl3DisplayConfig& cfg)
     {
         end();
         if (cfg.width == 0u || cfg.height == 0u) {
@@ -238,7 +238,7 @@ private:
         const uint16_t lh        = logicalHeight();
         const uint32_t row_bytes = lhal_if_v2_pixel_row_bytes(_format, lw);
         _fb_mem.assign(static_cast<size_t>(row_bytes) * lh, 0u);
-        _fb.begin(_fb_mem.data(), lw, lh, _format);
+        (void)_fb.begin(_fb_mem.data(), lw, lh, _format);
         if (!_palette_mem.empty()) {
             _fb.attachPalette(_palette_mem.data(), lhal_if_v2_pixel_format_rgba8888(), _cfg.palette_capacity);
         }
@@ -560,8 +560,14 @@ private:
     }
 
     static constexpr lhal_if_v2_display_ops_t kOps = {
-        &Sdl3Display::opGetInfo,  &Sdl3Display::opWriteRect, &Sdl3Display::opReadRect,
-        &Sdl3Display::opFillRect, &Sdl3Display::opFlush,     &Sdl3Display::opQueryExt,
+        &Sdl3Display::opGetInfo,
+        &Sdl3Display::opWriteRect,
+        &Sdl3Display::opReadRect,
+        &Sdl3Display::opFillRect,
+        &Sdl3Display::opFlush,
+        &Sdl3Display::opQueryExt,
+        nullptr,
+        nullptr,
     };
 
     static constexpr lhal_if_v2_display_ext_direct_fb_t kExtDirectFb = {

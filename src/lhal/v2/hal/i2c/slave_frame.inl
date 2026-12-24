@@ -59,9 +59,22 @@ inline uintptr_t I2cSegmentQueue::ownerCookie(const I2cSegmentQueue* queue)
     const uintptr_t cookie = reinterpret_cast<uintptr_t>(queue);
     return cookie == 0 ? 1 : cookie;
 }
-inline uint32_t I2cSegmentQueue::used(uint32_t producer, uint32_t consumer)
+inline uint32_t I2cSegmentQueue::used(uint32_t producer, uint32_t consumer, uint32_t capacity)
 {
-    return producer - consumer;
+    if (capacity == 0) {
+        return producer - consumer;
+    }
+    const uint32_t modulus = capacity * 2u;
+    return producer >= consumer ? producer - consumer : producer + (modulus - consumer);
+}
+inline uint32_t I2cSegmentQueue::advanceCounter(uint32_t counter, uint32_t amount, uint32_t capacity)
+{
+    if (capacity == 0) {
+        return counter + amount;
+    }
+    const uint32_t modulus = capacity * 2u;
+    const uint64_t next    = static_cast<uint64_t>(counter) + amount;
+    return static_cast<uint32_t>(next >= modulus ? next - modulus : next);
 }
 inline bool I2cSegmentQueue::bound() const
 {
@@ -96,7 +109,7 @@ inline result_t<void> I2cSegmentQueue::bind(I2cSegmentStorage storage, uint32_t 
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
     if ((storage.segments == nullptr && storage.segment_count != 0) ||
-        storage.segment_count > std::numeric_limits<uint32_t>::max()) {
+        storage.segment_count > std::numeric_limits<uint32_t>::max() / 2u) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     storage_  = storage.segments;
@@ -127,10 +140,10 @@ inline result_t<void> I2cSegmentQueue::appendSegment(I2cSegmentToken& token, con
         return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
     const uint32_t head = head_.load(std::memory_order_acquire);
-    if (reserved >= capacity_ - used(reserved_tail_, head)) {
+    if (reserved >= capacity_ - used(reserved_tail_, head, capacity_)) {
         return lhal::v2::make_unexpected(error::error_t::WOULD_BLOCK);
     }
-    storage_[(reserved_tail_ + reserved) % capacity_] = segment;
+    storage_[advanceCounter(reserved_tail_, reserved, capacity_) % capacity_] = segment;
     reserved_count_.store(reserved + 1, std::memory_order_release);
     return {};
 }
@@ -142,7 +155,7 @@ inline result_t<uint8_t> I2cSegmentQueue::commitFrame(I2cSegmentToken& token)
     }
     const uint32_t reserved = reserved_count_.load(std::memory_order_relaxed);
     const uint8_t count     = static_cast<uint8_t>(reserved);
-    tail_.store(reserved_tail_ + reserved, std::memory_order_release);
+    tail_.store(advanceCounter(reserved_tail_, reserved, capacity_), std::memory_order_release);
     clearReservation(&token);
     return count;
 }
@@ -163,7 +176,7 @@ inline result_t<I2cFrameSegmentsView> I2cSegmentQueue::peekSegments(uint8_t coun
     }
     const uint32_t head      = head_.load(std::memory_order_relaxed);
     const uint32_t tail      = tail_.load(std::memory_order_acquire);
-    const uint32_t available = used(tail, head);
+    const uint32_t available = used(tail, head, capacity_);
     if (count > available) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -185,11 +198,12 @@ inline result_t<void> I2cSegmentQueue::popSegments(uint8_t count)
     }
     const uint32_t head      = head_.load(std::memory_order_relaxed);
     const uint32_t tail      = tail_.load(std::memory_order_acquire);
-    const uint32_t available = used(tail, head);
+    const uint32_t available = used(tail, head, capacity_);
+    // Same code as peekSegments(): the frame metadata and this queue disagree.
     if (count > available) {
-        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
-    head_.store(head + count, std::memory_order_release);
+    head_.store(advanceCounter(head, count, capacity_), std::memory_order_release);
     return {};
 }
 
@@ -197,7 +211,7 @@ inline size_t I2cSegmentQueue::readable() const
 {
     const uint32_t head = head_.load(std::memory_order_acquire);
     const uint32_t tail = tail_.load(std::memory_order_acquire);
-    const uint32_t u    = used(tail, head);
+    const uint32_t u    = used(tail, head, capacity_);
     return u > capacity_ ? capacity_ : u;
 }
 inline size_t I2cSegmentQueue::writable() const
@@ -205,7 +219,7 @@ inline size_t I2cSegmentQueue::writable() const
     const uint32_t reserved = reserved_count_.load(std::memory_order_acquire);
     const uint32_t head     = head_.load(std::memory_order_acquire);
     const uint32_t tail     = tail_.load(std::memory_order_acquire);
-    const size_t occupied   = static_cast<size_t>(used(tail, head)) + reserved;
+    const size_t occupied   = static_cast<size_t>(used(tail, head, capacity_)) + reserved;
     return occupied >= capacity_ ? size_t{0} : capacity_ - occupied;
 }
 inline bool I2cSegmentQueue::hasReservation() const

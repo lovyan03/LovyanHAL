@@ -48,6 +48,61 @@ constexpr LenVar decodeLenVar(data::ConstDataSpan src)
     return out;
 }
 
+/*! @brief How far `nextInstruction()` got with the front of a script. */
+enum class InstructionStatus : uint8_t {
+    Ok,         ///< One complete instruction: `opcode`, `payload` and `size` are set.
+    End,        ///< Explicit terminator (zero length); `size` covers it.
+    Malformed,  ///< Reserved length marker, or a length that cannot be addressed.
+    Truncated,  ///< The script ends inside the length prefix or the instruction.
+};
+
+/*! @brief One instruction at the front of a script (`[LenVar][opcode][payload]`). */
+struct InstructionView {
+    InstructionStatus status = InstructionStatus::Truncated;
+    uint8_t opcode           = 0;
+    data::ConstDataSpan payload{};
+    size_t size = 0;  ///< Bytes to skip to reach the next instruction.
+};
+
+/*!
+  @brief Decode the framing of the instruction at the front of `script`.
+
+  The caller checks for an empty script first (end of input is not an
+  instruction). Nothing past `script.size` is read.
+ */
+constexpr InstructionView nextInstruction(data::ConstDataSpan script)
+{
+    InstructionView out;
+    const LenVar length = decodeLenVar(script);
+    if (!length.valid) {
+        out.status = InstructionStatus::Malformed;
+        return out;
+    }
+    if (length.consumed == 0) {
+        return out;
+    }
+    if (length.value == 0) {
+        out.status = InstructionStatus::End;
+        out.size   = length.consumed;
+        return out;
+    }
+    // A length near SIZE_MAX would wrap `need` on 32-bit targets and alias
+    // to a tiny value.
+    if (length.value > static_cast<size_t>(-1) - length.consumed) {
+        out.status = InstructionStatus::Malformed;
+        return out;
+    }
+    const size_t need = length.consumed + length.value;
+    if (script.size < need) {
+        return out;
+    }
+    out.status  = InstructionStatus::Ok;
+    out.opcode  = script.data[length.consumed];
+    out.payload = {script.data + length.consumed + 1, length.value - 1};
+    out.size    = need;
+    return out;
+}
+
 namespace detail {
 
 constexpr size_t lenVarSize(uint32_t value)

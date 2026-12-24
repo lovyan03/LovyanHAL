@@ -11,6 +11,7 @@
 #include "./remote.hpp"
 #include "./session_handle.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -117,7 +118,9 @@ struct RemoteConnectionState : public bus::IHalBinding {
     result_t<void> keepalive(const PumpConfig& cfg);
 
 private:
-    uint32_t _last_keepalive_ms = 0;
+    // Read before taking the session lease (the early-out in keepalive()),
+    // so it must be atomic even though writes stay lease-serialized.
+    std::atomic<uint32_t> _last_keepalive_ms{0};
 };
 
 /*! @brief Bind `hal` to a remote device named by `endpoint` ("uart:..." or "tcp:..."),

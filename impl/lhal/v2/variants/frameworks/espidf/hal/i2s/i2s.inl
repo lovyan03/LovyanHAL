@@ -213,7 +213,7 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
     // I2C deinit (gpio_output_disable), i2s_del_channel only revokes the
     // esp_gpio_reserve bookkeeping — the GPIO matrix routing and the
     // peripheral-controlled output enable survive the delete, so every output
-    // pin keeps actively driving its frozen level (measured on ESP32 and
+    // pin keeps actively driving its last level (measured on ESP32 and
     // ESP32-S3 with IDF 5.5: a deleted channel's BCLK/WS/DOUT ignores external
     // pulls until something re-takes the pin). gpio_reset_pin returns them to
     // the chip-default high-Z-with-pullup state, matching what the other bus
@@ -843,11 +843,12 @@ result_t<size_t> Bus_espidf::writeBackend(bus::OperationContext<i2s::AccessConfi
     // full timeout window per chunk, exceeding the write_timeout contract.
     auto drained =
         bus::drainSourceStreaming(src, len, [&](data::ConstDataSpan span, size_t) -> result_t<bus::StreamChunkOutcome> {
+            alignas(4) uint8_t bounce[960];
             if (_expand_mono) {
                 // Duplicate each 16-bit sample into both slots via a bounce
                 // buffer. Accepted bytes stay logical (mono) for the caller;
                 // only _dma_in_flight counts physical bytes.
-                uint8_t bounce[960];
+
                 const size_t samples = detail_espidf_i2s::planMonoConversionSamples(span.size, sizeof(bounce));
                 if (samples == 0) {
                     return bus::StreamChunkOutcome{0, true};  // less than one whole sample available
@@ -869,7 +870,7 @@ result_t<size_t> Bus_espidf::writeBackend(bus::OperationContext<i2s::AccessConfi
                 // the data back in standard order on the wire. Accounting is 1:1
                 // (no mono expansion); only whole 4-byte frames are written so
                 // the swap never straddles a frame boundary.
-                alignas(4) uint8_t bounce[960];
+
                 const size_t avail = detail_espidf_i2s::planWholeFrameChunk(span.size, 4, sizeof(bounce));
                 if (avail == 0) {
                     return bus::StreamChunkOutcome{0, true};  // less than one whole frame available

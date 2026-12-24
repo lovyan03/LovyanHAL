@@ -29,15 +29,15 @@ public:
     SlaveAccessor(const SlaveAccessor&)            = delete;
     SlaveAccessor& operator=(const SlaveAccessor&) = delete;
 
-    result_t<void> bind(SlaveBusHandle bus);
-    result_t<void> unbind();
+    [[nodiscard]] result_t<void> bind(SlaveBusHandle bus);
+    [[nodiscard]] result_t<void> unbind();
 
     const SlaveAccessConfig& getConfig() const override;
-    result_t<void> setConfig(const SlaveAccessConfig& config);
+    [[nodiscard]] result_t<void> setConfig(const SlaveAccessConfig& config);
     ISlaveBus& getBus() const;
 
     /*! @brief Start reception without waiting for a contending lock (returns BUSY if contended). */
-    result_t<void> startListening();
+    [[nodiscard]] result_t<void> startListening();
     /*! @brief Stop reception, waiting up to `frame_grace` for an in-flight master transaction. */
     bus::EndResult stopListening(bus::Wait frame_grace);
     bool isListening() const;

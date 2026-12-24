@@ -20,7 +20,7 @@ namespace detail {
 
 static_assert(sizeof(bus::BusHandleToken) == sizeof(uint64_t), "BusHandleToken must match uint64_t C-ABI token size");
 
-// Compile-time 1:1 lock between internal error::error_t and frozen C-ABI status codes.
+// Compile-time 1:1 lock between internal error::error_t and fixed C-ABI status codes.
 static_assert(static_cast<int>(error::error_t::ASYNC_RUNNING) == LHAL_IF_V2_ASYNC_RUNNING);
 static_assert(static_cast<int>(error::error_t::OK) == LHAL_IF_V2_OK);
 static_assert(static_cast<int>(error::error_t::UNKNOWN_ERROR) == LHAL_IF_V2_UNKNOWN_ERROR);
@@ -112,6 +112,14 @@ inline lhal_if_v2_status_t validateCAbiTransferPlan(const lhal_if_v2_i2c_target_
 
     // Pass 2: capability/plan validation — reject valid sequences we cannot
     // reproduce atomically before emitting any START on the wire.
+    // A zero-length READ cannot be expressed as a probe or transfer, alone
+    // or combined; reject it here so no earlier message reaches the wire.
+    for (size_t i = 0; i < msg_count; ++i) {
+        const auto& m = msgs[i];
+        if ((m.flags & LHAL_IF_V2_I2C_FLAG_READ) != 0u && m.len == 0u) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+    }
     for (size_t i = 0; i < msg_count; ++i) {
         const auto& m      = msgs[i];
         const bool is_read = (m.flags & LHAL_IF_V2_I2C_FLAG_READ) != 0u;
@@ -127,7 +135,12 @@ inline lhal_if_v2_status_t validateCAbiTransferPlan(const lhal_if_v2_i2c_target_
         const bool next_no_stop  = (next.flags & LHAL_IF_V2_I2C_FLAG_NO_STOP) != 0u;
 
         if (!is_read && next_is_read && !next_no_start && !next_no_stop) {
-            // Supported: WRITE(NO_STOP) + READ (single repeated-START).
+            // Supported: WRITE(NO_STOP) + READ (single repeated-START),
+            // unless either side is empty (a direction change needs bytes
+            // on both sides; a lone zero-length WRITE stays a probe).
+            if (m.len == 0u || next.len == 0u) {
+                return LHAL_IF_V2_UNSUPPORTED;
+            }
             ++i;
             continue;
         }
@@ -160,7 +173,11 @@ inline lhal_if_v2_status_t cAbiTransferThunk(void* ctx, uint64_t token, const lh
     if (target->freq_hz > 0u) {
         cfg.setFreq(target->freq_hz);
     }
-    if (target->lock_wait_us > 0u) {
+    // Same sentinels as the other v2 C-ABI timeouts: 0 is a single try-lock
+    // attempt (not "provider default"), UINT32_MAX waits indefinitely.
+    if (target->lock_wait_us == UINT32_MAX) {
+        cfg.setLockWait(bus::WaitForever{});
+    } else {
         cfg.setLockWait(bus::WaitFor::us(target->lock_wait_us));
     }
 

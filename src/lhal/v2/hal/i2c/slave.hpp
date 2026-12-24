@@ -457,7 +457,7 @@ public:
     SlaveRegMapAccessor(const SlaveRegMapAccessor &)            = delete;
     SlaveRegMapAccessor &operator=(const SlaveRegMapAccessor &) = delete;
 
-    result_t<void> bind(SlaveBusHandle bus)
+    [[nodiscard]] result_t<void> bind(SlaveBusHandle bus)
     {
         if (isListening() || _access_unlock_failed) {
             return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
@@ -472,7 +472,7 @@ public:
         _bindHandle(bus.token());
         return {};
     }
-    result_t<void> unbind(void)
+    [[nodiscard]] result_t<void> unbind(void)
     {
         if (isListening() || _access_unlock_failed) {
             return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
@@ -519,7 +519,7 @@ public:
     // parks, waits out an in-flight wire transaction within the budget, and
     // ALWAYS releases the binding (a failed teardown cannot leave a live fast
     // path behind).
-    const bus::IAccessConfig &getConfig(void) const override
+    const SlaveAccessConfig &getConfig(void) const override
     {
         return _access_config;
     }
@@ -528,7 +528,7 @@ public:
         return static_cast<ISlaveBus &>(bus::IAccessor::getBus());
     }
     /*! @brief Start slave reception without waiting for a contending lock (returns BUSY if contended). */
-    result_t<void> startListening(void)
+    [[nodiscard]] result_t<void> startListening(void)
     {
         auto gate = _enterHandleGate(types::bus_kind_t::I2C, bus::BusRole::Slave);
         if (!gate.has_value()) {

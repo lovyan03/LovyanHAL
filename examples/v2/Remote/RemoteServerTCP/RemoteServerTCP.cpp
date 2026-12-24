@@ -74,7 +74,7 @@ static void setupServerPolicy()
     auto hal_begun = lhal::v2::Lovyan_Hal.begin();
     if (!hal_begun.has_value()) {
         lhal::v2::console::printf("Lovyan_Hal.begin failed: %s (%d)\n", lhal::v2::error::toString(hal_begun.error()),
-                               static_cast<int>(hal_begun.error()));
+                                  static_cast<int>(hal_begun.error()));
     }
 #if defined(CONFIG_IDF_TARGET_ESP32)
     (void)lhal::v2::Lovyan_Hal.Gpio.setDenyMask(0, 0, 0x00000FC0u);  // GPIO 6-11 = Flash SPI
@@ -89,7 +89,7 @@ static void setupServerPolicy()
 #if LHAL_FRAMEWORK_HAS_ARDUINO
 
 // ---- arduino ----
-static bool connectWiFi()
+static void connectWiFi()
 {
     delay(100);
 
@@ -99,20 +99,20 @@ static bool connectWiFi()
     WiFi.setSleep(false);
     WiFi.begin(LHAL_EXAMPLE_WIFI_SSID, LHAL_EXAMPLE_WIFI_PASS);
 
-    const uint32_t start_ms   = millis();
-    const uint32_t timeout_ms = 20000;
-    while (WiFi.status() != WL_CONNECTED && (millis() - start_ms) < timeout_ms) {
+    // An access point can turn down an attempt that succeeds a moment later,
+    // so start over instead of giving up.
+    uint32_t start_ms = millis();
+    while (WiFi.status() != WL_CONNECTED) {
         delay(250);
-    }
-
-    if (WiFi.status() != WL_CONNECTED) {
-        lhal::v2::console::printf("WiFi connection failed after %lu ms; stopping\n",
-                               static_cast<unsigned long>(timeout_ms));
-        return false;
+        if (millis() - start_ms >= 20000) {
+            lhal::v2::console::printf("WiFi not connected yet; retrying\n");
+            WiFi.disconnect();
+            WiFi.begin(LHAL_EXAMPLE_WIFI_SSID, LHAL_EXAMPLE_WIFI_PASS);
+            start_ms = millis();
+        }
     }
 
     lhal::v2::console::printf("WiFi connected: %s\n", WiFi.localIP().toString().c_str());
-    return true;
 }
 
 static void stopForever()
@@ -125,20 +125,18 @@ static void stopForever()
 void setup()
 {
     (void)lhal::v2::console::begin();
-    if (!connectWiFi()) {
-        stopForever();
-    }
+    connectWiFi();
 
     setupServerPolicy();
     auto r = g_server.begin(TCP_PORT);
     if (!r.has_value()) {
         lhal::v2::console::printf("TCP listen failed: %s (%d)\n", lhal::v2::error::toString(r.error()),
-                               static_cast<int>(r.error()));
+                                  static_cast<int>(r.error()));
         stopForever();
     }
 
     lhal::v2::console::printf("Remote TCP server listening at %s:%u\n", WiFi.localIP().toString().c_str(),
-                           static_cast<unsigned>(g_server.boundPort()));
+                              static_cast<unsigned>(g_server.boundPort()));
 }
 
 void loop()
@@ -173,6 +171,12 @@ static bool initNvs()
         err = nvs_flash_init();
     }
     return checkEsp(err, "nvs_flash_init");
+}
+
+// Runs when an attempt fails and when an established link drops.
+static void onWiFiDisconnected(void*, esp_event_base_t, int32_t, void*)
+{
+    (void)esp_wifi_connect();
 }
 
 static bool connectWiFi(esp_netif_t** out_netif)
@@ -210,6 +214,10 @@ static bool connectWiFi(esp_netif_t** out_netif)
     if (!checkEsp(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg), "esp_wifi_set_config")) {
         return false;
     }
+    if (!checkEsp(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &onWiFiDisconnected, nullptr),
+                  "esp_event_handler_register")) {
+        return false;
+    }
     if (!checkEsp(esp_wifi_start(), "esp_wifi_start")) {
         return false;
     }
@@ -219,20 +227,18 @@ static bool connectWiFi(esp_netif_t** out_netif)
         return false;
     }
 
-    const TickType_t start_tick   = xTaskGetTickCount();
-    const TickType_t timeout_tick = pdMS_TO_TICKS(20000);
-    esp_netif_ip_info_t ip_info   = {};
-    while ((xTaskGetTickCount() - start_tick) < timeout_tick) {
+    esp_netif_ip_info_t ip_info = {};
+    for (uint32_t waited_ms = 0;; waited_ms += 250) {
         if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
             *out_netif = netif;
             LHAL_LOGI(TAG, "WiFi connected: " IPSTR, IP2STR(&ip_info.ip));
             return true;
         }
+        if (waited_ms != 0 && waited_ms % 20000 == 0) {
+            LHAL_LOGW(TAG, "WiFi not connected yet; retrying");
+        }
         vTaskDelay(pdMS_TO_TICKS(250));
     }
-
-    LHAL_LOGE(TAG, "WiFi connection failed after 20000 ms; stopping");
-    return false;
 }
 
 extern "C" void app_main(void)
@@ -257,7 +263,7 @@ extern "C" void app_main(void)
     esp_netif_ip_info_t ip_info = {};
     (void)esp_netif_get_ip_info(netif, &ip_info);
     LHAL_LOGI(TAG, "Remote TCP server listening at " IPSTR ":%u", IP2STR(&ip_info.ip),
-               static_cast<unsigned>(g_server.boundPort()));
+              static_cast<unsigned>(g_server.boundPort()));
 
     // Serve from a dedicated task: service() executes bus transfers (I2S DMA
     // setup, mono expansion bounce buffers, ...) whose stack depth exceeds the

@@ -221,8 +221,8 @@ void BsdTcpRemoteServer::teardownSlot(ConnectionSlot& slot)
     slot.enc.releaseAll();
     slot.dec.releaseAll();
     slot.stream.close();
-    slot.pool    = ServerBusPool{};
-    slot.handler = RemoteServerHandler{};
+    detail::resetInPlace(slot.pool);
+    detail::resetInPlace(slot.handler);
     slot.active.store(false, std::memory_order_relaxed);
     if (was_active) {
         LHAL_DIAG("slot teardown");

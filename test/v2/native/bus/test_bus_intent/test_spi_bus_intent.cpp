@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include "support/bus_handle_peek.hpp"
 
+#include <memory>
 #include <new>
 
 // intent-driven hardware allocation for SPI. These tests
@@ -210,6 +211,26 @@ TEST(SpiBusIntent, ExternalClaimSurvivesCommitAndMasterAutoAvoidsIt)
     ASSERT_TRUE(committed.has_value()) << "err=" << v2::error::toString(committed.error());
     EXPECT_EQ(lhal_test_support::peekBus(bus.value())->backendKind(), kHw);
     EXPECT_EQ(lhal_test_support::peekBus(bus.value())->controllerId(), 1);
+}
+
+TEST(SpiBusIntent, AutoClaimSkipsTheControllerOfAPlainMaster)
+{
+    // A bus acquired with a plain BusConfig takes its controller without the
+    // intent resolver; the claim must still see it as occupied.
+    SpiIntentHarness h{&fakeSwFactory, &fakeHwFactory, /*hw_capacity=*/2};
+    v2::bus::LocalPortableProvider<v2::spi::BusTraits> provider{
+        [](const v2::bus::LocalResourceContext&,
+           const v2::spi::IBusConfig&) -> v2::result_t<std::unique_ptr<v2::spi::IBus>> {
+            return std::unique_ptr<v2::spi::IBus>{new (std::nothrow) FakeBackend(kHw, 0)};
+        }};
+    h.backend.registerPortableProvider(provider);
+    auto bus = h.view.acquire(v2::spi::IBusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19));
+    ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
+
+    auto claim = h.view.claimController();
+    ASSERT_TRUE(claim.has_value()) << "err=" << v2::error::toString(claim.error());
+    EXPECT_EQ(claim.value(), 1);
+    ASSERT_TRUE(h.view.close(bus.value()).has_value());
 }
 
 TEST(SpiBusIntent, MasterRequireClaimedControllerFailsOutOfResource)

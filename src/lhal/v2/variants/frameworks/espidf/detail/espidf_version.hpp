@@ -10,6 +10,10 @@
 #define LHAL_DETAIL_ESPIDF_VERSION_HAS_BUS_QUERY_(v) \
     (((v) >= ESP_IDF_VERSION_VAL(5, 2, 8) && (v) < ESP_IDF_VERSION_VAL(5, 3, 0)) || (v) >= ESP_IDF_VERSION_VAL(5, 4, 3))
 
+// i2c_device_config_t::scl_wait_us (the per-device SCL stall limit of the
+// bus-device I2C driver) was added in v5.2.2, backported into the v5.2 line.
+#define LHAL_DETAIL_ESPIDF_VERSION_HAS_I2C_DEVICE_SCL_WAIT_(v) ((v) >= ESP_IDF_VERSION_VAL(5, 2, 2))
+
 #if defined(ESP_PLATFORM)
 
 #include <esp_idf_version.h>

@@ -208,7 +208,7 @@ public:
         uint32_t deny_mask;
     };
 
-    result_t<PortAccess> getPort(types::gpio_slot_t slot, uint8_t port_index) const;
+    [[nodiscard]] result_t<PortAccess> getPort(types::gpio_slot_t slot, uint8_t port_index) const;
 
     /*!
       @brief Return whether `gpio_num` is in range (slot registered,
@@ -224,7 +224,7 @@ public:
       device is connected (before `Hal::begin`, after `Hal::end`);
       `INVALID_ARGUMENT` for every other pin that cannot be resolved.
      */
-    result_t<Pin> tryGetPin(types::gpio_number_t gpio_num) const;
+    [[nodiscard]] result_t<Pin> tryGetPin(types::gpio_number_t gpio_num) const;
 
     /*!
       @brief Unchecked fast-path resolution. Contract violations

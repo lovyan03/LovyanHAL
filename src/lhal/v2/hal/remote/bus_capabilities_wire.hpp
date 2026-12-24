@@ -5,6 +5,7 @@
 #include "../bus/capabilities.hpp"
 #include "../data.hpp"
 #include "../bus/wait.hpp"
+#include "../bus/wire_codec.hpp"
 #include <optional>
 
 #include <array>
@@ -127,20 +128,6 @@ constexpr bool isKnownLimit(uint8_t id)
     return false;
 }
 
-constexpr void putU32LE(uint8_t* dst, uint32_t value)
-{
-    dst[0] = static_cast<uint8_t>(value & 0xFFu);
-    dst[1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
-    dst[2] = static_cast<uint8_t>((value >> 16) & 0xFFu);
-    dst[3] = static_cast<uint8_t>((value >> 24) & 0xFFu);
-}
-
-constexpr uint32_t getU32LE(const uint8_t* src)
-{
-    return static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) |
-           (static_cast<uint32_t>(src[2]) << 16) | (static_cast<uint32_t>(src[3]) << 24);
-}
-
 }  // namespace bus_capabilities_wire
 
 /*! @brief Encode one allocation-free Bus capability record into caller storage. */
@@ -175,7 +162,7 @@ inline result_t<size_t> encodeBusCapabilitiesWire(const bus::BusCapabilities& ca
 
     size_t offset         = 0;
     output.data[offset++] = kBusCapabilitiesWireSchemaVersion;
-    bus_capabilities_wire::putU32LE(output.data + offset, capabilities.generation());
+    bus::wire::putU32(output.data + offset, capabilities.generation());
     offset += 4;
     output.data[offset++] = feature_count;
     for (const auto feature : kKnownBusFeatures) {
@@ -190,7 +177,7 @@ inline result_t<size_t> encodeBusCapabilitiesWire(const bus::BusCapabilities& ca
             continue;
         }
         output.data[offset++] = static_cast<uint8_t>(limit);
-        bus_capabilities_wire::putU32LE(output.data + offset, value.value());
+        bus::wire::putU32(output.data + offset, value.value());
         offset += 4;
     }
     output.data[offset++] = i2c_stall_limit ? 1 : 0;
@@ -215,7 +202,7 @@ inline result_t<bus::BusCapabilities> decodeBusCapabilitiesWire(data::ConstDataS
     }
 
     bus::detail::BusCapabilitiesBuilder builder;
-    builder.setGeneration(bus_capabilities_wire::getU32LE(record.data + 1));
+    builder.setGeneration(bus::wire::getU32(record.data + 1));
     size_t offset               = 5;
     const uint8_t feature_count = record.data[offset++];
     if (static_cast<size_t>(feature_count) > record.size - offset) {
@@ -240,7 +227,7 @@ inline result_t<bus::BusCapabilities> decodeBusCapabilitiesWire(data::ConstDataS
     uint32_t known_limit_values[sizeof(kKnownBusLimits) / sizeof(kKnownBusLimits[0])]{};
     for (size_t i = 0; i < limit_count; ++i) {
         const uint8_t id     = record.data[offset++];
-        const uint32_t value = bus_capabilities_wire::getU32LE(record.data + offset);
+        const uint32_t value = bus::wire::getU32(record.data + offset);
         offset += 4;
         if (!bus_capabilities_wire::isKnownLimit(id)) {
             continue;

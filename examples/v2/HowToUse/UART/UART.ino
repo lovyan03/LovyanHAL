@@ -38,7 +38,9 @@ void setup()
     }
 
     lhal::v2::uart::BusConfig bus_cfg;
+#if defined(ARDUINO) || defined(ESP_PLATFORM)
     bus_cfg.setPinTx(PIN_UART_TX).setPinRx(PIN_UART_RX);
+#endif  // A POSIX device path has no pins to configure.
 #if defined(ARDUINO)
 #if defined(ARDUINO_ARCH_ESP32)
     Serial1.begin(115200, SERIAL_8N1, PIN_UART_RX, PIN_UART_TX);
@@ -47,10 +49,11 @@ void setup()
 #endif
     auto bus = lhal::v2::Lovyan_Hal.UART.acquire(bus_cfg, lhal::v2::native::borrowed(Serial1));
 #elif LHAL_FRAMEWORK_HAS_POSIX
-    auto bus =
-        lhal::v2::Lovyan_Hal.UART.acquire(bus_cfg, lhal::v2::native::managed(lhal::v2::uart::NativePath{LHAL_EXAMPLE_UART_DEVICE}));
+    auto bus = lhal::v2::Lovyan_Hal.UART.acquire(
+        bus_cfg, lhal::v2::native::managed(lhal::v2::uart::NativePath{LHAL_EXAMPLE_UART_DEVICE}));
 #else
-    auto bus = lhal::v2::Lovyan_Hal.UART.acquire(bus_cfg, lhal::v2::native::managed(lhal::v2::uart::NativePort{UART_NUM_1}));
+    auto bus =
+        lhal::v2::Lovyan_Hal.UART.acquire(bus_cfg, lhal::v2::native::managed(lhal::v2::uart::NativePort{UART_NUM_1}));
 #endif
     if (!bus.has_value()) {
         LHAL_LOGE("app", "UART.acquire failed: %s", lhal::v2::error::toString(bus.error()));
@@ -75,7 +78,11 @@ void loop()
     }
 
     static constexpr char kMsg[] = "hello from LovyanHAL\n";
-    (void)uart.write(reinterpret_cast<const uint8_t*>(kMsg), strlen(kMsg));
+    if (auto sent = uart.write(reinterpret_cast<const uint8_t*>(kMsg), strlen(kMsg)); !sent.has_value()) {
+        LHAL_LOGE("app", "uart.write failed: %s", lhal::v2::error::toString(sent.error()));
+    } else if (sent.value() != strlen(kMsg)) {
+        LHAL_LOGE("app", "uart.write: only %u B accepted", static_cast<unsigned>(sent.value()));
+    }
     lhal::v2::runtime::delayMs(50);
 
     uint8_t rx[64] = {};
@@ -110,6 +117,10 @@ extern "C" void app_main(void)
 int main(void)
 {
     setup();
+    if (!uart_ready) {
+        return 1;
+    }
+    loop();
     return 0;
 }
 #endif

@@ -184,9 +184,24 @@ class InspectableSpiAccessor : public spi::MasterAccessor {
 public:
     using spi::MasterAccessor::MasterAccessor;
 
-    bus::OperationContext<spi::MasterAccessConfig>& context()
+    bus::OperationRuntime& runtime()
     {
-        return _context;
+        return spi::detail::MasterAccessorTestAccess::runtime(*this);
+    }
+
+    result_t<void> beginOn(spi::IBus& bus)
+    {
+        return spi::detail::MasterAccessorTestAccess::beginOn(bus, *this);
+    }
+
+    result_t<void> transferOn(spi::IBus& bus, const spi::TransferDesc& desc)
+    {
+        return spi::detail::MasterAccessorTestAccess::transferOn(bus, *this, desc);
+    }
+
+    bus::OperationContext<spi::MasterAccessConfig> makeContext(const spi::MasterAccessConfig& cfg)
+    {
+        return makeOperationContext(cfg);
     }
 };
 
@@ -207,26 +222,80 @@ TEST(SPICheckedFacade, RejectsInactiveEndedWrongBusAndWrongAccessorContexts)
     InspectableSpiAccessor first{first_bus, spi::MasterAccessConfig{}};
     InspectableSpiAccessor second{first_bus, spi::MasterAccessConfig{}};
 
-    auto inactive = first_bus.transfer(first.context(), spi::TransferDesc{}, nullptr, 0, nullptr, 0);
+    auto inactive = first.transferOn(first_bus, spi::TransferDesc{});
     ASSERT_FALSE(inactive.has_value());
     EXPECT_EQ(inactive.error(), error::error_t::INVALID_STATE);
 
-    first.context().runtime.begin(0, ::lhal::v2::bus::WaitFor::us(0), bus::OperationMode::TxRx);
+    first.runtime().begin(0, ::lhal::v2::bus::WaitFor::us(0), bus::OperationMode::TxRx);
     ASSERT_TRUE(first_bus.lockFor(second).has_value());
-    auto wrong_accessor = first_bus.beginOperation(first.context());
+    auto wrong_accessor = first.beginOn(first_bus);
     ASSERT_FALSE(wrong_accessor.has_value());
     EXPECT_EQ(wrong_accessor.error(), error::error_t::INVALID_STATE);
     ASSERT_TRUE(first_bus.unlockFor(second).has_value());
 
     ASSERT_TRUE(first.beginAccess(::lhal::v2::bus::WaitFor::ms(0)).has_value());
-    auto wrong_bus = second_bus.transfer(first.context(), spi::TransferDesc{}, nullptr, 0, nullptr, 0);
+    auto wrong_bus = first.transferOn(second_bus, spi::TransferDesc{});
     ASSERT_FALSE(wrong_bus.has_value());
     EXPECT_EQ(wrong_bus.error(), error::error_t::INVALID_STATE);
     ASSERT_TRUE(first.endAccess().has_value());
 
-    auto ended = first_bus.transfer(first.context(), spi::TransferDesc{}, nullptr, 0, nullptr, 0);
+    auto ended = first.transferOn(first_bus, spi::TransferDesc{});
     ASSERT_FALSE(ended.has_value());
     EXPECT_EQ(ended.error(), error::error_t::INVALID_STATE);
+}
+
+TEST(SPICheckedFacade, DirectBeginRejectsAnInvalidConfigurationBeforeTheBackend)
+{
+    // The accessor checks its configuration before it takes the bus lock and
+    // skips the bus-side repeat. A direct caller of the public bus entry has
+    // no such check behind it, so the entry keeps its own.
+    StubIBus stub;
+    ASSERT_TRUE(stub.init(spi::IBusConfig{}).has_value());
+    const auto invalid_cfg = spi::MasterAccessConfig{}.setDcMode(static_cast<spi::DcMode>(3));
+    InspectableSpiAccessor invalid{stub, invalid_cfg};
+    auto invalid_ctx = invalid.makeContext(invalid_cfg);
+    invalid_ctx.runtime.begin(0, ::lhal::v2::bus::WaitFor::us(0), bus::OperationMode::TxRx);
+    ASSERT_TRUE(stub.lockFor(invalid).has_value());
+    auto rejected = stub.beginOperation(invalid_ctx);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(stub.begin_transaction_count, 0u);
+    ASSERT_TRUE(stub.unlockFor(invalid).has_value());
+
+    // Control: the same direct call with a valid configuration reaches the backend.
+    InspectableSpiAccessor valid{stub, spi::MasterAccessConfig{}};
+    auto valid_ctx = valid.makeContext(spi::MasterAccessConfig{});
+    valid_ctx.runtime.begin(0, ::lhal::v2::bus::WaitFor::us(0), bus::OperationMode::TxRx);
+    ASSERT_TRUE(stub.lockFor(valid).has_value());
+    auto begun = stub.beginOperation(valid_ctx);
+    ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
+    EXPECT_EQ(stub.begin_transaction_count, 1u);
+    auto ended = stub.endOperation(valid_ctx);
+    EXPECT_TRUE(ended.has_value()) << "err=" << error::toString(ended.error());
+    ASSERT_TRUE(stub.unlockFor(valid).has_value());
+}
+
+TEST(SPICheckedFacade, DirectTransferRejectsMutatedInvalidConfigWithoutOverride)
+{
+    // A direct caller owns its OperationContext and can mutate config after
+    // beginOperation(). The public IBus::transfer() must still reject an
+    // invalid shape even when desc.override_line_widths is false.
+    StubIBus stub;
+    ASSERT_TRUE(stub.init(spi::IBusConfig{}).has_value());
+    InspectableSpiAccessor direct{stub, spi::MasterAccessConfig{}};
+    auto ctx = direct.makeContext(spi::MasterAccessConfig{});
+    ctx.runtime.begin(0, ::lhal::v2::bus::WaitFor::us(0), bus::OperationMode::TxRx);
+    ASSERT_TRUE(stub.lockFor(direct).has_value());
+    ASSERT_TRUE(stub.beginOperation(ctx).has_value());
+
+    ctx.config.dc_mode = static_cast<spi::DcMode>(3);
+    auto rejected      = stub.transfer(ctx, spi::TransferDesc{}, nullptr, 0, nullptr, 0);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_TRUE(stub.calls.empty());
+
+    ASSERT_TRUE(stub.endOperation(ctx).has_value());
+    ASSERT_TRUE(stub.unlockFor(direct).has_value());
 }
 
 TEST(SPICheckedFacade, RejectsOldGenerationAndStillRecoversTheSlotAndLock)
@@ -235,9 +304,9 @@ TEST(SPICheckedFacade, RejectsOldGenerationAndStillRecoversTheSlotAndLock)
     InspectableSpiAccessor accessor{bus, spi::MasterAccessConfig{}};
 
     ASSERT_TRUE(accessor.beginAccess(::lhal::v2::bus::WaitFor::ms(0)).has_value());
-    const auto registered_generation = accessor.context().runtime.generation;
-    ++accessor.context().runtime.generation;
-    auto stale = bus.transfer(accessor.context(), spi::TransferDesc{}, nullptr, 0, nullptr, 0);
+    const auto registered_generation = accessor.runtime().generation;
+    ++accessor.runtime().generation;
+    auto stale = accessor.transferOn(bus, spi::TransferDesc{});
     ASSERT_FALSE(stale.has_value());
     EXPECT_EQ(stale.error(), error::error_t::INVALID_STATE);
     auto ended = accessor.endAccess();
@@ -247,7 +316,7 @@ TEST(SPICheckedFacade, RejectsOldGenerationAndStillRecoversTheSlotAndLock)
     EXPECT_FALSE(accessor.inAccess());
 
     ASSERT_TRUE(accessor.beginAccess(::lhal::v2::bus::WaitFor::ms(0)).has_value());
-    EXPECT_GT(accessor.context().runtime.generation, registered_generation);
+    EXPECT_GT(accessor.runtime().generation, registered_generation);
     EXPECT_TRUE(accessor.endAccess().has_value());
 }
 
@@ -732,6 +801,43 @@ TEST(TransferDesc, LineWidthsInheritOrOverrideAsOneSet)
     const spi::PhaseWidths expected{spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Octal};
     EXPECT_EQ(spi::detail::effectiveLineWidths(cfg, mixed), expected);
     EXPECT_NE(spi::detail::effectiveLineWidths(cfg, mixed), cfg.line_widths);
+}
+
+TEST(TransferDesc, SetLineWidthsHasLvalueAndRvalueForms)
+{
+    // The && form moves the configured descriptor out of a temporary.
+    static_assert(std::is_same<decltype(spi::TransferDesc{}.setLineWidths(spi::LaneWidth::Dual, spi::LaneWidth::Quad,
+                                                                          spi::LaneWidth::Single)),
+                               spi::TransferDesc>::value,
+                  "rvalue form must return by value");
+    static_assert(
+        std::is_same<decltype(spi::TransferDesc{}.setLineWidths(spi::PhaseWidths{})), spi::TransferDesc>::value,
+        "rvalue PhaseWidths form must return by value");
+    auto moved = spi::TransferDesc{}.setLineWidths(spi::LaneWidth::Dual, spi::LaneWidth::Quad, spi::LaneWidth::Single);
+    EXPECT_TRUE(moved.override_line_widths);
+    EXPECT_EQ(moved.line_widths.command, spi::LaneWidth::Dual);
+    EXPECT_EQ(moved.line_widths.address, spi::LaneWidth::Quad);
+
+    spi::TransferDesc desc;
+    static_assert(std::is_same<decltype(desc.setLineWidths(spi::PhaseWidths{})), spi::TransferDesc&>::value,
+                  "lvalue form must return a reference");
+    static_assert(std::is_same<decltype(desc.setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Single,
+                                                           spi::LaneWidth::Single)),
+                               spi::TransferDesc&>::value,
+                  "lvalue lane form must return a reference");
+    auto& ref = desc.setLineWidths(spi::PhaseWidths{});
+    EXPECT_EQ(&ref, &desc);
+    EXPECT_TRUE(desc.override_line_widths);
+}
+
+TEST(MasterAccessor, NullSharedBusConstructionDoesNotDereferenceBus)
+{
+    std::shared_ptr<spi::IBus> no_bus;
+    spi::MasterAccessConfig cfg{};
+    cfg.pin_cs = 5;
+    // Constructing (and destroying) the accessor must not touch the bus.
+    spi::MasterAccessor accessor{no_bus, cfg};
+    EXPECT_FALSE(accessor.inAccess());
 }
 
 TEST(MasterAccessor, TransferWrapsTransaction)
@@ -1858,6 +1964,117 @@ TEST(SoftwareIBus, MultipleBusesCompleteIndependently)
     EXPECT_EQ(totals_b->tx, sizeof(tx_b));
     EXPECT_GE(countWrites(port.events, softPin(0), true), sizeof(tx_a) * 8u);
     EXPECT_GE(countWrites(port.events, softPin(4), true), sizeof(tx_b) * 8u);
+}
+
+TEST(SPIMasterAccessor, SetConfigRefreshesCachedCommandAndAddressBytes)
+{
+    StubIBus bus;
+    spi::MasterAccessConfig cfg{};
+    cfg.command_bits = 8;
+    cfg.address_bits = 16;
+    spi::MasterAccessor dev{bus, cfg};
+
+    auto r1 = dev.writeCommandAddress(0x2au, 0x1234u);
+    ASSERT_TRUE(r1.has_value()) << lhal::v2::error::toString(r1.error());
+    ASSERT_EQ(bus.calls.size(), 1u);
+    EXPECT_EQ(bus.calls.back().desc.command_bytes, 1u);
+    EXPECT_EQ(bus.calls.back().desc.address_bytes, 2u);
+
+    cfg.command_bits = 16;
+    cfg.address_bits = 24;
+    ASSERT_TRUE(dev.setConfig(cfg).has_value());
+    auto r2 = dev.writeCommandAddress(0x2a01u, 0x123456u);
+    ASSERT_TRUE(r2.has_value()) << lhal::v2::error::toString(r2.error());
+    ASSERT_EQ(bus.calls.size(), 2u);
+    EXPECT_EQ(bus.calls.back().desc.command_bytes, 2u);
+    EXPECT_EQ(bus.calls.back().desc.address_bytes, 3u);
+
+    cfg.command_bits = 0;
+    ASSERT_TRUE(dev.setConfig(cfg).has_value());
+    auto r3 = dev.writeCommand(0x2au);
+    ASSERT_FALSE(r3.has_value());
+    EXPECT_EQ(r3.error(), error::error_t::INVALID_ARGUMENT);
+
+    cfg.command_bits = 40;
+    ASSERT_TRUE(dev.setConfig(cfg).has_value());
+    auto r4 = dev.writeCommand(0x2au);
+    ASSERT_FALSE(r4.has_value());
+    EXPECT_EQ(r4.error(), error::error_t::INVALID_ARGUMENT);
+}
+
+TEST(SPIMasterAccessor, SetConfigRefreshesCachedConfigValidity)
+{
+    StubIBus bus;
+    const auto invalid_cfg = spi::MasterAccessConfig{}.setDcMode(static_cast<spi::DcMode>(3));
+    const auto valid_cfg   = spi::MasterAccessConfig{};
+    const auto wait        = ::lhal::v2::bus::WaitFor::ms(0);
+
+    spi::MasterAccessor dev{bus, invalid_cfg};
+    auto r1 = dev.beginAccess(wait);
+    ASSERT_FALSE(r1.has_value());
+    EXPECT_EQ(r1.error(), error::error_t::INVALID_ARGUMENT);
+
+    ASSERT_TRUE(dev.setConfig(valid_cfg).has_value());
+    auto r2 = dev.beginAccess(wait);
+    ASSERT_TRUE(r2.has_value()) << lhal::v2::error::toString(r2.error());
+    ASSERT_TRUE(dev.endAccess().has_value());
+
+    auto rejected = dev.setConfig(invalid_cfg);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::INVALID_ARGUMENT);
+    auto r3 = dev.beginAccess(wait);
+    ASSERT_TRUE(r3.has_value()) << lhal::v2::error::toString(r3.error());
+    ASSERT_TRUE(dev.endAccess().has_value());
+}
+
+TEST(SPIMasterAccessor, RejectsNullNonEmptySpanWithoutCorruptingPending)
+{
+    StubIBus bus;
+    spi::MasterAccessor dev{bus, spi::MasterAccessConfig{}};
+
+    // Argument validation precedes Access-state check (same priority as UART Tx/RxAccessor).
+    auto out_tx = dev.transfer({}, data::ConstDataSpan{nullptr, 4}, {});
+    ASSERT_FALSE(out_tx.has_value());
+    EXPECT_EQ(out_tx.error(), error::error_t::INVALID_ARGUMENT);
+
+    auto out_rx = dev.transfer({}, {}, data::DataSpan{nullptr, 4});
+    ASSERT_FALSE(out_rx.has_value());
+    EXPECT_EQ(out_rx.error(), error::error_t::INVALID_ARGUMENT);
+
+    auto out_sync = dev.write(data::ConstDataSpan{nullptr, 4});
+    ASSERT_FALSE(out_sync.has_value());
+    EXPECT_EQ(out_sync.error(), error::error_t::INVALID_ARGUMENT);
+
+    auto cmd_cfg         = spi::MasterAccessConfig{};
+    cmd_cfg.command_bits = 8;
+    spi::MasterAccessor cmd_dev{bus, cmd_cfg};
+    auto out_cmd = cmd_dev.writeCommandData(data::ConstDataSpan{nullptr, 4});
+    ASSERT_FALSE(out_cmd.has_value());
+    EXPECT_EQ(out_cmd.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(bus.begin_transaction_count, 0u);
+
+    auto begun = dev.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
+
+    bus.busy           = true;
+    const uint8_t tx[] = {0x12, 0x34};
+    auto pending       = dev.transfer({}, {tx, sizeof(tx)}, {});
+    ASSERT_TRUE(pending.has_value()) << error::toString(pending.error());
+    EXPECT_TRUE(dev.transferBusy());
+
+    auto bad_tx = dev.transfer({}, data::ConstDataSpan{nullptr, 4}, {});
+    ASSERT_FALSE(bad_tx.has_value());
+    EXPECT_EQ(bad_tx.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_TRUE(dev.transferBusy());
+
+    auto bad_rx = dev.transfer({}, {}, data::DataSpan{nullptr, 4});
+    ASSERT_FALSE(bad_rx.has_value());
+    EXPECT_EQ(bad_rx.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_TRUE(dev.transferBusy());
+    EXPECT_EQ(bus.calls.size(), 1u);
+
+    bus.busy = false;
+    ASSERT_TRUE(dev.endAccess().has_value());
 }
 
 int main(int argc, char** argv)

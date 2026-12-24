@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT
  *
- * Minimal frozen C-ABI contract for synchronous I2C master transfer and
+ * Minimal fixed C-ABI contract for synchronous I2C master transfer and
  * pure-C lifecycle (acquire / close).
  *
  * Rules:
  * - Header-only, zero external dependencies (C11 / C++17 compatible).
- * - Byte-frozen for a given LHAL_IF_V2_I2C_ABI_ID per target ABI (size/align).
+ * - Byte-fixed for a given LHAL_IF_V2_I2C_ABI_ID per target ABI (size/align).
  *   Never append fields to structs under this ABI ID; extensions must use new
  *   struct names and query_ext().
  * - Shared across HAL distributions under the common include path
@@ -40,11 +40,18 @@ typedef struct lhal_if_v2_i2c_bus_config_s {
 } lhal_if_v2_i2c_bus_config_t;
 
 typedef struct lhal_if_v2_i2c_target_s {
-    uint16_t addr;         /* 7-bit (0..0x7F) or 10-bit (0..0x3FF) target address */
-    uint8_t addr_10bit;    /* 0 = 7-bit, 1 = 10-bit */
-    uint8_t reserved;      /* Must be 0 */
-    uint32_t freq_hz;      /* 0 = provider default */
-    uint32_t lock_wait_us; /* Bus lock acquisition wait in us (0 = provider default; SCL stall limit is separate) */
+    uint16_t addr;      /* 7-bit (0..0x7F) or 10-bit (0..0x3FF) target address */
+    uint8_t addr_10bit; /* 0 = 7-bit, 1 = 10-bit */
+    uint8_t reserved;   /* Must be 0 */
+    uint32_t freq_hz;   /* 0 = provider default */
+    /*
+     * Bus lock acquisition wait in us (the SCL stall limit is separate).
+     * Same sentinels as the other v2 timeouts (e.g. image/display.h flush()):
+     * 0 = do not wait (single try-lock attempt), UINT32_MAX = wait indefinitely.
+     * Note: 0 used to mean "provider default"; a zero-initialized target now
+     * fails with a timeout status instead of blocking when the bus is held.
+     */
+    uint32_t lock_wait_us;
 } lhal_if_v2_i2c_target_t;
 
 typedef struct lhal_if_v2_i2c_msg_s {

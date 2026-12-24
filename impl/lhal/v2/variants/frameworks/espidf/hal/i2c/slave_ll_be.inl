@@ -114,91 +114,6 @@ result_t<void> SlaveBus_espidf::init(const i2c::SlaveBusConfig& cfg)
     return {};
 }
 
-bus::CloseOutcome SlaveBus_espidf::teardownBackend(bool wait_task_forever)
-{
-    if (_queued_active && _queued_accessor != nullptr && _queued_context != nullptr) {
-        bus::OperationRuntime zero_budget;
-        zero_budget.begin(service::sharedNowUs(), bus::WaitFor::ms(0), bus::OperationMode::Slave);
-        zero_budget.beginClose();
-        (void)endOperationBackend(*_queued_context, zero_budget);
-    }
-    bool intr_free_failed = false;
-    if (_intr != nullptr) {
-        if (_hw != nullptr) {
-            ::i2c_ll_disable_intr_mask(_hw, I2C_LL_INTR_MASK);
-            ::i2c_ll_clear_intr_mask(_hw, I2C_LL_INTR_MASK);
-        }
-        if (::esp_intr_free(_intr) != ESP_OK) {
-            intr_free_failed = true;
-        } else {
-            _intr = nullptr;
-        }
-    }
-
-    if (!stopResponderTask(wait_task_forever)) {
-        __atomic_store_n(&_queued_broken, 1, __ATOMIC_RELEASE);
-        markAccessBroken();
-        return bus::CloseOutcome::partialOrUnknown(error::error_t::TIMEOUT_ERROR);
-    }
-    if (intr_free_failed) {
-        return bus::CloseOutcome::partialOrUnknown(error::error_t::I2C_BUS_ERROR);
-    }
-
-    _queued_bridge.workerRecoverAfterAllProducersStopped();
-    if (!_queued_bridge.workerReset()) {
-        return bus::CloseOutcome::partialOrUnknown(error::error_t::INVALID_STATE);
-    }
-
-    restorePins();
-    if (_hw != nullptr && _port >= 0) {
-#if LHAL_DEBUG_ESPIDF_I2C_SLAVE_NO_CONTROLLER_CLOCK
-        // The matching controller-clock enable was intentionally skipped.
-#elif defined(SOC_PERIPH_CLK_CTRL_SHARED) && SOC_PERIPH_CLK_CTRL_SHARED
-        PERIPH_RCC_ATOMIC()
-        {
-            i2c_ll_enable_controller_clock(_hw, false);
-        }
-#else
-        i2c_ll_enable_controller_clock(_hw, false);
-#endif
-
-        const ::i2c_port_t port = static_cast<::i2c_port_t>(_port);
-#if defined(SOC_RCC_IS_INDEPENDENT) && SOC_RCC_IS_INDEPENDENT
-        i2c_ll_enable_bus_clock(port, false);
-#else
-        PERIPH_RCC_ATOMIC()
-        {
-            i2c_ll_enable_bus_clock(port, false);
-        }
-#endif
-    }
-    if (_port >= 0) {
-        detail_espidf_i2c_slave::releasePort(_port);
-    }
-    _port = -1;
-    _hw   = nullptr;
-
-    portENTER_CRITICAL_SAFE(&_mux);
-    resetStateLocked();
-    _task_notify_inflight     = 0;
-    _queued_worker_inflight   = 0;
-    _task_stop                = false;
-    _task_running             = false;
-    _queued_active            = false;
-    _queued_be_reload_pending = false;
-    _queued_closing           = false;
-    _queued_accessor          = nullptr;
-    _queued_context           = nullptr;
-    _queued_generation        = 0;
-    __atomic_store_n(&_queued_broken, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&_queued_dropped_rx, 0, __ATOMIC_RELAXED);
-    // The accessor owns the binding storage and keeps it alive while bound.
-    // Keep the binding/owner pair across close/init so the same accessor
-    // remains usable; only its unbind path releases the slot.
-    portEXIT_CRITICAL_SAFE(&_mux);
-    return bus::CloseOutcome::success();
-}
-
 result_t<void> SlaveBus_espidf::beginOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context)
 {
     auto& accessor = operationOwner(context);
@@ -294,41 +209,6 @@ result_t<void> SlaveBus_espidf::beginRegMapOperationBackend(bus::OperationContex
     ::i2c_ll_update(_hw);
     portEXIT_CRITICAL_SAFE(&_mux);
     return {};
-}
-
-bus::EndResult SlaveBus_espidf::endRegMapOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
-                                                          const bus::OperationRuntime& close_budget)
-{
-    (void)context;
-    bool hard_stopped = false;
-    portENTER_CRITICAL_SAFE(&_mux);
-    if (!_regmap_active || _hw == nullptr) {
-        portEXIT_CRITICAL_SAFE(&_mux);
-        return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
-    }
-    ::i2c_ll_set_slave_addr(_hw, 0x3FFu, true);
-    ::i2c_ll_update(_hw);
-    portEXIT_CRITICAL_SAFE(&_mux);
-
-    hard_stopped = waitBusIdleWithinBudget(close_budget);
-
-    portENTER_CRITICAL_SAFE(&_mux);
-    ::i2c_ll_disable_intr_mask(_hw, I2C_LL_INTR_MASK);
-    ::i2c_ll_clear_intr_mask(_hw, I2C_LL_INTR_MASK);
-    if (hard_stopped) {
-        killControllerClockAndFenceLocked();
-    } else {
-        ::i2c_ll_txfifo_rst(_hw);
-        ::i2c_ll_rxfifo_rst(_hw);
-    }
-    _regmap_active = false;
-    portEXIT_CRITICAL_SAFE(&_mux);
-    if (hard_stopped) {
-        restorePins();
-        return bus::EndResult::failure(error::error_t::TIMEOUT_ERROR, bus::EndState::Stuck,
-                                       error::error_t::TIMEOUT_ERROR);
-    }
-    return bus::EndResult::released();
 }
 
 bus::EndResult SlaveBus_espidf::endOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,

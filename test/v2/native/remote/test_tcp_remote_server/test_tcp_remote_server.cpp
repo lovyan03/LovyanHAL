@@ -11,6 +11,8 @@
 #include <lhal/v2/variants/frameworks/posix/hal/remote/tcp_connection.hpp>
 #include <lhal/v2/variants/frameworks/posix/hal/tcp/tcp.hpp>
 
+#include <sys/socket.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -1057,6 +1059,260 @@ TEST(BsdTcpStreamTest, ConnectErrorStateReconnectAndMultiAddrinfoFallback)
     peer3.close();
     stream.close();
     listener.close();
+}
+
+// readableBytes() must not answer zero while bytes have arrived
+// (stream.hpp contract): consumers size their work from it, so a
+// hiding zero (or an error, which they treat the same) throttles
+// reception.
+class PeekProbeStream : public detail::BsdTcpStream {
+public:
+    void forceFionreadBroken()
+    {
+        _fionread_broken = true;
+    }
+    bool fionreadBroken() const
+    {
+        return _fionread_broken;
+    }
+    error::error_t latchedError() const
+    {
+        return _latched_read_error;
+    }
+};
+
+struct TcpPair {
+    detail::BsdTcpListener listener;
+    PeekProbeStream client;
+    detail::BsdTcpStream peer;
+
+    bool open()
+    {
+        if (listener.listen(0, "127.0.0.1") != error::error_t::OK) {
+            return false;
+        }
+        if (client.connect("127.0.0.1", listener.boundPort(), 500) != error::error_t::OK) {
+            return false;
+        }
+        const int fd = listener.accept(500);
+        return fd >= 0 && peer.attach(fd) == error::error_t::OK;
+    }
+};
+
+size_t readableEventually(PeekProbeStream& stream)
+{
+    for (int i = 0; i < 200; ++i) {
+        auto r = stream.readableBytes();
+        if (r.has_value() && r.value() > 0) {
+            return r.value();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return 0;
+}
+
+// Poll until at least `target` bytes are reported, so fragmented
+// delivery cannot make a capped-count expectation flaky.
+size_t readableAtLeast(PeekProbeStream& stream, size_t target)
+{
+    size_t seen = 0;
+    for (int i = 0; i < 500; ++i) {
+        auto r = stream.readableBytes();
+        if (r.has_value()) {
+            seen = r.value();
+            if (seen >= target) {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return seen;
+}
+
+TEST(BsdTcpReadableBytes, ReportsArrivedBytesOnTheIoctlPath)
+{
+    TcpPair pair;
+    ASSERT_TRUE(pair.open());
+    const uint8_t pat[] = {0x10, 0x11, 0x12, 0x13, 0x14};
+    auto sent           = pair.peer.write({pat, sizeof(pat)});
+    ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
+    EXPECT_EQ(readableEventually(pair.client), sizeof(pat));
+
+    uint8_t got[sizeof(pat)] = {};
+    auto rd                  = pair.client.read({got, sizeof(got)});
+    ASSERT_TRUE(rd.has_value()) << error::toString(rd.error());
+    EXPECT_EQ(rd.value(), sizeof(pat));
+    EXPECT_EQ(0, ::memcmp(got, pat, sizeof(pat)));
+    auto empty = pair.client.readableBytes();
+    ASSERT_TRUE(empty.has_value()) << error::toString(empty.error());
+    EXPECT_EQ(empty.value(), 0u);
+}
+
+TEST(BsdTcpReadableBytes, PeekFallbackCountsWithoutConsuming)
+{
+    TcpPair pair;
+    ASSERT_TRUE(pair.open());
+    pair.client.forceFionreadBroken();
+
+    std::vector<uint8_t> pat(300);
+    for (size_t i = 0; i < pat.size(); ++i) {
+        pat[i] = static_cast<uint8_t>(i & 0xFF);
+    }
+    auto sent = pair.peer.write({pat.data(), pat.size()});
+    ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
+    ASSERT_EQ(sent.value(), pat.size());
+
+    // The peek probe is capped at the probe size: a lower bound, not zero.
+    EXPECT_EQ(readableAtLeast(pair.client, detail::BsdTcpStream::kPeekProbeSize), detail::BsdTcpStream::kPeekProbeSize);
+
+    // Peeking consumed nothing: every byte is still read back in order.
+    std::vector<uint8_t> got(pat.size());
+    size_t total = 0;
+    while (total < got.size()) {
+        auto rd = pair.client.read({got.data() + total, got.size() - total});
+        ASSERT_TRUE(rd.has_value()) << error::toString(rd.error());
+        ASSERT_GT(rd.value(), 0u);
+        total += rd.value();
+    }
+    EXPECT_EQ(got, pat);
+}
+
+TEST(BsdTcpReadableBytes, PeekFallbackPeerCloseStaysOpenUntilRead)
+{
+    TcpPair pair;
+    ASSERT_TRUE(pair.open());
+    pair.client.forceFionreadBroken();
+    pair.peer.close();
+    // Wait until the FIN has actually arrived before peeking at it.
+    ASSERT_GT(detail::waitFd(pair.client.nativeHandle(), false, 1000), 0);
+
+    auto r = pair.client.readableBytes();
+    ASSERT_TRUE(r.has_value()) << error::toString(r.error());
+    EXPECT_EQ(r.value(), 0u);
+    EXPECT_TRUE(pair.client.isOpen());
+    // The peek recorded the orderly close instead of dropping it.
+    EXPECT_EQ(pair.client.latchedError(), error::error_t::CLOSED);
+
+    // The peek saw the orderly close, so the next read reports CLOSED
+    // (not an IO_ERROR from a FIN the peek may have consumed).
+    uint8_t b = 0;
+    auto rd   = pair.client.read({&b, 1});
+    ASSERT_FALSE(rd.has_value());
+    EXPECT_EQ(rd.error(), error::error_t::CLOSED);
+    EXPECT_FALSE(pair.client.isOpen());
+}
+
+TEST(BsdTcpReadableBytes, PeekFallbackLatchedCloseSurfacesOnReadableBytes)
+{
+    TcpPair pair;
+    ASSERT_TRUE(pair.open());
+    pair.client.forceFionreadBroken();
+    pair.peer.close();
+    ASSERT_GT(detail::waitFd(pair.client.nativeHandle(), false, 1000), 0);
+
+    auto first = pair.client.readableBytes();
+    ASSERT_TRUE(first.has_value()) << error::toString(first.error());
+    EXPECT_EQ(first.value(), 0u);
+    EXPECT_TRUE(pair.client.isOpen());
+
+    // readableBytes() repeats the record without closing; read() is
+    // the call that reports it and closes.
+    auto second = pair.client.readableBytes();
+    ASSERT_FALSE(second.has_value());
+    EXPECT_EQ(second.error(), error::error_t::CLOSED);
+    EXPECT_TRUE(pair.client.isOpen());
+
+    uint8_t b = 0;
+    auto rd   = pair.client.read({&b, 1});
+    ASSERT_FALSE(rd.has_value());
+    EXPECT_EQ(rd.error(), error::error_t::CLOSED);
+    EXPECT_FALSE(pair.client.isOpen());
+}
+
+TEST(BsdTcpReadableBytes, PeekFallbackResetSurfacesAsIoErrorOnRead)
+{
+    TcpPair pair;
+    ASSERT_TRUE(pair.open());
+    pair.client.forceFionreadBroken();
+
+    // Closing with a zero linger sends RST instead of FIN.
+    struct linger ling {};
+    ling.l_onoff  = 1;
+    ling.l_linger = 0;
+    ASSERT_EQ(::setsockopt(pair.peer.nativeHandle(), SOL_SOCKET, SO_LINGER, &ling, sizeof(ling)), 0);
+    pair.peer.close();
+    ASSERT_GT(detail::waitFd(pair.client.nativeHandle(), false, 1000), 0);
+
+    auto r = pair.client.readableBytes();
+    ASSERT_TRUE(r.has_value()) << error::toString(r.error());
+    EXPECT_EQ(r.value(), 0u);
+    EXPECT_TRUE(pair.client.isOpen());
+    // The peek recorded the reset as a hard error, not a close.
+    EXPECT_EQ(pair.client.latchedError(), error::error_t::IO_ERROR);
+
+    // In consumer order: readableBytes() may be called again before
+    // read(), and the record must survive that (not degrade into a
+    // closed-fd CLOSED).
+    auto again = pair.client.readableBytes();
+    ASSERT_FALSE(again.has_value());
+    EXPECT_EQ(again.error(), error::error_t::IO_ERROR);
+    EXPECT_TRUE(pair.client.isOpen());
+
+    // On some OSes the peek clears the pending error, so without the
+    // recorded error the next read would misreport this as a close.
+    uint8_t b = 0;
+    auto rd   = pair.client.read({&b, 1});
+    ASSERT_FALSE(rd.has_value());
+    EXPECT_EQ(rd.error(), error::error_t::IO_ERROR);
+    EXPECT_FALSE(pair.client.isOpen());
+}
+
+TEST(BsdTcpReadableBytes, ResetSurfacesAsIoErrorThroughStreamSource)
+{
+    TcpPair pair;
+    ASSERT_TRUE(pair.open());
+    pair.client.forceFionreadBroken();
+
+    struct linger ling {};
+    ling.l_onoff  = 1;
+    ling.l_linger = 0;
+    ASSERT_EQ(::setsockopt(pair.peer.nativeHandle(), SOL_SOCKET, SO_LINGER, &ling, sizeof(ling)), 0);
+    pair.peer.close();
+    ASSERT_GT(detail::waitFd(pair.client.nativeHandle(), false, 1000), 0);
+
+    uint8_t scratch[256];
+    data::StreamSource src{pair.client, data::DataSpan{scratch, sizeof(scratch)}};
+    // The consumer order the frame pump uses: readyBytes, then peek.
+    EXPECT_EQ(data::detail::SourceReadiness::readyBytes(src, sizeof(scratch)), 0u);
+    auto peeked = src.peek(sizeof(scratch));
+    ASSERT_FALSE(peeked.has_value());
+    EXPECT_EQ(peeked.error(), error::error_t::IO_ERROR);
+    EXPECT_FALSE(pair.client.isOpen());
+}
+
+// The errno table behind the FIONREAD latch. The flow from an actual
+// ioctl failure to the latch cannot be driven on a POSIX host, where
+// FIONREAD succeeds; only the classification is observable here.
+TEST(FionreadUnsupported, ClassifiesUnsupportedErrnos)
+{
+    EXPECT_TRUE(detail::fionreadUnsupported(ENOSYS));
+    EXPECT_TRUE(detail::fionreadUnsupported(EINVAL));
+    EXPECT_TRUE(detail::fionreadUnsupported(ENOTTY));
+    EXPECT_TRUE(detail::fionreadUnsupported(EOPNOTSUPP));
+    EXPECT_FALSE(detail::fionreadUnsupported(EINTR));
+    EXPECT_FALSE(detail::fionreadUnsupported(EAGAIN));
+    EXPECT_FALSE(detail::fionreadUnsupported(ECONNRESET));
+    EXPECT_FALSE(detail::fionreadUnsupported(EPIPE));
+    EXPECT_FALSE(detail::fionreadUnsupported(0));
+}
+
+TEST(BsdTcpReadableBytes, CloseResetsThePeekFallback)
+{
+    PeekProbeStream stream;
+    stream.forceFionreadBroken();
+    EXPECT_TRUE(stream.fionreadBroken());
+    stream.close();
+    EXPECT_FALSE(stream.fionreadBroken());
 }
 
 }  // namespace

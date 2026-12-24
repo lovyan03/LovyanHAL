@@ -111,4 +111,13 @@ namespace variants {
 }  // namespace lhal
 #endif
 
+// Set consistently in every translation unit. Stream IDs start at zero.
+#ifndef LHAL_CONFIG_MUX_MAX_STREAMS
+#define LHAL_CONFIG_MUX_MAX_STREAMS 16
+#endif
+// Limits receive queue depth and advertised credit. BlockSource keeps its fixed 32-entry array.
+#ifndef LHAL_CONFIG_MUX_STREAM_MAX_BLOCKS
+#define LHAL_CONFIG_MUX_STREAM_MAX_BLOCKS 32
+#endif
+
 #endif  // LHAL_CONFIG_HPP_

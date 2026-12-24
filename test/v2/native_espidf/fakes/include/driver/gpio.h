@@ -7,6 +7,7 @@
 // part of the ISR-driven state machine under test. No-ops throughout.
 
 #include <esp_err.h>
+#include <gpio_level_trace.hpp>
 
 #include <cstdint>
 
@@ -48,6 +49,7 @@ namespace lhal_hostharness {
 inline int gpioFailLevelPin        = -1;
 inline int gpioFailLevel           = -1;
 inline uint64_t gpioConfiguredMask = 0;
+inline uint64_t gpioHighMask       = 0;  ///< Last level set on each pin below 64.
 }  // namespace lhal_hostharness
 inline esp_err_t gpio_config(const gpio_config_t* cfg)
 {
@@ -60,6 +62,12 @@ inline esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level)
     if (static_cast<int>(pin) == lhal_hostharness::gpioFailLevelPin &&
         static_cast<int>(level) == lhal_hostharness::gpioFailLevel)
         return ESP_ERR_INVALID_ARG;
+    lhal_hostharness::gpioLevelTrace.record(static_cast<int>(pin), level, false);
+    if (static_cast<int>(pin) >= 0 && static_cast<int>(pin) < 64) {
+        const uint64_t bit = 1ULL << static_cast<unsigned>(pin);
+        lhal_hostharness::gpioHighMask =
+            level != 0 ? (lhal_hostharness::gpioHighMask | bit) : (lhal_hostharness::gpioHighMask & ~bit);
+    }
     return ESP_OK;
 }
 inline esp_err_t gpio_set_direction(gpio_num_t, gpio_mode_t)

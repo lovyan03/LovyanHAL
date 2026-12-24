@@ -612,9 +612,20 @@ service::ServicePoll GPIOGroup::serviceImpl(const service::ServiceContext& ctx)
             if (port == nullptr) {
                 continue;
             }
-            const uint32_t value   = port->readPort();
-            const uint32_t old     = _watch_shadow[i][p].exchange(value);
-            const uint32_t changed = (old ^ value) & mask;
+            const uint32_t value = port->readPort();
+            // Update only the watched bits: a concurrent watch() may have
+            // seeded bits outside this pass's mask, and overwriting the
+            // whole port word would discard their initial level.
+            uint32_t old     = _watch_shadow[i][p].load(std::memory_order_acquire);
+            uint32_t changed = 0;
+            for (;;) {
+                changed             = (old ^ value) & mask;
+                const uint32_t next = (old & ~mask) | (value & mask);
+                if (next == old || _watch_shadow[i][p].compare_exchange_weak(old, next, std::memory_order_acq_rel,
+                                                                             std::memory_order_acquire)) {
+                    break;
+                }
+            }
             if (changed == 0) {
                 continue;
             }

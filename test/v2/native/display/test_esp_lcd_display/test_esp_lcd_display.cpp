@@ -9,6 +9,17 @@
 #include <type_traits>
 #include <vector>
 
+// The display maps SDK codes through the mapping shared by the ESP-IDF backends.
+namespace esp_err_map_check {
+using ::lhal::v2::error::error_t;
+using ::lhal::v2::variants::frameworks::espidf::detail::mapEspErrCommon;
+static_assert(mapEspErrCommon(ESP_ERR_NOT_SUPPORTED, error_t::IO_ERROR) == error_t::UNSUPPORTED);
+static_assert(mapEspErrCommon(ESP_ERR_NO_MEM, error_t::IO_ERROR) == error_t::OUT_OF_RESOURCE);
+static_assert(mapEspErrCommon(ESP_ERR_INVALID_STATE, error_t::IO_ERROR, error_t::INVALID_STATE) ==
+              error_t::INVALID_STATE);
+static_assert(mapEspErrCommon(ESP_FAIL, error_t::IO_ERROR) == error_t::IO_ERROR);
+}  // namespace esp_err_map_check
+
 struct esp_lcd_panel_t {
     uint16_t width  = 8u;
     uint16_t height = 4u;
@@ -82,6 +93,97 @@ using lhal_if::v2::ImageView;
 
 static_assert(!std::is_default_constructible_v<EspLcdDisplayConfig>,
               "EspLcdDisplayConfig requires panel, width, height, and native_format");
+
+static_assert(!std::is_copy_constructible_v<EspLcdDisplay> && !std::is_move_constructible_v<EspLcdDisplay>);
+
+TEST(EspLcdDisplayTest, SubRowAllocationLimit)
+{
+    using namespace lhal::v2::memory;
+    static size_t request;
+    Allocator alloc{FallbackOps{[](size_t n, usage_t) -> void* {
+                                    request = n;
+                                    return nullptr;
+                                },
+                                [](void*) {}}};
+    // The pool combines adjacent blocks. Exceed the entire pool to observe each request.
+    constexpr size_t cap     = Allocator::tempPoolSize() + 2;
+    constexpr uint16_t width = cap;
+    esp_lcd_panel_t panel;
+    panel.width = width;
+    panel.vram.resize(width * 4);
+    EspLcdDisplayConfig cfg(&panel, width, 2, lhal_if_v2_pixel_format_rgb565_be());
+    cfg.allocator            = &alloc;
+    cfg.temp_alloc_max_bytes = cap;
+    EspLcdDisplay disp;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    std::vector<uint8_t> pixels((width + 1) * 4);
+    ImageConstView src(pixels.data(), cfg.native_format, width, 2, (width + 1) * 2);
+    request = 0;
+    ASSERT_EQ(disp.handle().writeRect(0, 0, src), LHAL_IF_V2_OK);
+    EXPECT_EQ(request, cap);
+    request = 0;
+    ASSERT_EQ(disp.handle().fillRect({0, 0, width, 2}, 0), LHAL_IF_V2_OK);
+    EXPECT_EQ(request, cap);
+    cfg.temp_alloc_max_bytes = 1;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    const auto before = alloc.tempReleaseCount();
+    request           = 0;
+    ASSERT_EQ(disp.handle().fillRect({0, 0, width, 2}, 0), LHAL_IF_V2_OK);
+    EXPECT_EQ(request, 0u);
+    EXPECT_EQ(alloc.tempReleaseCount(), before);
+}
+
+TEST(EspLcdDisplayTest, TemporaryStageSmallerThanTileFallsBackToStack)
+{
+    using lhal::v2::display::detail::stagingRequest;
+    EXPECT_EQ(stagingRequest(32, 7, 2), 6u);
+    EXPECT_EQ(stagingRequest(32, 8, 3), 6u);
+    EXPECT_EQ(stagingRequest(32, 1, 2), 0u);
+    esp_lcd_panel_t panel;
+    panel.vram.resize(64);
+    lhal::v2::memory::Allocator alloc;
+    EspLcdDisplayConfig cfg(&panel, 8, 4, lhal_if_v2_pixel_format_rgb565_be());
+    cfg.align_x              = 2;
+    cfg.align_y              = 2;
+    cfg.allocator            = &alloc;
+    cfg.temp_alloc_max_bytes = 7;
+    EspLcdDisplay disp;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    const auto before = alloc.tempReleaseCount();
+    auto h            = disp.handle();
+    ASSERT_EQ(h.fillRect({0, 0, 8, 4}, 0x1234), LHAL_IF_V2_OK);
+    EXPECT_EQ(alloc.tempReleaseCount(), before + 1);
+    EXPECT_EQ(panel.vram[62], 0x34);
+    std::array<uint8_t, 80> data{};
+    ImageConstView src(data.data(), cfg.native_format, 8, 4, 20);
+    ASSERT_EQ(h.writeRect(0, 0, src), LHAL_IF_V2_OK);
+    EXPECT_EQ(alloc.tempReleaseCount(), before + 2);
+    EXPECT_EQ(panel.vram[62], 0);
+}
+
+TEST(EspLcdDisplayTest, OneRowStageWithTwoRowAlignment)
+{
+    esp_lcd_panel_t panel;
+    panel.vram.resize(64);
+    std::array<uint8_t, 16> stage{};
+    EspLcdDisplayConfig cfg(&panel, 8, 4, lhal_if_v2_pixel_format_rgb565_be());
+    cfg.align_y           = 2;
+    cfg.staging_buf       = stage.data();
+    cfg.staging_buf_bytes = stage.size();
+    cfg.allow_transform   = false;
+    EspLcdDisplay disp;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    auto h = disp.handle();
+    ASSERT_NE(h.extTransform(), nullptr);
+    EXPECT_EQ(h.extTransform()->set_transform(h.raw.ctx, h.raw.token, LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY),
+              LHAL_IF_V2_UNSUPPORTED);
+    ASSERT_EQ(h.fillRect({0, 0, 8, 4}, 0x1234), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.vram[62], 0x34);
+    std::array<uint8_t, 80> data{};
+    ImageConstView src(data.data(), cfg.native_format, 8, 4, 20);
+    ASSERT_EQ(h.writeRect(0, 0, src), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.vram[62], 0);
+}
 
 TEST(EspLcdDisplayTest, CommandModePackedStridedFillAsyncAndExtensions)
 {
@@ -315,6 +417,14 @@ TEST(EspLcdDisplayTest, AsyncPendingDrainedBeforeSyncOpsAndOnEnd)
     const int waits3 = wctx.waits;
     disp.end();
     EXPECT_GT(wctx.waits, waits3);
+    const int before_destroy = wctx.waits;
+    {
+        EspLcdDisplay pending;
+        ASSERT_EQ(pending.begin(cfg), LHAL_IF_V2_OK);
+        ASSERT_EQ(pending.handle().writeRect(0u, 0u, tile_view, LHAL_IF_V2_DISPLAY_FLAG_ASYNC), LHAL_IF_V2_OK);
+        EXPECT_EQ(wctx.waits, before_destroy);
+    }
+    EXPECT_EQ(wctx.waits, before_destroy + 1);
     EXPECT_EQ(h.flush(), LHAL_IF_V2_CLOSED);
 }
 

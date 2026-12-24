@@ -28,8 +28,8 @@
   Buses are obtained from a `Hal` facade instance — `DefaultHal` (the local
   device) or a user-constructed remote `Hal` — never by naming a concrete
   backend type yourself. A `Hal` hands out buses once it is bound:
-  `begin()` binds it to the local device, `begin(endpoint)` to a remote
-  one; see hal_core.hpp.
+  `begin()` binds it to the local device, `remote::connect(hal, endpoint)`
+  to a remote one; see hal_core.hpp.
 
   @code
   auto begun = lhal::v2::DefaultHal.begin();  // once, before the first acquire
@@ -42,8 +42,9 @@
 
   Acquiring the same wiring twice returns a handle to the same bus (identity
   acquire; see spec/design/bus_accessor.md). The bus stays open until
-  `DefaultHal.SPI.close(handle)`. The concrete backend is
-  selected by the build variant through the config type. Direct
+  `DefaultHal.SPI.close(handle)`. `BusConfig` is portable: it
+  names the wiring only, and the build variant selects the concrete backend
+  for it. Direct
   construction (`spi::Bus bus; bus.init(cfg);`) remains the advanced path.
  */
 namespace lhal::v2::spi {
@@ -495,6 +496,14 @@ constexpr bool validDataShape(DataPath data_path, DcMode dc_mode, const PhaseWid
   @brief Accessor-level configuration for an SPI master target.
  */
 struct MasterAccessConfig : public bus::IWaitAccessConfig {
+    /*!
+      @brief Chip-select pin driven around each access.
+
+      With the default `-1` no CS pin is driven and transfers still succeed,
+      so the device receives no select edge from the HAL. Leave it at `-1`
+      only when CS is wired externally (tied active, or driven by other
+      hardware).
+     */
     types::gpio_number_t pin_cs = -1;
     /*!
       @brief Per-device D/C pin override, used only with `DcMode::Pin`.
@@ -522,7 +531,12 @@ struct MasterAccessConfig : public bus::IWaitAccessConfig {
     {
     }
 
-    /*! @brief Set the bus or channel acquisition wait. */
+    /*! @brief Set the bus or channel acquisition wait.
+
+        On ESP-IDF a bounded wait also means the Access does not hold the
+        host against devices that do not go through the HAL: their
+        transmissions may land between ours while CS is low. Keep the
+        default (unbounded) when the host is shared with such drivers. */
     constexpr MasterAccessConfig& setLockWait(bus::Wait value) &
     {
         lock_wait = value;
@@ -535,7 +549,7 @@ struct MasterAccessConfig : public bus::IWaitAccessConfig {
         return std::move(setLockWait(value));
     }
 
-    /*! @brief Set the chip-select pin. */
+    /*! @brief Set the chip-select pin. `-1` drives no CS pin; see `pin_cs`. */
     constexpr MasterAccessConfig& setPinCs(types::gpio_number_t value) &
     {
         pin_cs = value;
@@ -925,7 +939,7 @@ struct TransferDesc : public bus::ITransferDesc {
     PhaseWidths line_widths{};  ///< Used only when `override_line_widths` is true.
 
     /*! @brief Override all three phase widths for this call. */
-    constexpr TransferDesc& setLineWidths(PhaseWidths value)
+    constexpr TransferDesc& setLineWidths(PhaseWidths value) &
     {
         override_line_widths = true;
         line_widths          = value;
@@ -933,9 +947,23 @@ struct TransferDesc : public bus::ITransferDesc {
     }
 
     /*! @overload */
-    constexpr TransferDesc& setLineWidths(LaneWidth command_width, LaneWidth address_width, LaneWidth data_width)
+    constexpr TransferDesc setLineWidths(PhaseWidths value) &&
     {
-        return setLineWidths(PhaseWidths{command_width, address_width, data_width});
+        return std::move(setLineWidths(value));
+    }
+
+    /*! @overload */
+    constexpr TransferDesc& setLineWidths(LaneWidth command_width, LaneWidth address_width, LaneWidth data_width) &
+    {
+        override_line_widths = true;
+        line_widths          = PhaseWidths{command_width, address_width, data_width};
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr TransferDesc setLineWidths(LaneWidth command_width, LaneWidth address_width, LaneWidth data_width) &&
+    {
+        return std::move(setLineWidths(command_width, address_width, data_width));
     }
 };
 
@@ -977,6 +1005,8 @@ constexpr types::gpio_number_t resolveDcPin(const MasterAccessConfig& cfg, types
     }
     return cfg.pin_dc >= 0 ? cfg.pin_dc : bus_pin_dc;
 }
+
+struct MasterAccessorTestAccess;
 
 }  // namespace detail
 
@@ -1027,9 +1057,11 @@ struct MasterAccessor : public bus::IAccessor {
     MasterAccessor(void)
         : _context{makeOperationContext(bus::detail::AccessConfigFactory::unconfigured<MasterAccessConfig>())}
     {
+        updateConfigCache();
     }
     explicit MasterAccessor(const MasterAccessConfig& access_config) : _context{makeOperationContext(access_config)}
     {
+        updateConfigCache();
     }
     /*! @brief Bind (or rebind) to an SPI bus; rejected while a window is open. */
     [[nodiscard]] lhal::v2::result_t<void> bind(IBus& bus);
@@ -1080,10 +1112,17 @@ struct MasterAccessor : public bus::IAccessor {
 
       Call within an active Access. An asynchronous TX-only transfer returns
       its accepted length before completion. Keep the TX buffer alive and
-      unchanged, and keep the Source and any backing storage alive through
-      `endAccess()`. Transfers with RX wait and return the actual totals.
-      A synchronous backend returns completed totals immediately. A helper
-      that opens a temporary Access waits for completion before returning.
+      unchanged, and keep the Source and any backing storage alive until the
+      transfer is joined (the next `transfer()`, `transferBusy()` returning
+      `false`, or `endAccess()`). If the join succeeds, the Source and buffer
+      are no longer referenced; if the join returns an error, keep the buffer
+      alive until `endAccess()` returns without error (or do not free it if
+      that cannot be ensured). When joining via `transferBusy()`, check
+      `getLastTransferStatus()` (`Aborted`) or the next operation's return
+      status to detect a join error. Transfers with RX wait and return the
+      actual totals. A synchronous backend returns completed totals
+      immediately. A helper that opens a temporary Access waits for completion
+      before returning.
 
       Call `transfer`, `transferBusy()` and `endAccess()` from task context
       with interrupts enabled.
@@ -1112,6 +1151,7 @@ private:
     friend struct bus::detail::AccessEnd;
     friend struct detail::TransferCompletion;
     friend struct detail::DeferredTx;
+    friend struct detail::MasterAccessorTestAccess;
     result_t<void> beginAccessInternal(bus::Wait wait, bool deferred_tx);
     bus::EndResult endAccessInternal();
     // Drives CS to its idle level through a brief registry gate entry when
@@ -1119,8 +1159,15 @@ private:
     void initIdlePinThroughHandle(void);
     result_t<bus::TransferTotals> finishTransfer();
     result_t<void> finishPendingTransfer();
+    // startTransfer() for a caller that has already joined the pending transfer.
+    result_t<bus::TransferTotals> startJoinedTransfer(const TransferDesc& desc, data::Source* src, size_t tx_len,
+                                                      data::Sink* dst, size_t rx_len);
+    void updateConfigCache();
     bool _completion_error_pending = false;
     bool _advancing_transfer       = false;
+    bool _config_valid             = false;
+    uint8_t _command_bytes         = 0;
+    uint8_t _address_bytes         = 0;
 
 public:
     /*! @brief Advance outstanding TX and update its status when complete.
@@ -1128,13 +1175,15 @@ public:
         after this returns false. A completion error observed here is returned
         once by the next transfer or `endAccess()`, whichever is called first. */
     bool transferBusy(void);
-    lhal::v2::result_t<bus::TransferStatus> getLastTransferStatus(void) const;
+    [[nodiscard]] lhal::v2::result_t<bus::TransferStatus> getLastTransferStatus(void) const;
     /*! @} */
 
     /*!
       @name Plain write / read sugars (span, Source/Sink, raw pointer).
       A pending write returns the accepted length. Keep TX buffers and Sources
-      valid through `endAccess()`. See `transfer()` for completion and lifetime.
+      alive until the transfer is joined without error; if a join fails, keep
+      the buffer alive until `endAccess()` returns without error (or do not
+      free it). See `transfer()` for completion and lifetime.
       @{
      */
     lhal::v2::result_t<size_t> write(data::ConstDataSpan src_bytes);
@@ -1178,11 +1227,20 @@ protected:
                                                          data::Sink* dst, size_t rx_len);
     lhal::v2::result_t<bus::TransferTotals> startTransfer(const TransferDesc& desc, data::Source* src, size_t tx_len,
                                                           data::Sink* dst, size_t rx_len);
+    const bus::OperationContext<MasterAccessConfig>& operationContext(void) const
+    {
+        return _context;
+    }
 
-    bus::OperationContext<MasterAccessConfig> _context;
     bus::TransferStatus _last_transfer_status;
     data::MemorySource _span_src;
     uint32_t _next_transfer_id = 0;
+
+private:
+    // Kept private so derived accessors cannot write _context.config outside
+    // construction and setConfig() (and backends are contracted to treat
+    // context.config as read-only), keeping precomputed fields in sync.
+    bus::OperationContext<MasterAccessConfig> _context;
 };
 
 namespace detail {
@@ -1257,6 +1315,9 @@ struct IBus : public bus::IBus {
     bool transferBusy(bus::OperationContext<MasterAccessConfig>& context);
 
 protected:
+    // Backend hooks receive a mutable OperationContext for runtime state, but
+    // must treat context.config as read-only: MasterAccessor caches derived
+    // properties of _context.config across construction and setConfig().
     virtual lhal::v2::result_t<void> beginOperationBackend(bus::OperationContext<MasterAccessConfig>& context);
     virtual lhal::v2::result_t<void> endOperationBackend(bus::OperationContext<MasterAccessConfig>& context);
     virtual bool supportsDeferredTx() const
@@ -1354,6 +1415,31 @@ protected:
 
 private:
     friend struct detail::DeferredTx;
+    friend struct MasterAccessor;
+    // beginOperation() for the accessor, which checks its configuration
+    // before it enters the registry gate and waits for the bus lock.
+    lhal::v2::result_t<void> beginValidatedOperation(bus::OperationContext<MasterAccessConfig>& context);
+    // transfer() for MasterAccessor, whose _context is private so its base
+    // configuration was validated at construction/setConfig and cannot change
+    // while an Access is open (backends are contracted not to mutate it).
+    // Only a per-transfer line-width override needs validTransferShape() here.
+    lhal::v2::result_t<void> transferValidated(bus::OperationContext<MasterAccessConfig>& context,
+                                               const TransferDesc& desc, data::Source* src, size_t tx_len,
+                                               data::Sink* dst, size_t rx_len);
+    // transferBusy() and waitTransfer() for the accessor's join of the
+    // transfer that transfer() has just accepted. transfer() checked the
+    // operation slot, and nothing that runs before this join can end or
+    // replace the operation: from a Source or Sink callback, the accessor's
+    // end and transfer return BUSY, another accessor cannot take the bus
+    // lock, and close and backend replacement need that lock too.
+    bool acceptedTransferBusy(bus::OperationContext<MasterAccessConfig>& context)
+    {
+        return transferBusyBackend(context);
+    }
+    lhal::v2::result_t<bus::TransferTotals> waitAcceptedTransfer(bus::OperationContext<MasterAccessConfig>& context)
+    {
+        return waitTransferBackend(context);
+    }
     /*!
       @brief Totals recorded by the tier-A default for the
       `waitTransferBackend` default to return. Lives on the bus
@@ -1364,6 +1450,23 @@ private:
 };
 
 namespace detail {
+// Narrow test-only access to MasterAccessor's runtime slot without exposing a
+// mutable reference to _context or _context.config.
+struct MasterAccessorTestAccess {
+    static bus::OperationRuntime& runtime(MasterAccessor& accessor)
+    {
+        return accessor._context.runtime;
+    }
+    static result_t<void> beginOn(IBus& bus, MasterAccessor& accessor)
+    {
+        return bus.beginOperation(accessor._context);
+    }
+    static result_t<void> transferOn(IBus& bus, MasterAccessor& accessor, const TransferDesc& desc)
+    {
+        return bus.transfer(accessor._context, desc, nullptr, 0, nullptr, 0);
+    }
+};
+
 struct DeferredTx {
     static bool supported(const IBus& bus)
     {
@@ -1523,27 +1626,28 @@ protected:
         return this->forwardBackend([&](IBus& backend) { return beginOperationOn(backend, context); });
     }
 
+    // The remaining operation-scoped hooks only run while the bus lock holds
+    // an operation that beginOperationBackend() accepted (and backend swap
+    // needs that lock), so the live backend is already non-null.
     result_t<void> endOperationBackend(bus::OperationContext<MasterAccessConfig>& context) override
     {
-        return this->forwardBackend([&](IBus& backend) { return endOperationOn(backend, context); });
+        return endOperationOn(*this->backend(), context);
     }
 
     result_t<void> transferBackend(bus::OperationContext<MasterAccessConfig>& context, const TransferDesc& desc,
                                    data::Source* src, size_t tx_len, data::Sink* dst, size_t rx_len) override
     {
-        return this->forwardBackend(
-            [&](IBus& backend) { return transferOn(backend, context, desc, src, tx_len, dst, rx_len); });
+        return transferOn(*this->backend(), context, desc, src, tx_len, dst, rx_len);
     }
 
     result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<MasterAccessConfig>& context) override
     {
-        return this->forwardBackend([&](IBus& backend) { return waitTransferOn(backend, context); });
+        return waitTransferOn(*this->backend(), context);
     }
 
     bool transferBusyBackend(bus::OperationContext<MasterAccessConfig>& context) override
     {
-        auto* backend = this->backend();
-        return backend != nullptr && transferBusyOn(*backend, context);
+        return transferBusyOn(*this->backend(), context);
     }
 
     result_t<bool> deferredTxDrainedBackend(bus::OperationContext<MasterAccessConfig>& context) override
@@ -1578,7 +1682,7 @@ public:
     using bus::BusViewCore<BusTraits>::backendKind;
 
     /*! @brief Acquire a registry-owned SPI slave bus handle. */
-    result_t<SlaveBusHandle> acquireSlave(const SlaveBusConfig& cfg);
+    [[nodiscard]] result_t<SlaveBusHandle> acquireSlave(const SlaveBusConfig& cfg);
 
     /*! @brief Close a slave bus acquired via acquireSlave(). */
     [[nodiscard]] result_t<void> close(SlaveBusHandle handle);

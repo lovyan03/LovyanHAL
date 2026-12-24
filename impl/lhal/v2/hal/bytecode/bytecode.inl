@@ -331,7 +331,7 @@ result_t<void> BytecodeEncoder::configure(types::bus_kind_t kind, uint8_t bus_id
     return emit();
 }
 
-result_t<void> BytecodeEncoder::i2sConfig(uint8_t bus_id, const i2s::AccessConfig& cfg)
+result_t<void> BytecodeEncoder::configure(uint8_t bus_id, const i2s::AccessConfig& cfg)
 {
     if (!cfg.ioWaitsRepresentable()) return lhal::v2::make_unexpected(error_t::UNSUPPORTED);
 
@@ -346,7 +346,7 @@ result_t<void> BytecodeEncoder::i2sConfig(uint8_t bus_id, const i2s::AccessConfi
     return emit();
 }
 
-result_t<void> BytecodeEncoder::pdmConfig(uint8_t bus_id, const pdm::AccessConfig& cfg)
+result_t<void> BytecodeEncoder::configure(uint8_t bus_id, const pdm::AccessConfig& cfg)
 {
     if (!cfg.ioWaitsRepresentable()) return lhal::v2::make_unexpected(error_t::UNSUPPORTED);
 
@@ -662,23 +662,42 @@ result_t<void> spiConfigure(RunnerBusBinding& binding, data::ConstDataSpan cfg_b
 
 result_t<void> uartConfigure(RunnerBusBinding& binding, data::ConstDataSpan cfg_bytes)
 {
-    auto* acc = static_cast<uart::Accessor*>(binding.main);
-    auto ok   = requireAccessor(acc);
-    if (!ok.has_value()) {
-        return ok;
+    // The combined registration also records its two directions, so one
+    // path serves the combined and the one-direction bindings.
+    auto* tx = static_cast<uart::TxAccessor*>(binding.tx);
+    auto* rx = static_cast<uart::RxAccessor*>(binding.rx);
+    if (tx == nullptr && rx == nullptr) {
+        return lhal::v2::make_unexpected(error_t::INVALID_ARGUMENT);
     }
-    if (acc->inAccess()) {
+    // Pre-check both directions before either setConfig() runs, so a
+    // one-sided update that could not be rolled back cannot happen.
+    if ((tx != nullptr && tx->inAccess()) || (rx != nullptr && rx->inAccess())) {
         return lhal::v2::make_unexpected(error_t::INVALID_STATE);
     }
-    auto tx_cfg = acc->tx().getConfig();
-    auto rx_cfg = acc->rx().getConfig();
-    bus::WireCodec<uart::AccessConfig>::decodePrefix(cfg_bytes, tx_cfg);
-    bus::WireCodec<uart::AccessConfig>::decodePrefix(cfg_bytes, rx_cfg);
-    auto configured = acc->tx().setConfig(tx_cfg);
-    if (!configured.has_value()) {
-        return configured;
+    uart::AccessConfig tx_original{};
+    if (tx != nullptr) {
+        tx_original = tx->getConfig();
+        auto tx_cfg = tx_original;
+        bus::WireCodec<uart::AccessConfig>::decodePrefix(cfg_bytes, tx_cfg);
+        auto configured = tx->setConfig(tx_cfg);
+        if (!configured.has_value()) {
+            return configured;
+        }
     }
-    return acc->rx().setConfig(rx_cfg);
+    if (rx != nullptr) {
+        auto rx_cfg = rx->getConfig();
+        bus::WireCodec<uart::AccessConfig>::decodePrefix(cfg_bytes, rx_cfg);
+        auto rx_configured = rx->setConfig(rx_cfg);
+        if (!rx_configured.has_value()) {
+            // Keep the pair atomic: a failed RX apply must not leave TX
+            // running with the new configuration alone.
+            if (tx != nullptr) {
+                (void)tx->setConfig(tx_original);
+            }
+            return rx_configured;
+        }
+    }
+    return {};
 }
 
 result_t<void> i2sConfigure(RunnerBusBinding& binding, data::ConstDataSpan cfg_bytes)
@@ -688,20 +707,50 @@ result_t<void> i2sConfigure(RunnerBusBinding& binding, data::ConstDataSpan cfg_b
     if (tx == nullptr && rx == nullptr) {
         return lhal::v2::make_unexpected(error_t::INVALID_ARGUMENT);
     }
-    // Each direction owns its configuration and acquisition wait.
+    // Each direction owns its configuration and acquisition wait. Decode
+    // and pre-validate BOTH directions before applying either, so a
+    // one-sided update that could not be rolled back cannot happen.
+    auto valid_format = [](const i2s::AccessConfig& cfg) {
+        return cfg.bits_per_sample == 16 && (cfg.channels == 1 || cfg.channels == 2);
+    };
+    i2s::AccessConfig tx_cfg{};
+    i2s::AccessConfig rx_cfg{};
     if (tx != nullptr) {
-        auto cfg = tx->getConfig();
-        bus::WireCodec<i2s::AccessConfig>::decodePrefix(cfg_bytes, cfg);
-        auto s = tx->setConfig(cfg);
-        if (!s.has_value()) {
-            return s;
+        if (tx->inAccess()) {
+            return lhal::v2::make_unexpected(error_t::INVALID_STATE);
+        }
+        tx_cfg = tx->getConfig();
+        bus::WireCodec<i2s::AccessConfig>::decodePrefix(cfg_bytes, tx_cfg);
+        if (!valid_format(tx_cfg)) {
+            return lhal::v2::make_unexpected(error_t::INVALID_ARGUMENT);
         }
     }
     if (rx != nullptr) {
-        auto cfg = rx->getConfig();
-        bus::WireCodec<i2s::AccessConfig>::decodePrefix(cfg_bytes, cfg);
-        auto s = rx->setConfig(cfg);
+        if (rx->inAccess()) {
+            return lhal::v2::make_unexpected(error_t::INVALID_STATE);
+        }
+        rx_cfg = rx->getConfig();
+        bus::WireCodec<i2s::AccessConfig>::decodePrefix(cfg_bytes, rx_cfg);
+        if (!valid_format(rx_cfg)) {
+            return lhal::v2::make_unexpected(error_t::INVALID_ARGUMENT);
+        }
+    }
+    i2s::AccessConfig tx_original{};
+    bool tx_applied = false;
+    if (tx != nullptr) {
+        tx_original = tx->getConfig();
+        auto s      = tx->setConfig(tx_cfg);
         if (!s.has_value()) {
+            return s;
+        }
+        tx_applied = true;
+    }
+    if (rx != nullptr) {
+        auto s = rx->setConfig(rx_cfg);
+        if (!s.has_value()) {
+            if (tx_applied) {
+                (void)tx->setConfig(tx_original);
+            }
             return s;
         }
     }
@@ -732,6 +781,8 @@ void captureOutcome(RunnerBusBinding& binding, const bus::TransferResult<T>& res
 
 namespace detail {
 
+// An expired receipt interval is refused here (unless the request asked for
+// an immediate attempt), so callers do not test the returned wait again.
 result_t<bus::Wait> takeInterval(RunnerBusBinding& binding, bus::Wait fallback, bool consume)
 {
     if (binding.has_pending_interval) {
@@ -804,6 +855,64 @@ bus::EndResult finishSpiTransaction(RunnerBusBinding& binding, spi::MasterAccess
 
 namespace {
 
+// A nonempty inline receive without a store uses a bounded sink. Keep
+// one bus transaction even when it spans many reservations.
+class DiscardSink final : public data::Sink {
+public:
+    explicit DiscardSink(size_t remaining) : remaining_{remaining}
+    {
+    }
+    result_t<data::DataSpan> reserve(size_t max_len) override
+    {
+        lent_ = std::min(std::min(max_len, remaining_), sizeof(bytes_));
+        return data::DataSpan{bytes_, lent_};
+    }
+    result_t<void> commit(size_t n) override
+    {
+        if (n > lent_) return lhal::v2::make_unexpected(error_t::INVALID_ARGUMENT);
+        remaining_ -= n;
+        lent_ = 0;
+        return {};
+    }
+    bool closed() const override
+    {
+        return remaining_ == 0;
+    }
+
+private:
+    uint8_t bytes_[64];
+    size_t remaining_, lent_ = 0;
+};
+template <class A, class Desc>
+result_t<bus::TransferTotals> transferInline(A& acc, const Desc& desc, data::ConstDataSpan src, data::DataSpan dst)
+{
+    if (dst.data || !dst.size) {
+        if constexpr (std::is_same_v<A, spi::MasterAccessor>)
+            return spi::detail::TransferCompletion::transfer(acc, desc, src, dst);
+        else
+            return acc.transfer(desc, src, dst);
+    }
+    // RX transfers join before returning, including on SPI.
+    data::MemorySource tx{src};
+    DiscardSink sink{dst.size};
+    return acc.transfer(desc, src.size ? &tx : nullptr, src.size, &sink, dst.size);
+}
+template <class A>
+result_t<bus::TransferTotals> transferInline(A& acc, data::ConstDataSpan src, data::DataSpan dst)
+{
+    if (dst.data || !dst.size) return acc.transfer(src, dst);
+    data::MemorySource tx{src};
+    DiscardSink sink{dst.size};
+    return acc.transfer(tx, src.size, sink, dst.size);
+}
+template <class A>
+result_t<size_t> readInline(A& acc, data::DataSpan dst)
+{
+    if (dst.data || !dst.size) return acc.read(dst);
+    DiscardSink sink{dst.size};
+    return acc.read(sink, dst.size);
+}
+
 result_t<void> i2cTransfer(RunnerBusBinding& binding, data::ConstDataSpan meta, data::ConstDataSpan src,
                            data::DataSpan dst, size_t& actual_tx_len, size_t& actual_rx_len)
 {
@@ -830,7 +939,7 @@ result_t<void> i2cTransfer(RunnerBusBinding& binding, data::ConstDataSpan meta, 
     if (!begin.has_value()) {
         return lhal::v2::make_unexpected(begin.error());
     }
-    auto result = acc->transfer(desc, src, dst);
+    auto result = transferInline(*acc, desc, src, dst);
     auto ended  = i2c::detail::TransferOutcomeObserver::ending(*acc);
     if (!borrowed) ended = bus::detail::AccessEnd::finish(*acc);
     const auto status = acc->getLastTransferStatus();
@@ -864,16 +973,13 @@ result_t<void> spiTransfer(RunnerBusBinding& binding, data::ConstDataSpan meta, 
     const bool has_receipt_interval = binding.has_pending_interval;
     auto interval                   = takeInterval(binding, bus::WaitForever{});
     if (!interval.has_value()) return lhal::v2::make_unexpected(interval.error());
-    if (has_receipt_interval && !interval->forever() && interval->microseconds() == 0 &&
-        !binding.request_wait_immediate)
-        return lhal::v2::make_unexpected(error_t::TIMEOUT_ERROR);
     if (!borrowed) {
         auto begun =
             beginSpiAccess(binding, *acc, *interval, has_receipt_interval, false, binding.request_wait_immediate);
         if (!begun.has_value()) return begun;
     }
     // The request frame owns these inline bytes, even under a borrowed Access.
-    auto result = spi::detail::TransferCompletion::transfer(*acc, desc, src, dst);
+    auto result = transferInline(*acc, desc, src, dst);
     auto end    = bus::EndResult::notRun();
     if (!borrowed) {
         end = bus::detail::AccessEnd::finish(*acc);
@@ -895,8 +1001,6 @@ auto streamAccess(RunnerBusBinding& binding, Accessor& accessor, Fn fn) -> declt
         // chunks. Each physical access receives its freshly measured remainder.
         auto wait = takeInterval(binding, bus::WaitForever{}, false);
         if (!wait.has_value()) return lhal::v2::make_unexpected(wait.error());
-        if (!wait->forever() && wait->microseconds() == 0 && !binding.request_wait_immediate)
-            return lhal::v2::make_unexpected(error_t::TIMEOUT_ERROR);
         auto begun = beginBoundAccess(accessor, *wait, binding.has_pending_interval, binding.request_wait_immediate);
         if (!begun.has_value()) return lhal::v2::make_unexpected(begun.error());
     }
@@ -911,19 +1015,57 @@ result_t<void> uartTransfer(RunnerBusBinding& binding, data::ConstDataSpan, data
                             size_t& actual_tx_len, size_t& actual_rx_len)
 {
     auto* acc = static_cast<uart::Accessor*>(binding.main);
-    auto ok   = requireAccessor(acc);
-    if (!ok.has_value()) return ok;
-    if (!acc->tx().getConfig().configured() || !acc->rx().getConfig().configured())
+    auto* tx  = static_cast<uart::TxAccessor*>(binding.tx);
+    auto* rx  = static_cast<uart::RxAccessor*>(binding.rx);
+    if (tx == nullptr && rx == nullptr) {
         return lhal::v2::make_unexpected(error_t::INVALID_STATE);
-    auto transferred = streamAccess(binding, *acc, [&] {
-        auto r = acc->transfer(src, dst);
-        if (r.has_value()) {
-            actual_tx_len = std::min(r->tx, src.size);
-            actual_rx_len = std::min(r->rx, dst.size);
-        }
-        return r;
-    });
-    if (!transferred.has_value()) return lhal::v2::make_unexpected(transferred.error());
+    }
+    if ((tx != nullptr && !tx->getConfig().configured()) || (rx != nullptr && !rx->getConfig().configured()))
+        return lhal::v2::make_unexpected(error_t::INVALID_STATE);
+    if (acc != nullptr) {
+        auto transferred = streamAccess(binding, *acc, [&] {
+            auto r = transferInline(*acc, src, dst);
+            if (r.has_value()) {
+                actual_tx_len = std::min(r->tx, src.size);
+                actual_rx_len = std::min(r->rx, dst.size);
+            }
+            return r;
+        });
+        if (!transferred.has_value()) return lhal::v2::make_unexpected(transferred.error());
+        return {};
+    }
+    // One-direction binding: reject the missing direction before any I/O.
+    if ((src.size != 0 && tx == nullptr) || (dst.size != 0 && rx == nullptr)) {
+        return lhal::v2::make_unexpected(error_t::UNSUPPORTED);
+    }
+    actual_tx_len = 0;
+    actual_rx_len = 0;
+    if (src.size == 0 && dst.size == 0) {
+        // An empty transfer still opens and closes one access, as it does on
+        // a combined binding, so the request deadline and the bus state are
+        // checked instead of reporting success unconditionally.
+        const auto idle = []() -> result_t<size_t> { return size_t{0}; };
+        auto opened     = tx != nullptr ? streamAccess(binding, *tx, idle) : streamAccess(binding, *rx, idle);
+        if (!opened.has_value()) return lhal::v2::make_unexpected(opened.error());
+        return {};
+    }
+    if (src.size != 0) {
+        auto written = streamAccess(binding, *tx, [&] {
+            auto r = tx->write(src);
+            // A failed write may still have put bytes on the wire.
+            actual_tx_len = std::min(r.has_value() ? *r : tx->partialWriteAccepted(), src.size);
+            return r;
+        });
+        if (!written.has_value()) return lhal::v2::make_unexpected(written.error());
+    }
+    if (dst.size != 0) {
+        auto got = streamAccess(binding, *rx, [&] {
+            auto r = readInline(*rx, dst);
+            if (r.has_value()) actual_rx_len = std::min(*r, dst.size);
+            return r;
+        });
+        if (!got.has_value()) return lhal::v2::make_unexpected(got.error());
+    }
     return {};
 }
 
@@ -1010,7 +1152,7 @@ result_t<void> i2sTransfer(RunnerBusBinding& binding, data::ConstDataSpan, data:
     if (acc != nullptr) {
         auto transferred = streamAccess(binding, *acc, [&] {
             const auto before = acc->getLastTransferStatus();
-            auto r            = acc->transfer(src, dst);
+            auto r            = transferInline(*acc, src, dst);
             if (r.has_value()) {
                 actual_tx_len = std::min(r->tx, src.size);
                 actual_rx_len = std::min(r->rx, dst.size);
@@ -1050,7 +1192,7 @@ result_t<void> i2sTransfer(RunnerBusBinding& binding, data::ConstDataSpan, data:
         }
         auto got = streamAccess(binding, *rx, [&] {
             const auto before = rx->getLastTransferStatus();
-            auto r            = rx->read(dst);
+            auto r            = readInline(*rx, dst);
             if (r.has_value()) {
                 actual_rx_len = std::min(*r, dst.size);
             } else {
@@ -1086,7 +1228,7 @@ result_t<void> pdmTransfer(RunnerBusBinding& binding, data::ConstDataSpan, data:
     }
     actual_tx_len = 0;
     auto got      = streamAccess(binding, *rx, [&] {
-        auto r = rx->read(dst);
+        auto r = readInline(*rx, dst);
         if (r.has_value()) actual_rx_len = std::min(*r, dst.size);
         return r;
     });
@@ -1127,7 +1269,7 @@ result_t<bus::BusCapabilities> BytecodeRunner::busCapabilities(types::bus_kind_t
     // A physical streaming bus can support both directions while the exposed
     // binding is deliberately Tx-only or Rx-only. Advertise the reachable
     // accessor surface, not the wider provider object behind it.
-    if (kind == types::bus_kind_t::I2S || kind == types::bus_kind_t::PDM) {
+    if (kind == types::bus_kind_t::UART || kind == types::bus_kind_t::I2S || kind == types::bus_kind_t::PDM) {
         if (registered->tx == nullptr) {
             builder.enable(bus::BusFeature::Transmit, false).clearLimit(bus::BusLimit::MaxAtomicTxBytes);
         }
@@ -1383,6 +1525,26 @@ result_t<void> BytecodeRunner::registerUART(uint8_t bus_id, uart::Accessor& acc)
                            resolved.value().pin);
 }
 
+result_t<void> BytecodeRunner::registerUART(uint8_t bus_id, uart::TxAccessor& acc)
+{
+    auto resolved = resolveBindingBus(acc);
+    if (!resolved.has_value()) {
+        return lhal::v2::make_unexpected(resolved.error());
+    }
+    return registerBinding(types::bus_kind_t::UART, bus_id, kUARTOps, nullptr, &acc, nullptr, resolved.value().bus,
+                           resolved.value().pin);
+}
+
+result_t<void> BytecodeRunner::registerUART(uint8_t bus_id, uart::RxAccessor& acc)
+{
+    auto resolved = resolveBindingBus(acc);
+    if (!resolved.has_value()) {
+        return lhal::v2::make_unexpected(resolved.error());
+    }
+    return registerBinding(types::bus_kind_t::UART, bus_id, kUARTOps, nullptr, nullptr, &acc, resolved.value().bus,
+                           resolved.value().pin);
+}
+
 void BytecodeRunner::unregisterI2C(uint8_t bus_id)
 {
     unregisterBinding(types::bus_kind_t::I2C, bus_id);
@@ -1462,7 +1624,7 @@ result_t<void> BytecodeRunner::opBusStreamTransfer(data::ConstDataSpan payload)
                   (static_cast<uint32_t>(payload.data[6]) << 16) | (static_cast<uint32_t>(payload.data[7]) << 24);
     desc.rx_len = static_cast<uint32_t>(payload.data[8]) | (static_cast<uint32_t>(payload.data[9]) << 8) |
                   (static_cast<uint32_t>(payload.data[10]) << 16) | (static_cast<uint32_t>(payload.data[11]) << 24);
-    if (12 + meta_size > payload.size) {
+    if (meta_size > payload.size - 12) {
         return lhal::v2::make_unexpected(error_t::PROTOCOL_ERROR);
     }
     desc.meta = {payload.data + 12, meta_size};
@@ -1619,7 +1781,7 @@ result_t<void> BytecodeRunner::opGpioPortWrite(data::ConstDataSpan payload)
 data::ConstDataSpan BytecodeRunner::storedData(uint8_t store_id) const
 {
     for (const auto& slot : _slots) {
-        if (slot.id == store_id) {
+        if (store_id != kDiscardStoreId && slot.id == store_id) {
             return {static_cast<const uint8_t*>(slot.buf.data()), slot.len};
         }
     }
@@ -1652,9 +1814,10 @@ uint8_t BytecodeRunner::storedIdAt(size_t index) const
 void BytecodeRunner::clearStored(void)
 {
     for (auto& slot : _slots) {
+        // Pool blocks back receive credit. Cache only fallback storage across runs.
+        if (slot.buf && _alloc->isTempPoolAllocation(slot.buf.data())) slot.buf.reset();
         slot.id  = kDiscardStoreId;
         slot.len = 0;
-        slot.buf = memory::TempBuffer{};
     }
 }
 
@@ -1988,9 +2151,6 @@ result_t<bool> BytecodeRunner::probeI2cAckOnce(uint8_t bus_id)
     if (!interval.has_value()) {
         return lhal::v2::make_unexpected(interval.error());
     }
-    if (has_receipt && !interval->forever() && interval->microseconds() == 0 && !slot->request_wait_immediate) {
-        return lhal::v2::make_unexpected(error_t::TIMEOUT_ERROR);
-    }
     auto begun = beginBoundAccess(*acc, *interval, has_receipt, slot->request_wait_immediate);
     if (!begun.has_value()) {
         _has_execution_outcome = true;
@@ -2121,9 +2281,6 @@ result_t<void> BytecodeRunner::opSpiWriteCmdList(data::ConstDataSpan payload)
     auto interval          = takeInterval(*slot, bus::WaitForever{});
     if (!interval.has_value()) {
         return lhal::v2::make_unexpected(interval.error());
-    }
-    if (has_receipt && !interval->forever() && interval->microseconds() == 0 && !slot->request_wait_immediate) {
-        return lhal::v2::make_unexpected(error_t::TIMEOUT_ERROR);
     }
 
     bus::OperationRuntime list_budget{};
@@ -2291,35 +2448,24 @@ StepResult BytecodeRunner::step(BytecodeExecution& exec, uint64_t now_us)
             exec.active_ = false;
             return StepResult{StepState::Done, error_t::OK, 0, exec.offset_};
         }
-        const data::ConstDataSpan rem{exec.script_.data + exec.offset_, exec.script_.size - exec.offset_};
-        const LenVar lv = decodeLenVar(rem);
-        if (!lv.valid) {
+        const auto instruction = nextInstruction({exec.script_.data + exec.offset_, exec.script_.size - exec.offset_});
+        if (instruction.status == InstructionStatus::Malformed) {
             _last_offset = exec.offset_;
             return fail(error_t::PROTOCOL_ERROR);
         }
-        if (lv.consumed == 0) {
+        if (instruction.status == InstructionStatus::Truncated) {
             _last_offset = exec.offset_;
             return fail(error_t::BUFFER_UNDERFLOW);
         }
-        if (lv.value == 0) {
-            exec.offset_ += lv.consumed;
+        if (instruction.status == InstructionStatus::End) {
+            exec.offset_ += instruction.size;
             exec.active_ = false;
             return StepResult{StepState::Done, error_t::OK, 0, exec.offset_};
         }
-        // Reject sizes that would wrap `need` on 32-bit targets (matches runLoop).
-        if (lv.value > static_cast<size_t>(-1) - lv.consumed) {
-            _last_offset = exec.offset_;
-            return fail(error_t::PROTOCOL_ERROR);
-        }
-        const size_t need = lv.consumed + lv.value;
-        if (rem.size < need) {
-            _last_offset = exec.offset_;
-            return fail(error_t::BUFFER_UNDERFLOW);
-        }
-
-        const uint8_t opcode = rem.data[lv.consumed];
-        const data::ConstDataSpan payload{rem.data + lv.consumed + 1, lv.value - 1};
-        _last_offset = exec.offset_;
+        const size_t need                 = instruction.size;
+        const uint8_t opcode              = instruction.opcode;
+        const data::ConstDataSpan payload = instruction.payload;
+        _last_offset                      = exec.offset_;
 
         if (static_cast<OpCode>(opcode) == OpCode::DelayMs || static_cast<OpCode>(opcode) == OpCode::DelayUs) {
             uint32_t raw = 0;
@@ -2436,25 +2582,16 @@ result_t<void> BytecodeRunner::opBusTransfer(data::ConstDataSpan payload)
         return lhal::v2::make_unexpected(error_t::UNSUPPORTED);
     }
 
-    // Resolve the dst buffer: a labeled slot, or a discard buffer.
-    Slot* slot = nullptr;
-    memory::TempBuffer discard;
+    // A null destination with a positive length selects the discard sink.
+    Slot* slot      = nullptr;
     uint8_t* rx_ptr = nullptr;
-    if (rx_len > 0) {
-        if (store_id != kDiscardStoreId) {
-            auto allocated = allocStore(store_id, rx_len);
-            if (!allocated.has_value()) {
-                return lhal::v2::make_unexpected(allocated.error());
-            }
-            slot   = allocated.value();
-            rx_ptr = static_cast<uint8_t*>(slot->buf.data());
-        } else {
-            discard = memory::TempBuffer{*_alloc, rx_len};
-            if (discard.data() == nullptr) {
-                return lhal::v2::make_unexpected(error_t::OUT_OF_RESOURCE);
-            }
-            rx_ptr = static_cast<uint8_t*>(discard.data());
+    if (rx_len > 0 && store_id != kDiscardStoreId) {
+        auto allocated = allocStore(store_id, rx_len);
+        if (!allocated.has_value()) {
+            return lhal::v2::make_unexpected(allocated.error());
         }
+        slot   = allocated.value();
+        rx_ptr = static_cast<uint8_t*>(slot->buf.data());
     }
     const data::DataSpan dst{rx_ptr, rx_len};
 

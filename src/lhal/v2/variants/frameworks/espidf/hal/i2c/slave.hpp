@@ -340,7 +340,7 @@ public:
     }
     int8_t controllerId(void) const override
     {
-        return _config.controller;
+        return _port;
     }
     bus::BusCapabilities capabilities(void) const override
     {
@@ -598,9 +598,8 @@ private:
     bool _queued_be_reload_pending = false;
     bool _queued_closing           = false;
 #endif
-    uint32_t _queued_broken      = 0;
-    uint32_t _queued_dropped_rx  = 0;
-    uint32_t _queued_worker_runs = 0;
+    uint32_t _queued_broken     = 0;
+    uint32_t _queued_dropped_rx = 0;
 #if defined(LHAL_TEST_ESPIDF_I2C_SLAVE_HOST_HARNESS)
     QueuedBridge::WorkerSession* _test_held_queued_worker = nullptr;
     bool _test_fail_next_queued_begin                     = false;

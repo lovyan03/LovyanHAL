@@ -12,6 +12,12 @@
 #include <esp_err.h>
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+// The LL level write, for the D/C pin (see writeConfiguredOutputLevel).
+// Without the header D/C keeps going through gpio_set_level.
+#if __has_include(<hal/gpio_ll.h>)
+#include <hal/gpio_ll.h>
+#define LHAL_SPI_DC_DIRECT_WRITE 1
+#endif
 #if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 1, 0)
 #include <soc/soc.h>
 #endif
@@ -110,11 +116,54 @@ result_t<void> setPinOutput(types::gpio_number_t pin, bool level)
     return setPinLevel(pin, level);
 }
 
-result_t<void> setDC(types::gpio_number_t dc_pin, int8_t level)
+// True when this bus instance switched `pin` to output through gpio_config.
+bool isConfiguredOutput(uint64_t configured_out_pins, types::gpio_number_t pin)
+{
+    return pin >= 0 && pin < 64 && ((configured_out_pins >> static_cast<unsigned>(pin)) & 1u) != 0u;
+}
+
+#if defined(LHAL_SPI_DC_DIRECT_WRITE)
+// Writes the level of a pin for which isConfiguredOutput() holds, through the
+// LL: a single LL write (a register store, or the equivalent ROM function on
+// the chips whose LL uses one), with no pin check and no result.
+//
+// gpio_set_level only fails for a pin number that cannot be an output, and
+// gpio_config refuses such a pin in output mode. A pin that gpio_config
+// accepted as an output therefore cannot make gpio_set_level fail, and the
+// check it repeats on every call is all that the LL write leaves out.
+void writeConfiguredOutputLevel(types::gpio_number_t pin, bool level)
+{
+    ::gpio_ll_set_level(&::GPIO, static_cast<::gpio_num_t>(pin), level ? 1u : 0u);
+}
+#endif
+
+// D/C level for one phase; a negative level leaves the pin alone.
+//
+// A D/C pin this bus configured as an output is written directly and reports
+// no error: the write cannot fail on hardware (see
+// writeConfiguredOutputLevel), so D/C no longer has a failure to report there.
+// Any other pin keeps the driver call and its result. CS never comes through
+// here: a failed CS release must stay visible (it leaves the Access Stuck).
+//
+// `configured` is isConfiguredOutput() for `dc_pin`, which the caller may
+// have worked out once for many writes.
+result_t<void> setResolvedDC(bool configured, types::gpio_number_t dc_pin, int8_t level)
 {
     if (level < 0) return {};
+#if defined(LHAL_SPI_DC_DIRECT_WRITE)
+    if (configured) {
+        writeConfiguredOutputLevel(dc_pin, level != 0);
+        return {};
+    }
+#else
+    (void)configured;
+#endif
     return setPinLevel(dc_pin, level != 0);
 }
+
+#if defined(LHAL_SPI_DC_DIRECT_WRITE)
+#undef LHAL_SPI_DC_DIRECT_WRITE
+#endif
 
 uint8_t metaByte(uint32_t value, uint8_t index, uint8_t bytes)
 {
@@ -189,26 +238,24 @@ void Bus_espidf::_releaseSlot(size_t index, bool commit_lease)
         slot.lease        = {};
     }
     slot.detached.reclaim();
-    auto& bounce = _bounceAllocator();
-    if (slot.bounce_buf != nullptr) {
-        bounce.deallocate(slot.bounce_buf);
-        slot.bounce_buf = nullptr;
-    }
-    if (espidf_detail::chunkUsesBothBuffers(slot.chunk)) {
-        const size_t rx_index =
-            static_cast<size_t>(espidf_detail::rxBufferIndexForChunk(slot.chunk, static_cast<int>(index)));
-        if (rx_index != index && rx_index < kDmaSlotCount && slots[rx_index].bounce_buf != nullptr) {
-            bounce.deallocate(slots[rx_index].bounce_buf);
-            slots[rx_index].bounce_buf = nullptr;
+    // Pool blocks back receive credit. Return both halves of a duplex chunk,
+    // including a partially staged pair on failure. Never touch a queued peer.
+    auto returnPoolBlock = [this](DmaSlot& idle) {
+        if (idle.bounce_buf && _bounceAllocator().isTempPoolAllocation(idle.bounce_buf)) {
+            _bounceAllocator().deallocate(idle.bounce_buf);
+            idle.bounce_buf      = nullptr;
+            idle.bounce_capacity = 0;
         }
-    }
+    };
+    returnPoolBlock(slot);
+    if (!_queued_count) returnPoolBlock(slots[index ^ 1u]);
     slot.chunk       = {};
     slot.transaction = {};
 }
 
 result_t<void> Bus_espidf::_waitForBuffers()
 {
-    // A queued chunk returns its staging memory when it completes, so the
+    // A queued chunk may hold a lease or reusable staging slot, so the
     // next one is prepared again after that reap. An idle queue has
     // nothing of ours to wait for.
     if (_queued_count != 0) {
@@ -227,12 +274,16 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
         }
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
-    auto& slots      = _dma_slots->slots;
-    auto& bounce     = _bounceAllocator();
-    auto free_bounce = [&bounce](void* ptr) {
-        if (ptr != nullptr) {
-            bounce.deallocate(ptr);
+    auto& slots  = _dma_slots->slots;
+    auto& bounce = _bounceAllocator();
+    auto staging = [&](DmaSlot& slot, size_t bytes) {
+        if (slot.bounce_capacity < bytes) {
+            auto* p = bounce.reallocate(slot.bounce_buf, 0, bytes, memory::usage_t::Temp);
+            if (!p) return static_cast<uint8_t*>(nullptr);
+            slot.bounce_buf      = p;
+            slot.bounce_capacity = bytes;
         }
+        return static_cast<uint8_t*>(slot.bounce_buf);
     };
     while (_queued_count < kDmaSlotCount && (_tx_remaining != 0 || _rx_remaining != 0)) {
         // Consider a second chunk only if both chunks can use a single
@@ -281,8 +332,8 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
                 txLeaseIsDmaCapable(lease.ptr, lease.len)) {
                 slot.lease        = lease;
                 slot.lease_source = _transfer_src;
-                slot.bounce_buf   = nullptr;
-                slot.chunk        = espidf_detail::DataChunk{lease.len, 0, {}, false};
+
+                slot.chunk = espidf_detail::DataChunk{lease.len, 0, {}, false};
                 _tx_remaining -= lease.len;
                 auto& transaction     = slot.transaction;
                 transaction           = {};
@@ -322,16 +373,24 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
         uint8_t* tx_buf = nullptr;
         uint8_t* rx_buf = nullptr;
         auto acquire    = [&](size_t tx_len, size_t rx_len, uint8_t*& tx_stage) {
+            // A single available buffer can follow the rotating queue head.
+            // Never move storage while either descriptor belongs to the driver.
+            auto& other        = slots[index ^ 1u];
+            const size_t first = tx_len ? tx_len : rx_len;
+            if (!_queued_count && slot.bounce_capacity < first && other.bounce_capacity >= first &&
+                (!tx_len || slot.bounce_capacity >= rx_len)) {
+                std::swap(slot.bounce_buf, other.bounce_buf);
+                std::swap(slot.bounce_capacity, other.bounce_capacity);
+            }
             if (tx_len != 0) {
-                tx_buf = static_cast<uint8_t*>(bounce.allocate(tx_len, memory::usage_t::Temp));
+                tx_buf = staging(slot, tx_len);
                 if (tx_buf == nullptr) {
                     return false;
                 }
             }
             if (rx_len != 0) {
-                rx_buf = static_cast<uint8_t*>(bounce.allocate(rx_len, memory::usage_t::Temp));
+                rx_buf = staging(tx_len ? other : slot, rx_len);
                 if (rx_buf == nullptr) {
-                    free_bounce(tx_buf);
                     tx_buf = nullptr;
                     return false;
                 }
@@ -342,8 +401,7 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
         auto prepared = prepareChunkWith(_transfer_src, _tx_remaining, _transfer_dst, _rx_remaining, _max_dma_chunk,
                                          _sequential, acquire);
         if (!prepared.has_value()) {
-            free_bounce(tx_buf);
-            free_bounce(rx_buf);
+            _releaseSlot(index, false);
             return lhal::v2::make_unexpected(prepared.error());
         }
         const auto& chunk = *prepared;
@@ -351,18 +409,13 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
             return {};
         }
         if (chunk.awaiting_buffers) {
+            _releaseSlot(index, false);
             return _waitForBuffers();
         }
         if (chunk.tx == 0 && chunk.rx == 0) {
             _tx_remaining = 0;
             _rx_remaining = 0;
             return {};
-        }
-
-        // A full-duplex chunk parks its RX buffer on the idle slot.
-        slot.bounce_buf = chunk.tx > 0 ? tx_buf : rx_buf;
-        if (chunkUsesBothBuffers(chunk)) {
-            slots[static_cast<size_t>(rxBufferIndexForChunk(chunk, static_cast<int>(index)))].bounce_buf = rx_buf;
         }
 
         slot.chunk             = chunk;
@@ -462,6 +515,14 @@ result_t<void> Bus_espidf::_advanceTransfer()
 
 result_t<void> Bus_espidf::_finishTransfer()
 {
+    // Every Access begin/end and every transfer drains through here, mostly
+    // with nothing in flight. With no descriptor queued and no byte left to
+    // stage, the loop below would only walk an empty queue: _fillQueue touches
+    // neither the Source nor the Sink then, and an empty queue with no TX left
+    // is the success exit. Errors and totals stay with the callers.
+    if (_queued_count == 0 && _tx_remaining == 0 && _rx_remaining == 0) {
+        return {};
+    }
     while (true) {
         auto advanced = _advanceTransfer();
         if (!advanced.has_value()) {
@@ -542,6 +603,8 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, ::spi_host_devi
     }
     _config = config;
     _host   = host;
+    _bus_pin_flags =
+        static_cast<uint8_t>((_config.pin_mosi < 0 ? kAccessNoMosi : 0u) | (_config.pin_miso < 0 ? kAccessNoRx : 0u));
 
     ::spi_bus_config_t bus_config = {};
     bus_config.mosi_io_num        = static_cast<int>(_config.pin_mosi);
@@ -587,17 +650,35 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, ::spi_host_devi
 bus::CloseOutcome Bus_espidf::teardownBackend(void)
 {
     auto drained = _finishTransfer();
+    if (_queued_count == 0 && _dma_slots) {
+        for (auto& slot : _dma_slots->slots) {
+            if (slot.bounce_buf) _bounceAllocator().deallocate(slot.bounce_buf);
+            slot.bounce_buf      = nullptr;
+            slot.bounce_capacity = 0;
+        }
+    }
     if (!drained.has_value()) {
+        // A transfer cut short with nothing queued (e.g. a deferred TX that
+        // ran out of input) leaves nothing with the driver: give the SDK bus
+        // back as for a stuck CS. Descriptors still queued keep it.
+        if (_queued_count == 0) _releaseSdkBus();
         return bus::CloseOutcome::partialOrUnknown(drained.error());
     }
     _clearTransfer();
     if (_transaction_active) {
         auto released = impl_espidf::setPinLevel(_active_cs_pin, true);
-        if (!released.has_value()) return bus::CloseOutcome::partialOrUnknown(released.error());
+        if (!released.has_value()) {
+            // Nothing is queued any more: give the SDK bus back as
+            // endOperationBackend does for a stuck CS, so other drivers on
+            // the host (and the PM lock) do not wait for a close retry.
+            _releaseSdkBus();
+            return bus::CloseOutcome::partialOrUnknown(released.error());
+        }
         _transaction_active = false;
         _active_cs_pin      = -1;
     }
 
+    _releaseSdkBus();
     const auto teardown = detail_espidf_spi::releaseDriver(
         _owns_bus, ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 0, 0),
         [this]() {
@@ -612,8 +693,11 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
     if (error::isError(teardown.error)) {
         return bus::CloseOutcome::partialOrUnknown(teardown.error);
     }
-    _configured_out_pins = 0u;
-    _last_acc_dc         = -1;
+    _configured_out_pins      = 0u;
+    _ready_cs_pin             = -1;
+    _access_dc_pin            = -1;
+    _access_dc_configured     = false;
+    _access_unsupported_flags = 0u;
     if (_queued_count == 0) {
         for (size_t i = 0; i < kDmaSlotCount; ++i) {
             _releaseSlot(i, true);
@@ -639,6 +723,8 @@ result_t<void> Bus_espidf::removeDevice(void)
     if (_device == nullptr) {
         return {};
     }
+    // Never re-acquire below while this bus still holds the SDK bus.
+    _releaseSdkBus();
     if (_device_used_interrupts) {
         // The ISR can continue to access the device after publishing the
         // last result. Synchronize with its background bus work before removal.
@@ -661,6 +747,13 @@ result_t<void> Bus_espidf::removeDevice(void)
     _device_data_path       = spi::DataPath::FullDuplex;
     _device_used_interrupts = false;
     return {};
+}
+
+void Bus_espidf::_releaseSdkBus(void)
+{
+    if (!_sdk_bus_held) return;
+    _sdk_bus_held = false;
+    ::spi_device_release_bus(_device);
 }
 
 result_t<bool> Bus_espidf::ensureDevice(const spi::MasterAccessConfig& cfg)
@@ -701,6 +794,12 @@ result_t<bool> Bus_espidf::ensureDevice(const spi::MasterAccessConfig& cfg)
         _device = nullptr;
         return lhal::v2::make_unexpected(mapped);
     }
+    // From here the device exists: a later failure must remove it again
+    // instead of leaking the SDK device handle.
+    auto fail_after_add = [this](error::error_t err) -> result_t<bool> {
+        (void)removeDevice();
+        return lhal::v2::make_unexpected(err);
+    };
 
     uint32_t effective_freq_hz = 0;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
@@ -708,7 +807,7 @@ result_t<bool> Bus_espidf::ensureDevice(const spi::MasterAccessConfig& cfg)
     size_t max_bytes  = 0;
     auto limit_status = impl_espidf::mapEspErr(::spi_bus_get_max_transaction_len(_host, &max_bytes));
     if (error::isError(limit_status)) {
-        return lhal::v2::make_unexpected(limit_status);
+        return fail_after_add(limit_status);
     }
     // Keep full RX chunks aligned to a cache line on chips such as ESP32-P4.
     // The driver allocates a temporary buffer for an unaligned RX length.
@@ -716,7 +815,7 @@ result_t<bool> Bus_espidf::ensureDevice(const spi::MasterAccessConfig& cfg)
     const size_t chunk_limit            = impl_espidf::minSize(kMaxDmaChunk, max_bytes);
     _max_dma_chunk                      = chunk_limit - chunk_limit % kDmaChunkAlignment;
     if (_max_dma_chunk == 0) {
-        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+        return fail_after_add(error::error_t::IO_ERROR);
     }
     const size_t zc_limit = impl_espidf::minSize(kMaxZeroCopyChunk, max_bytes);
     _max_zero_copy_chunk  = zc_limit - zc_limit % kDmaChunkAlignment;
@@ -763,15 +862,20 @@ result_t<void> Bus_espidf::_setPinOutputCached(types::gpio_number_t pin, bool le
 result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
 {
     const auto& cfg = context.config;
-    auto drained    = _finishTransfer();
-    if (!drained.has_value()) return drained;
+    // The previous Access ended with nothing queued unless it was left
+    // Stuck, and the recovery before this begin drained it: the drain below
+    // runs only for what is still in flight.
+    if (!_transferIdle()) {
+        auto drained = _finishTransfer();
+        if (!drained.has_value()) return drained;
+    }
     if (cfg.freq == 0) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     if (!_dma_slots) {
-        // Descriptors only; data buffers are borrowed per transaction. The
-        // driver reads them from its ISR, so they must stay in internal RAM
-        // that remains accessible while the cache is disabled.
+        // The ISR needs internal descriptors even while the cache is disabled.
+        // Bounce buffers are acquired on demand. Pool blocks return on
+        // completion and fallback buffers stay with the bus until teardown.
         void* raw = ::heap_caps_malloc(sizeof(DmaSlots), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
         if (raw == nullptr) {
             return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
@@ -783,20 +887,64 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::Mast
     if (!dev.has_value()) {
         return lhal::v2::make_unexpected(dev.error());
     }
+    // The HAL drives CS itself (spics_io_num = -1), so the SDK bus lock taken
+    // per transaction alone lets another device on this host (a driver that
+    // does not go through the HAL, e.g. sdspi) transmit between our
+    // transactions while our CS is low, and our device receives those bytes.
+    // Hold the SDK bus for the whole Access instead. The SDK only accepts an
+    // unbounded acquisition, so this is done only when the Access may wait
+    // without bound; a bounded Access keeps the per-transaction lock (and the
+    // gap) rather than gaining an unbounded wait.
+    if (context.runtime.budget.forever()) {
+        auto acquired = impl_espidf::mapEspErr(::spi_device_acquire_bus(_device, portMAX_DELAY));
+        if (error::isError(acquired)) {
+            return lhal::v2::make_unexpected(acquired);
+        }
+        _sdk_bus_held = true;
+    }
     if (dev.value()) {
         ::spi_transaction_t settle = {};
         settle.length              = 1;
         auto mapped                = impl_espidf::mapEspErr(::spi_device_polling_transmit(_device, &settle));
         if (error::isError(mapped)) {
+            _releaseSdkBus();
             return lhal::v2::make_unexpected(mapped);
         }
     }
 
     _transaction_active = true;
     _active_cs_pin      = cfg.pin_cs;
-    auto selected       = _setPinOutputCached(cfg.pin_cs, false);
-    const auto dc_pin   = spi::detail::resolveDcPin(cfg, _config.pin_dc);
-    if (selected.has_value() && dc_pin >= 0) selected = _setPinOutputCached(dc_pin, true);
+    // The CS of the previous Access is most often this one again, already an output.
+    auto selected = cfg.pin_cs == _ready_cs_pin ? impl_espidf::setPinLevel(cfg.pin_cs, false)
+                                                : _setPinOutputCached(cfg.pin_cs, false);
+    if (selected.has_value()) _ready_cs_pin = cfg.pin_cs;
+    const auto dc_pin     = spi::detail::resolveDcPin(cfg, _config.pin_dc);
+    _access_dc_pin        = dc_pin;
+    _access_dc_configured = false;
+    uint8_t unsupported   = _bus_pin_flags;
+    if (cfg.data_path == spi::DataPath::HalfDuplexSharedMosi) {
+        unsupported &= static_cast<uint8_t>(~kAccessNoRx);
+        if ((unsupported & kAccessNoMosi) != 0u) unsupported |= kAccessUnsupportedFixed;
+    }
+    if (cfg.dc_mode == spi::DcMode::Bit || (dc_pin < 0 && cfg.dc_mode == spi::DcMode::Pin)) {
+        unsupported |= kAccessUnsupportedFixed;
+    }
+    if (!cfg.line_widths.allSingle()) {
+        unsupported |= kAccessMultiLaneDefault;
+    }
+    _access_unsupported_flags = unsupported;
+    if (selected.has_value() && dc_pin >= 0) {
+        if (impl_espidf::isConfiguredOutput(_configured_out_pins, dc_pin)) {
+            selected = impl_espidf::setResolvedDC(true, dc_pin, 1);
+        } else {
+            selected = _setPinOutputCached(dc_pin, true);
+        }
+        // Either way the pin is now a configured output, unless the begin fails.
+        // Under the same contract as setResolvedDC() (a configured D/C pin does
+        // not report driver level errors), transferBackend() no longer re-applies
+        // output setup on the first transfer of a per-accessor D/C pin.
+        _access_dc_configured = selected.has_value();
+    }
     if (!selected.has_value()) {
         auto released = impl_espidf::setPinLevel(cfg.pin_cs, true);
         if (!released.has_value()) {
@@ -807,6 +955,9 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::Mast
             _active_cs_pin         = -1;
             context.runtime.ending = bus::EndState::Released;
         }
+        // Nothing is queued yet: give the SDK bus back as before (see
+        // endOperationBackend for why a stuck CS does not keep it).
+        _releaseSdkBus();
         return selected;
     }
     return {};
@@ -816,36 +967,58 @@ result_t<void> Bus_espidf::recoverAccessBackend(const bus::OperationRuntime&)
 {
     if (!_transaction_active) return {};
     auto drained = _finishTransfer();
-    if (!drained.has_value()) return drained;
+    if (!drained.has_value()) {
+        // Same rule as teardownBackend: nothing queued, give the SDK bus back.
+        if (_queued_count == 0) _releaseSdkBus();
+        return drained;
+    }
     _clearTransfer();
     // Recover CS only once all driver-owned descriptors have returned.
     auto released = impl_espidf::setPinLevel(_active_cs_pin, true);
-    if (!released.has_value()) return released;
+    if (!released.has_value()) {
+        _releaseSdkBus();
+        return released;
+    }
     _transaction_active = false;
     _active_cs_pin      = -1;
+    _releaseSdkBus();
     return {};
 }
 
 result_t<void> Bus_espidf::endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
 {
-    auto finished = _takeTransferResult();
-    if (_queued_count != 0) {
-        context.runtime.ending       = bus::EndState::Stuck;
-        context.runtime.ending_error = finished.error();
-        return {};
+    // The accessor joins its pending transfer before it ends the Access, and
+    // that join collects the result and clears the state. Only a transfer
+    // left behind (a failed join, descriptors still queued) is collected here.
+    result_t<void> finished{};
+    if (!_transferCleared()) {
+        finished = _takeTransferResult();
+        if (_queued_count != 0) {
+            // Descriptors are still with the driver: keep the SDK bus until the
+            // recovery drains them and raises CS (recoverAccessBackend).
+            context.runtime.ending       = bus::EndState::Stuck;
+            context.runtime.ending_error = finished.error();
+            return {};
+        }
+        _clearTransfer();
     }
-    _clearTransfer();
     auto released = impl_espidf::setPinLevel(_active_cs_pin, true);
     if (!released.has_value()) {
         // The GPIO driver reported a failed release: retain the pin for close()
-        // recovery and keep the failure on the termination axis.
+        // recovery and keep the failure on the termination axis. The SDK bus
+        // is still given back: nothing is queued, and keeping it until a later
+        // begin or close arrives could stop other drivers on this host (and
+        // keep the PM lock) indefinitely. This restores the per-transaction
+        // locking the bus had before the Access-wide hold.
         context.runtime.ending       = bus::EndState::Stuck;
         context.runtime.ending_error = released.error();
+        _releaseSdkBus();
         return finished;
     }
     _transaction_active    = false;
     _active_cs_pin         = -1;
     context.runtime.ending = bus::EndState::Released;
+    _releaseSdkBus();
     return finished;
 }
 
@@ -858,48 +1031,56 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
     }
     auto* owner     = &bus::OperationSlot::contextOwner(context);
     const auto& cfg = context.config;
-    auto previous   = _takeTransferResult();
-    if (_queued_count == 0) {
-        _clearTransfer();
-    }
-    if (!previous.has_value()) {
-        return previous;
+    // The accessor joins the previous transfer first, which collects its
+    // result and clears the state: only what that join left behind is
+    // collected here.
+    if (!_transferCleared()) {
+        auto previous = _takeTransferResult();
+        if (_queued_count == 0) {
+            _clearTransfer();
+        }
+        if (!previous.has_value()) {
+            return previous;
+        }
     }
     if (!_transaction_active || cfg.freq == 0 || _device == nullptr || desc.command_bytes > 4 ||
         desc.address_bytes > 4) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    if ((tx_len > 0 || desc.command_bytes > 0 || desc.address_bytes > 0) && _config.pin_mosi < 0) {
+    // Pin availability, D/C mode and default line widths are fixed for the
+    // Access and folded into _access_unsupported_flags at begin.
+    if (_access_unsupported_flags != 0u) {
+        if ((_access_unsupported_flags & kAccessUnsupportedFixed) != 0u ||
+            ((_access_unsupported_flags & kAccessMultiLaneDefault) != 0u && !desc.override_line_widths) ||
+            ((_access_unsupported_flags & kAccessNoMosi) != 0u &&
+             (tx_len > 0 || desc.command_bytes > 0 || desc.address_bytes > 0)) ||
+            ((_access_unsupported_flags & kAccessNoRx) != 0u && rx_len > 0)) {
+            return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
+        }
+    }
+    if (desc.override_line_widths && !desc.line_widths.allSingle()) {
         return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    // Multi-lane phases and the in-band D/C bit are not driven by this
-    // variant yet: reject them before the first clock.
-    if (spi::detail::unimplementedTransferShape(cfg, desc)) {
-        return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-    const bool shared_mosi = cfg.data_path == spi::DataPath::HalfDuplexSharedMosi;
-    if (shared_mosi ? _config.pin_mosi < 0 : (rx_len > 0 && _config.pin_miso < 0)) {
-        return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-    const types::gpio_number_t dc_pin = spi::detail::resolveDcPin(cfg, _config.pin_dc);
-    if (cfg.dc_mode == spi::DcMode::Pin && dc_pin < 0) {
-        return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
-    }
+    // Resolved by the begin of this Access, which also made it an output.
+    const types::gpio_number_t dc_pin = _access_dc_pin;
 
-    auto dev = ensureDevice(cfg);
+    const bool held_sdk_bus = _sdk_bus_held;
+    auto dev                = ensureDevice(cfg);
     if (!dev.has_value()) {
         return lhal::v2::make_unexpected(dev.error());
     }
-
-    if (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc >= 0 && cfg.pin_dc != _last_acc_dc) {
-        auto pin_1 = _setPinOutputCached(cfg.pin_dc, true);
-        if (!pin_1.has_value()) return lhal::v2::make_unexpected(pin_1.error());
-        _last_acc_dc = cfg.pin_dc;
+    // Recreating the device gives the SDK bus back (removeDevice). The public
+    // API does not change the configuration inside an Access, but keep the
+    // Access-wide hold if it ever happens.
+    if (held_sdk_bus && !_sdk_bus_held) {
+        auto acquired = impl_espidf::mapEspErr(::spi_device_acquire_bus(_device, portMAX_DELAY));
+        if (error::isError(acquired)) return lhal::v2::make_unexpected(acquired);
+        _sdk_bus_held = true;
     }
 
     const bool has_phase_dc = desc.command_dc_level >= 0 || desc.address_dc_level >= 0 || desc.data_dc_level >= 0;
     if (!has_phase_dc && desc.dc_level_valid) {
-        auto pin_2 = impl_espidf::setDC(dc_pin, desc.dc_level ? 1 : 0);
+        auto pin_2 = impl_espidf::setResolvedDC(_access_dc_configured, dc_pin, desc.dc_level ? 1 : 0);
         if (!pin_2.has_value()) return lhal::v2::make_unexpected(pin_2.error());
     }
 
@@ -915,8 +1096,11 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
         return lhal::v2::make_unexpected(err);
     };
 
+    // True while D/C still holds the High restored after a per-phase
+    // command phase. A data phase asking for High then has nothing to write.
+    bool dc_high_after_command = false;
     if (desc.command_bytes > 0) {
-        auto pin_3 = impl_espidf::setDC(dc_pin, desc.command_dc_level);
+        auto pin_3 = impl_espidf::setResolvedDC(_access_dc_configured, dc_pin, desc.command_dc_level);
         if (!pin_3.has_value()) return fail(pin_3.error());
         ::spi_transaction_t trans = {};
         trans.flags               = SPI_TRANS_USE_TXDATA;
@@ -926,15 +1110,23 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
         }
         auto mapped = impl_espidf::mapEspErr(::spi_device_polling_transmit(_device, &trans));
         meta_sent   = !error::isError(mapped);
-        auto pin_4  = impl_espidf::setDC(dc_pin, 1);
-        if (!pin_4.has_value()) return fail(pin_4.error());
+        if (has_phase_dc) {
+            // Restore the data-side High after a per-phase command. With
+            // no per-phase level this write is skipped: the legacy
+            // dc_level (applied above) must hold through the data phase.
+            auto pin_4 = impl_espidf::setResolvedDC(_access_dc_configured, dc_pin, 1);
+            if (!pin_4.has_value()) return fail(pin_4.error());
+            dc_high_after_command = true;
+        }
         if (error::isError(mapped)) {
             return fail(mapped);
         }
     }
 
     if (desc.address_bytes > 0) {
-        auto pin_5 = impl_espidf::setDC(dc_pin, desc.address_dc_level);
+        // The address phase drives D/C again: its writes all stay.
+        dc_high_after_command = false;
+        auto pin_5            = impl_espidf::setResolvedDC(_access_dc_configured, dc_pin, desc.address_dc_level);
         if (!pin_5.has_value()) return fail(pin_5.error());
         ::spi_transaction_t trans = {};
         trans.flags               = SPI_TRANS_USE_TXDATA;
@@ -944,8 +1136,10 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
         }
         auto mapped = impl_espidf::mapEspErr(::spi_device_polling_transmit(_device, &trans));
         meta_sent   = meta_sent || !error::isError(mapped);
-        auto pin_6  = impl_espidf::setDC(dc_pin, 1);
-        if (!pin_6.has_value()) return fail(pin_6.error());
+        if (has_phase_dc) {
+            auto pin_6 = impl_espidf::setResolvedDC(_access_dc_configured, dc_pin, 1);
+            if (!pin_6.has_value()) return fail(pin_6.error());
+        }
         if (error::isError(mapped)) {
             return fail(mapped);
         }
@@ -969,11 +1163,12 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
         return {};
     }
 
-    auto pin_7 = impl_espidf::setDC(dc_pin, desc.data_dc_level);
-
-    if (!pin_7.has_value()) return fail(pin_7.error());
+    if (!(dc_high_after_command && desc.data_dc_level > 0)) {
+        auto pin_7 = impl_espidf::setResolvedDC(_access_dc_configured, dc_pin, desc.data_dc_level);
+        if (!pin_7.has_value()) return fail(pin_7.error());
+    }
     if (has_phase_dc && desc.data_dc_level < 0) {
-        auto pin_8 = impl_espidf::setDC(dc_pin, 1);
+        auto pin_8 = impl_espidf::setResolvedDC(_access_dc_configured, dc_pin, 1);
         if (!pin_8.has_value()) return fail(pin_8.error());
     }
 

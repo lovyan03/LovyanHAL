@@ -55,7 +55,7 @@
 // FreeRTOS can win OS primitives while arduino/espidf win time.
 // The RUNTIME block retains the `using namespace` injection for the
 // time free functions. Burned by the EARLY scan in
-// hal/v2/runtime/runtime.hpp (same as before).
+// lhal/v2/hal/runtime/runtime.hpp (same as before).
 // ---------------------------------------------------------------------
 #if defined(LHAL_VARIANT_CURRENT_HAS_HAL_RUNTIME_) && LHAL_VARIANT_CURRENT_HAS_HAL_RUNTIME_ && \
     ((LHAL_CONFIG_VARIANT_RUNTIME == LHAL_V2_VARIANT_ID_NONE) ||                 \

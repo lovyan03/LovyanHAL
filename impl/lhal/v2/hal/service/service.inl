@@ -4,6 +4,7 @@
 
 #include <lhal/v2/hal/runtime/runtime.hpp>
 #include "lhal/v2/hal/service/service.hpp"
+#include "lhal/v2/hal/service/completion_gate.hpp"
 
 #include "lhal/v2/hal/diag.hpp"
 
@@ -259,14 +260,9 @@ result_t<void> ServiceRunner::add(IService& service)
         _pending_add.store(&service, std::memory_order_release);
         _has_pending.store(true, std::memory_order_release);
         _wake.notify();
-        uint32_t attempt = 0;
+        SpinBackoff backoff;
         while (_pending_add.load(std::memory_order_acquire) == &service) {
-            if (attempt < 8) {
-                ++attempt;
-                runtime::yield();
-            } else {
-                runtime::delayMs(1);
-            }
+            backoff.step();
         }
         switch (_pending_add_outcome.load(std::memory_order_relaxed)) {
             case PendingAddOutcome::Success:
@@ -325,20 +321,9 @@ result_t<void> ServiceRunner::remove(IService& service)
     // the removal and wait for the runner task to consume it.
     cancelPendingAdd(&service);
     // Waiting for the runner task to make progress must eventually BLOCK,
-    // not merely yield: FreeRTOS taskYIELD() only yields to READY tasks of
-    // the SAME priority, so a caller running above the runner's priority
-    // (1) would spin forever without the runner ever being scheduled.
-    // After a short yield burst (fast path when the runner is about to
-    // flush anyway), fall back to a blocking 1 ms sleep.
-    uint32_t attempt = 0;
-    auto wait_step   = [&attempt]() {
-        if (attempt < 8) {
-            ++attempt;
-            runtime::yield();
-        } else {
-            runtime::delayMs(1);
-        }
-    };
+    // not merely yield (a caller above the runner's priority would spin
+    // forever): SpinBackoff yields briefly, then sleeps in 1 ms steps.
+    SpinBackoff backoff;
     size_t slot = kMaxPendingRemoves;
     for (;;) {
         for (size_t i = 0; i < kMaxPendingRemoves; ++i) {
@@ -366,7 +351,7 @@ result_t<void> ServiceRunner::remove(IService& service)
         if (!released.has_value()) {
             return lhal::v2::make_unexpected(released.error());
         }
-        wait_step();
+        backoff.step();
         control_locked = _control.lock(types::TIMEOUT_FOREVER);
         if (!control_locked.has_value()) {
             return lhal::v2::make_unexpected(control_locked.error());
@@ -426,7 +411,7 @@ result_t<void> ServiceRunner::remove(IService& service)
                 return lhal::v2::make_unexpected(resumed.error());
             }
         }
-        wait_step();
+        backoff.step();
     }
 }
 

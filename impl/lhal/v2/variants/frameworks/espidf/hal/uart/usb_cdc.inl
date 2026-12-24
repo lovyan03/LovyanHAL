@@ -215,6 +215,7 @@ result_t<void> Bus_espidf_usb_cdc::endOperationBackend(bus::OperationContext<uar
 result_t<size_t> Bus_espidf_usb_cdc::rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms)
 {
     if (!_installed) return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    if (len == 0) return size_t{0};
     const uint32_t started_ms = runtime::millis();
     for (;;) {
         const size_t queued = tinyusb_cdcacm_write_queue(_itf, data, len);

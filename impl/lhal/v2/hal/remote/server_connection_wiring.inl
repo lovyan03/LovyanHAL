@@ -12,7 +12,7 @@ namespace lhal::v2::remote {
 void wireConnection(Server& server, ServerBusPool& pool, RemoteServerHandler& handler, RemoteServerAdapter& adapter,
                     const ConnectionWiring& cfg)
 {
-    pool                  = ServerBusPool{};
+    detail::resetInPlace(pool);
     pool.server           = &server;
     pool.phys             = cfg.phys_pool;
     pool.pins_claimed_fn  = &RemoteServerHandler::gpioPinsClaimed;
@@ -25,7 +25,7 @@ void wireConnection(Server& server, ServerBusPool& pool, RemoteServerHandler& ha
     // registered via setGPIOGroup(), never an independently chosen one.
     auto* registered_group = server.gpioGroup();
 
-    handler                   = RemoteServerHandler{};
+    detail::resetInPlace(handler);
     handler.server            = &server;
     handler.pool              = &pool;
     handler.hello_flags       = static_cast<uint8_t>(cfg.hello_flags);

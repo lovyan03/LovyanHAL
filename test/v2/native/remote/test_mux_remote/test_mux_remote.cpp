@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "test_mux_remote_fixture.hpp"
+#include "lhal/v2/variants/frameworks/remote/hal/gpio/gpio.hpp"
 
 using namespace test_mux_remote;
 
@@ -2295,6 +2296,26 @@ TEST(RemoteSessionHandle, ExclusiveLeaseRejectedOnceCloseStarts)
     closer.join();
 }
 
+TEST(RemoteSessionHandle, SuccessfulLeaseReportsOkAndConcurrentLeaseRejectsReentry)
+{
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    const auto handle = session.sharedHandle();
+    ASSERT_NE(handle, nullptr);
+
+    remote::RemoteSessionHandle::Lease lease{*handle, 500};
+    ASSERT_TRUE(static_cast<bool>(lease));
+    // A held lease reports OK, not CLOSED.
+    EXPECT_EQ(lease.error(), error::error_t::OK);
+
+    // Re-entering through a concurrent lease from the task that holds the
+    // exclusive lease must fail at once instead of deadlocking on the
+    // handle mutex.
+    remote::RemoteSessionHandle::ConcurrentLease concurrent{*handle, 500};
+    EXPECT_FALSE(static_cast<bool>(concurrent));
+    EXPECT_EQ(concurrent.error(), error::error_t::TIMEOUT_ERROR);
+}
+
 TEST(RemoteTransferWire, ErrorResponseDoesNotUpdateConfigCache)
 {
     SessionPair pair;
@@ -2686,50 +2707,39 @@ TEST(RemoteServerHandler, GpioPollReadsSubscribedPortOnceAndEmitsPinEvents)
     EXPECT_TRUE(capture.events[1].level);
 }
 
-TEST(RemoteServerHandler, GpioPollDoesNotConsumeEventSequenceWhenQueueIsFull)
+TEST(RemoteServerHandler, GpioPollRetriesOnceAfterControlSlotsAreReleased)
 {
-    PortMaskGPIO device;
-    gpio::GPIOGroup group{&device};
-    remote::RemoteServerHandler handler;
-    handler.gpio_group = &group;
+    for (size_t free = 0; free <= 2; ++free) {
+        SCOPED_TRACE(free);
+        PortMaskGPIO device;
+        gpio::GPIOGroup group{&device};
+        remote::RemoteServerHandler handler;
+        handler.gpio_group = &group;
+        const auto pin     = types::makeGpioNumber(0, 1);
+        auto subscribed    = remote::RemoteServerHandler::gpioSubscribe(&handler, true, &pin, 1);
+        ASSERT_TRUE(subscribed.has_value()) << error::toString(subscribed.error());
+        auto mode = remote::RemoteServerHandler::gpioModeSet(&handler, pin, types::gpio_mode_t::Input);
+        ASSERT_TRUE(mode.has_value()) << error::toString(mode.error());
+        device.port.value = 1u << 1;
 
-    const auto pin = types::makeGpioNumber(0, 1);
-    ASSERT_TRUE(remote::RemoteServerHandler::gpioSubscribe(&handler, true, &pin, 1).has_value());
-    ASSERT_TRUE(remote::RemoteServerHandler::gpioModeSet(&handler, pin, types::gpio_mode_t::Input).has_value());
-    device.port.value = 1u << 1;
-
-    mem::Allocator& alloc = mem::defaultAllocator();
-    data::MuxFrameEncoder enc{alloc};
-    for (size_t i = 0; i < data::BlockSource::kMaxBlocks; ++i) {
-        ASSERT_TRUE(enc.writeDelimiter().has_value());
+        SessionPair pair;
+        MuxFrameCapture capture;
+        pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
+        for (size_t i = free; i < data::BlockSource::kMaxBlocks; ++i) {
+            auto queued = pair.enc_b.writeDelimiter();
+            ASSERT_TRUE(queued.has_value()) << error::toString(queued.error());
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (i == 2) pair.enc_b.releaseAll();
+            auto polled = remote::RemoteServerHandler::poll(&handler, pair.enc_b);
+            ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+            EXPECT_EQ(handler.gpio_event_seq, i < 2 ? 0u : 1u);
+        }
+        pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+        ASSERT_EQ(capture.frames.size(), 1u);
+        EXPECT_EQ(capture.frames[0].kind, frame::Kind::Event);
+        EXPECT_EQ(capture.frames[0].seq, 0u);
     }
-
-    auto full = remote::RemoteServerHandler::poll(&handler, enc);
-    ASSERT_FALSE(full.has_value());
-    EXPECT_EQ(full.error(), error::error_t::OUT_OF_RESOURCE);
-    EXPECT_EQ(handler.gpio_event_seq, 0u);
-    enc.releaseAll();
-
-    uint8_t frame_buf[1024];
-    data::RingFIFO frames;
-    frames.setBuf(frame_buf, sizeof(frame_buf));
-    data::MuxFrameDecoder dec{alloc};
-    uint8_t event_seq = 0xFF;
-    dec.setFrameHandler(
-        [](void* ctx, const frame::View& view) {
-            if (view.kind == frame::Kind::Event) {
-                *static_cast<uint8_t*>(ctx) = view.b3;
-            }
-        },
-        &event_seq);
-
-    auto retried = remote::RemoteServerHandler::poll(&handler, enc);
-    ASSERT_TRUE(retried.has_value()) << "err=" << error::toString(retried.error());
-    EXPECT_EQ(handler.gpio_event_seq, 1u);
-    pumpValue(enc);
-    SessionPair::transfer(enc.output(), frames.sink());
-    pumpValue(dec, frames.source());
-    EXPECT_EQ(event_seq, 0u);
 }
 
 TEST(RemoteServerHandler, GpioSubscriptionUsesIGPIOPortOrdinal)
@@ -3178,6 +3188,89 @@ TEST(RemoteTransferWire, UartShortSourceStillReads)
     EXPECT_EQ(r->rx, sizeof(rx));
     EXPECT_EQ(rx[0], 0x80);
     EXPECT_EQ(rx[2], 0x82);
+}
+
+TEST(RemoteTransferWire, ZeroFreqRejectedBeforeSendingRequest)
+{
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    ScriptCapturePeer peer{pair.enc_b};
+    attachScriptCapturePeer(pair, peer, session);
+
+    i2c::Bus_remote i2c_bus{session, 1, i2c::IBusConfig{}};
+    i2c::MasterAccessConfig i2c_cfg{};
+    i2c_cfg.address = 0x3C;
+    i2c_cfg.freq    = 0;
+    i2c::MasterAccessor i2c_acc{i2c_bus, i2c_cfg};
+    uint8_t byte = 0xAA;
+    auto i2c_res = i2c_acc.write(&byte, 1);
+    ASSERT_FALSE(i2c_res.has_value());
+    EXPECT_EQ(i2c_res.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_TRUE(peer.request_payloads.empty());
+
+    spi::Bus_remote spi_bus{session, 2, spi::IBusConfig{}};
+    spi::MasterAccessConfig spi_cfg{};
+    spi_cfg.freq = 0;
+    spi::MasterAccessor spi_acc{spi_bus, spi_cfg};
+    auto spi_res = spi_acc.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_FALSE(spi_res.has_value());
+    EXPECT_EQ(spi_res.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_TRUE(peer.request_payloads.empty());
+}
+
+TEST(RemoteGpio, WritePortMaskedSetWinsOverClearAndEventFiltersByDeviceSlot)
+{
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    ScriptCapturePeer peer{pair.enc_b};
+    attachScriptCapturePeer(pair, peer, session);
+
+    constexpr types::gpio_slot_t kPeerSlot  = 2;
+    constexpr types::gpio_slot_t kLocalSlot = 5;
+    gpio::GPIO_remote remote_gpio{session, kPeerSlot, 1, 8};
+
+    auto* port = static_cast<gpio::Port_remote*>(remote_gpio.getPort(0));
+    ASSERT_NE(port, nullptr);
+    port->setCachedValue(0x04u);
+    // Bit 1 is in both set_mask and clear_mask; set must win (matching ESP32/stub).
+    port->writePort(0x03u, 0x06u);
+    EXPECT_EQ(port->readPort(), 0x03u);
+
+    // Event filtering: only events targeting kPeerSlot update cache and notify GPIOGroup.
+    gpio::GPIOGroup group;
+    ASSERT_TRUE(group.addGPIO(&remote_gpio, kLocalSlot).has_value());
+    remote_gpio.bindEventGroup(&group, kLocalSlot);
+
+    struct Observed {
+        size_t count                  = 0;
+        types::gpio_number_t last_pin = -1;
+        bool last_level               = false;
+    } observed;
+    ASSERT_TRUE(group
+                    .setWatchSink(
+                        [](void* ctx, types::gpio_number_t pin, bool level, gpio::GPIOGroup::Edge) {
+                            auto* o       = static_cast<Observed*>(ctx);
+                            o->last_pin   = pin;
+                            o->last_level = level;
+                            ++o->count;
+                        },
+                        &observed)
+                    .has_value());
+    ASSERT_TRUE(group.watch(types::makeGpioNumber(kLocalSlot, 3)).has_value());
+
+    port->setCachedValue(0u);
+    // Foreign peer slot (and even the local slot number when != peer slot) must be ignored.
+    gpio::GPIO_remote::onGpioEvent(&remote_gpio, types::makeGpioNumber(1, 3), true);
+    gpio::GPIO_remote::onGpioEvent(&remote_gpio, types::makeGpioNumber(kLocalSlot, 3), true);
+    EXPECT_EQ(port->readPort(), 0u);
+    EXPECT_EQ(observed.count, 0u);
+
+    // Matching peer slot updates cache and notifies using local _event_slot.
+    gpio::GPIO_remote::onGpioEvent(&remote_gpio, types::makeGpioNumber(kPeerSlot, 3), true);
+    EXPECT_EQ(port->readPort(), 1u << 3);
+    EXPECT_EQ(observed.count, 1u);
+    EXPECT_EQ(observed.last_pin, types::makeGpioNumber(kLocalSlot, 3));
+    EXPECT_TRUE(observed.last_level);
 }
 
 }  // namespace

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Native gtest for lhal::v2::remote::detail::drainToSink()
-// (hal/v2/remote/wire_drain.hpp).
+// (lhal/v2/hal/remote/wire_drain.hpp).
 //
 // This is the helper RemoteSession::drainTx(), RemoteServerAdapter::drainTx()
 // and RemoteWireService::drainTx() all delegate to. Regression for a

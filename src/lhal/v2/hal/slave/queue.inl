@@ -109,9 +109,23 @@ inline uintptr_t SlaveQueue::ownerCookie(const SlaveQueue* queue)
     return reinterpret_cast<uintptr_t>(queue);
 }
 
-inline uint32_t SlaveQueue::used(uint32_t producer, uint32_t consumer)
+inline uint32_t SlaveQueue::used(uint32_t producer, uint32_t consumer, uint32_t capacity)
 {
-    return producer - consumer;
+    if (capacity == 0) {
+        return producer - consumer;
+    }
+    const uint32_t modulus = capacity * 2u;
+    return producer >= consumer ? producer - consumer : producer + (modulus - consumer);
+}
+
+inline uint32_t SlaveQueue::advanceCounter(uint32_t counter, uint32_t amount, uint32_t capacity)
+{
+    if (capacity == 0) {
+        return counter + amount;
+    }
+    const uint32_t modulus = capacity * 2u;
+    const uint64_t next    = static_cast<uint64_t>(counter) + amount;
+    return static_cast<uint32_t>(next >= modulus ? next - modulus : next);
 }
 
 inline void SlaveQueue::copyInto(uint8_t* storage, uint32_t capacity, uint32_t offset, const uint8_t* src,
@@ -212,7 +226,9 @@ inline result_t<void> SlaveQueue::bind(QueueStorage<> storage, QueueMode new_mod
     if (bound() && (!empty() || hasReservation())) {
         return detail::queueError<void>(error::error_t::INVALID_STATE);
     }
-    constexpr size_t maximum = std::numeric_limits<uint32_t>::max();
+    // Counters run modulo 2 * capacity, so a capacity must fit in half the
+    // 32-bit counter range for the modulus itself to stay representable.
+    constexpr size_t maximum = std::numeric_limits<uint32_t>::max() / 2u;
     if ((storage.bytes.data == nullptr && storage.bytes.size != 0) ||
         (storage.descriptors == nullptr && storage.descriptor_count != 0) || storage.bytes.size > maximum ||
         storage.descriptor_count > maximum) {
@@ -279,13 +295,13 @@ inline result_t<size_t> SlaveQueue::write(data::ConstDataSpan src)
 
     const uint32_t head      = byte_head_.load(std::memory_order_acquire);
     const uint32_t tail      = byte_tail_.load(std::memory_order_relaxed);
-    const uint32_t available = byte_capacity_ - used(tail, head);
+    const uint32_t available = byte_capacity_ - used(tail, head, byte_capacity_);
     const uint32_t accepted  = static_cast<uint32_t>(std::min<size_t>(src.size, available));
     if (accepted == 0) {
         return detail::queueError<size_t>(error::error_t::WOULD_BLOCK);
     }
     copyInto(byte_storage_, byte_capacity_, tail, src.data, accepted);
-    byte_tail_.store(tail + accepted, std::memory_order_release);
+    byte_tail_.store(advanceCounter(tail, accepted, byte_capacity_), std::memory_order_release);
     return static_cast<size_t>(accepted);
 }
 
@@ -303,13 +319,13 @@ inline result_t<size_t> SlaveQueue::read(data::DataSpan dst)
 
     const uint32_t head      = byte_head_.load(std::memory_order_relaxed);
     const uint32_t tail      = byte_tail_.load(std::memory_order_acquire);
-    const uint32_t available = used(tail, head);
+    const uint32_t available = used(tail, head, byte_capacity_);
     const uint32_t count     = static_cast<uint32_t>(std::min<size_t>(dst.size, available));
     if (count == 0) {
         return detail::queueError<size_t>(error::error_t::WOULD_BLOCK);
     }
     copyOut(byte_storage_, byte_capacity_, head, dst.data, count);
-    byte_head_.store(head + count, std::memory_order_release);
+    byte_head_.store(advanceCounter(head, count, byte_capacity_), std::memory_order_release);
     return static_cast<size_t>(count);
 }
 
@@ -320,7 +336,7 @@ inline result_t<ByteView> SlaveQueue::peekBytes(size_t maximum) const
     }
     const uint32_t head      = byte_head_.load(std::memory_order_relaxed);
     const uint32_t tail      = byte_tail_.load(std::memory_order_acquire);
-    const uint32_t available = used(tail, head);
+    const uint32_t available = used(tail, head, byte_capacity_);
     uint32_t count           = available;
     if (maximum < count) {
         count = static_cast<uint32_t>(maximum);
@@ -344,11 +360,11 @@ inline result_t<void> SlaveQueue::popBytes(size_t count)
     }
     const uint32_t head      = byte_head_.load(std::memory_order_relaxed);
     const uint32_t tail      = byte_tail_.load(std::memory_order_acquire);
-    const uint32_t available = used(tail, head);
+    const uint32_t available = used(tail, head, byte_capacity_);
     if (count > available || count > std::numeric_limits<uint32_t>::max()) {
         return detail::queueError<void>(error::error_t::INVALID_ARGUMENT);
     }
-    byte_head_.store(head + static_cast<uint32_t>(count), std::memory_order_release);
+    byte_head_.store(advanceCounter(head, static_cast<uint32_t>(count), byte_capacity_), std::memory_order_release);
     return {};
 }
 
@@ -358,7 +374,7 @@ inline size_t SlaveQueue::readable() const
     // [0, byte_capacity_] when observed from a third thread.
     const uint32_t head = byte_head_.load(std::memory_order_acquire);
     const uint32_t tail = byte_tail_.load(std::memory_order_acquire);
-    const uint32_t u    = used(tail, head);
+    const uint32_t u    = used(tail, head, byte_capacity_);
     return u > byte_capacity_ ? byte_capacity_ : u;
 }
 
@@ -373,7 +389,7 @@ inline size_t SlaveQueue::writable() const
     const uint32_t reserved = reserved_byte_count_.load(std::memory_order_acquire);
     const uint32_t head     = byte_head_.load(std::memory_order_acquire);
     const uint32_t tail     = byte_tail_.load(std::memory_order_acquire);
-    const size_t occupied   = static_cast<size_t>(used(tail, head)) + reserved;
+    const size_t occupied   = static_cast<size_t>(used(tail, head, byte_capacity_)) + reserved;
     return occupied >= byte_capacity_ ? size_t{0} : byte_capacity_ - occupied;
 }
 
@@ -390,8 +406,8 @@ inline result_t<FrameReservation> SlaveQueue::reserveFrame(size_t payload_size)
     const uint32_t desc_tail = descriptor_tail_.load(std::memory_order_relaxed);
     const uint32_t byte_head = byte_head_.load(std::memory_order_acquire);
     const uint32_t byte_tail = byte_tail_.load(std::memory_order_relaxed);
-    if (used(desc_tail, desc_head) >= descriptor_capacity_ ||
-        static_cast<uint32_t>(payload_size) > byte_capacity_ - used(byte_tail, byte_head)) {
+    if (used(desc_tail, desc_head, descriptor_capacity_) >= descriptor_capacity_ ||
+        static_cast<uint32_t>(payload_size) > byte_capacity_ - used(byte_tail, byte_head, byte_capacity_)) {
         return detail::queueError<FrameReservation>(error::error_t::WOULD_BLOCK);
     }
 
@@ -426,14 +442,15 @@ inline result_t<size_t> SlaveQueue::appendObservedFrame(FrameReservation& reserv
         return size_t{0};
     }
 
-    const uint32_t byte_head = byte_head_.load(std::memory_order_acquire);
-    const uint32_t reserved  = reserved_byte_count_.load(std::memory_order_relaxed);
-    const uint32_t available = byte_capacity_ - used(reserved_byte_tail_ + reserved, byte_head);
-    const uint32_t accepted  = static_cast<uint32_t>(std::min<size_t>(payload.size, available));
+    const uint32_t byte_head    = byte_head_.load(std::memory_order_acquire);
+    const uint32_t reserved     = reserved_byte_count_.load(std::memory_order_relaxed);
+    const uint32_t reserved_end = advanceCounter(reserved_byte_tail_, reserved, byte_capacity_);
+    const uint32_t available    = byte_capacity_ - used(reserved_end, byte_head, byte_capacity_);
+    const uint32_t accepted     = static_cast<uint32_t>(std::min<size_t>(payload.size, available));
     if (accepted == 0) {
         return detail::queueError<size_t>(error::error_t::WOULD_BLOCK);
     }
-    copyInto(byte_storage_, byte_capacity_, reserved_byte_tail_ + reserved, payload.data, accepted);
+    copyInto(byte_storage_, byte_capacity_, reserved_end, payload.data, accepted);
     reserved_byte_count_.store(reserved + accepted, std::memory_order_release);
     return static_cast<size_t>(accepted);
 }
@@ -453,8 +470,8 @@ inline result_t<void> SlaveQueue::commitFrame(FrameReservation& reservation, con
 
     // Publish payload before the descriptor index. A consumer acquiring the
     // descriptor tail therefore observes both descriptor and payload bytes.
-    byte_tail_.store(reserved_byte_tail_ + reserved, std::memory_order_release);
-    descriptor_tail_.store(desc_tail + 1, std::memory_order_release);
+    byte_tail_.store(advanceCounter(reserved_byte_tail_, reserved, byte_capacity_), std::memory_order_release);
+    descriptor_tail_.store(advanceCounter(desc_tail, 1, descriptor_capacity_), std::memory_order_release);
     invalidateReservation(reservation);
     return {};
 }
@@ -560,8 +577,8 @@ inline result_t<void> SlaveQueue::popFrame()
 
     const FrameDescriptor& descriptor = descriptor_storage_[desc_head % descriptor_capacity_];
     const uint32_t byte_head          = byte_head_.load(std::memory_order_relaxed);
-    byte_head_.store(byte_head + descriptor.length, std::memory_order_release);
-    descriptor_head_.store(desc_head + 1, std::memory_order_release);
+    byte_head_.store(advanceCounter(byte_head, descriptor.length, byte_capacity_), std::memory_order_release);
+    descriptor_head_.store(advanceCounter(desc_head, 1, descriptor_capacity_), std::memory_order_release);
     return {};
 }
 
@@ -571,7 +588,7 @@ inline size_t SlaveQueue::readableFrames() const
     // [0, descriptor_capacity_] when observed from a third thread.
     const uint32_t head = descriptor_head_.load(std::memory_order_acquire);
     const uint32_t tail = descriptor_tail_.load(std::memory_order_acquire);
-    const uint32_t u    = used(tail, head);
+    const uint32_t u    = used(tail, head, descriptor_capacity_);
     return u > descriptor_capacity_ ? descriptor_capacity_ : u;
 }
 
@@ -583,7 +600,7 @@ inline size_t SlaveQueue::writableFrames() const
     const uint32_t reserved = reserved_frame_count_.load(std::memory_order_acquire);
     const uint32_t head     = descriptor_head_.load(std::memory_order_acquire);
     const uint32_t tail     = descriptor_tail_.load(std::memory_order_acquire);
-    const size_t occupied   = static_cast<size_t>(used(tail, head)) + reserved;
+    const size_t occupied   = static_cast<size_t>(used(tail, head, descriptor_capacity_)) + reserved;
     return occupied >= descriptor_capacity_ ? size_t{0} : descriptor_capacity_ - occupied;
 }
 

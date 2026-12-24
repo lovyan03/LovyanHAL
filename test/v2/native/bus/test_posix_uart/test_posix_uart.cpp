@@ -1687,3 +1687,36 @@ TEST(PosixUART, RxOnlyEndOwnsNoTermination)
     auto ended = rx.endAccess();
     EXPECT_TRUE(ended.has_value());
 }
+
+TEST(PosixUART, InvertTrueIsRejectedAsUnsupportedBeforeTouchingFd)
+{
+    PtyPair pty;
+    ASSERT_TRUE(pty.open());
+    uart::Bus_posix backend;
+    ASSERT_EQ(initManaged(backend, ::ptsname(pty.master)), error::error_t::OK);
+
+    // Apply a known baseline configuration first.
+    auto base_cfg      = makeConfig();
+    base_cfg.baud_rate = 115200;
+    base_cfg.stop_bits = 1;
+    uart::TxAccessor base_tx{backend, base_cfg};
+    ASSERT_TRUE(base_tx.beginAccess(lhal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(base_tx.endAccess().has_value());
+
+    struct termios before {};
+    ASSERT_EQ(::tcgetattr(backend.nativeHandle(), &before), 0);
+
+    // Requesting invert=true with different line params must fail UNSUPPORTED without modifying the fd.
+    auto inv_cfg      = makeConfig();
+    inv_cfg.baud_rate = 9600;
+    inv_cfg.stop_bits = 2;
+    inv_cfg.invert    = true;
+    uart::TxAccessor inv_tx{backend, inv_cfg};
+    auto rejected = inv_tx.beginAccess(lhal::v2::bus::WaitFor::ms(0));
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::UNSUPPORTED);
+
+    struct termios after {};
+    ASSERT_EQ(::tcgetattr(backend.nativeHandle(), &after), 0);
+    EXPECT_EQ(::memcmp(&before, &after, sizeof(before)), 0);
+}

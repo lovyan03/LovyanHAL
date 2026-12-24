@@ -3,6 +3,7 @@
 #define LHAL_V2_VARIANTS_FRAMEWORKS_ARDUINO_HAL_SPI_SPI_INL
 
 #include "lhal/v2/variants/frameworks/arduino/hal/spi/spi.hpp"
+#include "lhal/v2/variants/frameworks/arduino/detail/begin_result.hpp"
 #include "lhal/v2/hal/resource_domain.hpp"
 
 #include <cstddef>
@@ -124,7 +125,7 @@ result_t<void> sendDummy(::SPIClass& spi, uint8_t cycles)
 #if defined(ESP_PLATFORM)
     // The arduino-esp32 SPIClass (whole ESP32 family) can clock an arbitrary bit
     // count, so honor sub-byte dummy directly (see the dummy_cycles portability
-    // note in hal/v2/spi/spi.hpp). We are already inside `#if defined(ARDUINO)`,
+    // note in lhal/v2/hal/spi/spi.hpp). We are already inside `#if defined(ARDUINO)`,
     // so ESP_PLATFORM here means arduino-esp32. transferBits sends 1..32 bits per
     // call; loop for larger counts. MOSI is don't-care during dummy, driven high
     // (0xFFFFFFFF) to match the byte path. `out == nullptr` is safe (guarded in
@@ -137,11 +138,8 @@ result_t<void> sendDummy(::SPIClass& spi, uint8_t cycles)
     }
     return {};
 #else
-    // Portable Arduino SPIClass clocks whole bytes only. Reject sub-byte counts
-    // rather than silently rounding.
-    if ((cycles & 0x07) != 0) {
-        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
-    }
+    // Portable Arduino SPIClass clocks whole bytes only; beginTransferBackend
+    // has already refused sub-byte counts.
     for (uint8_t i = 0; i < (cycles >> 3); ++i) {
         auto result = transferByte(spi, 0xFF, nullptr);
         if (!result.has_value()) {
@@ -208,7 +206,10 @@ result_t<void> Bus_arduino::adoptBorrowedNative(::SPIClass& spi, const IBusConfi
     if (!reset.has_value()) {
         return reset;
     }
-    _config          = config;
+    _config = config;
+    if (_config.pin_dc >= 0) {
+        impl_arduino::setPinOutput(_config.pin_dc, true);
+    }
     _spi             = &spi;
     _owns_spi        = false;
     auto initialized = markInitializationSucceeded(false);
@@ -256,26 +257,32 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
     if (!reset.has_value()) {
         return reset;
     }
-    _config   = config;
-    auto* spi = &SPI;
+    auto* spi  = &SPI;
+    bool began = false;
+    using ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin;
 
 #if defined(ESP_PLATFORM)
     // arduino-esp32 SPIClass::begin(sck, miso, mosi, ss) is an Espressif
     // extension; no other supported Arduino core (see _checker.hpp) has a
     // matching overload — pins are fixed per SPIClass instance there.
-    const int clk  = static_cast<int>(_config.pin_clk);
-    const int miso = static_cast<int>(_config.pin_miso);
-    const int mosi = static_cast<int>(_config.pin_mosi);
-    if (_config.pin_clk >= 0 || _config.pin_miso >= 0 || _config.pin_mosi >= 0) {
-        spi->begin(clk, miso, mosi, -1);
+    const int clk  = static_cast<int>(config.pin_clk);
+    const int miso = static_cast<int>(config.pin_miso);
+    const int mosi = static_cast<int>(config.pin_mosi);
+    if (config.pin_clk >= 0 || config.pin_miso >= 0 || config.pin_mosi >= 0) {
+        began = invokeBegin([&] { return spi->begin(clk, miso, mosi, -1); });
     } else {
-        spi->begin();
+        began = invokeBegin([&] { return spi->begin(); });
     }
 #else
     // The preflight above limits this path to the SPIClass instance's board
     // default SCK/MISO/MOSI assignment.
-    spi->begin();
+    began = invokeBegin([&] { return spi->begin(); });
 #endif
+    if (!began) {
+        spi->end();
+        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+    }
+    _config = config;
     if (_config.pin_dc >= 0) {
         impl_arduino::setPinOutput(_config.pin_dc, true);
     }
@@ -293,19 +300,9 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
 
 result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::SPIClass> policy)
 {
-    // The borrowed object was set up by its owner: no pin of the local device
-    // is resolved here, so this entry does not wait for a Hal to be bound.
-    if (!initializationAllowed(false)) {
-        return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
-    }
-    auto reset = teardown();
-    if (!reset.has_value()) {
-        return reset;
-    }
-    _config   = config;
-    _spi      = &policy.resource();
-    _owns_spi = false;
-    return markInitializationSucceeded(false);
+    // Delegate to adoptBorrowedNative so a failed initialization rolls
+    // the borrowed pointer back instead of leaving it installed.
+    return adoptBorrowedNative(policy.resource(), config);
 }
 
 result_t<void> Bus_arduino::teardown(void)
@@ -313,8 +310,9 @@ result_t<void> Bus_arduino::teardown(void)
     if (_spi && _owns_spi) {
         _spi->end();
     }
-    _spi      = nullptr;
-    _owns_spi = false;
+    _spi         = nullptr;
+    _owns_spi    = false;
+    _last_acc_dc = -1;  // The pin may serve something else until the next init.
     return {};
 }
 
@@ -416,6 +414,13 @@ result_t<void> Bus_arduino::beginTransferBackend(bus::OperationContext<spi::Mast
     if (_spi == nullptr || desc.command_bytes > 4 || desc.address_bytes > 4) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
+#if !defined(ESP_PLATFORM)
+    // Portable SPIClass clocks whole bytes only. Refuse a sub-byte count here,
+    // before the command and address phases are on the wire.
+    if ((desc.dummy_cycles & 0x07) != 0) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+#endif
     if (rx_total > 0 && !supportsReceive()) {
         return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
     }

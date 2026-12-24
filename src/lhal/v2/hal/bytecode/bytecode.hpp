@@ -202,14 +202,24 @@ public:
     lhal::v2::result_t<void> spiWriteCmdList(uint8_t bus_id, uint8_t cmd_bytes, uint8_t addr_bytes, bool keep_cs,
                                              data::ConstDataSpan entries);
 
-    lhal::v2::result_t<void> configure(uint8_t bus_id, const i2c::MasterAccessConfig& cfg);
-    lhal::v2::result_t<void> configure(uint8_t bus_id, const spi::MasterAccessConfig& cfg);
-    lhal::v2::result_t<void> configure(uint8_t bus_id, const uart::AccessConfig& cfg);
+    [[nodiscard]] lhal::v2::result_t<void> configure(uint8_t bus_id, const i2c::MasterAccessConfig& cfg);
+    [[nodiscard]] lhal::v2::result_t<void> configure(uint8_t bus_id, const spi::MasterAccessConfig& cfg);
+    [[nodiscard]] lhal::v2::result_t<void> configure(uint8_t bus_id, const uart::AccessConfig& cfg);
     /*! @brief Raw form: `cfg_bytes` is an already-serialized config blob for `kind`. */
-    lhal::v2::result_t<void> configure(types::bus_kind_t kind, uint8_t bus_id, data::ConstDataSpan cfg_bytes);
+    [[nodiscard]] lhal::v2::result_t<void> configure(types::bus_kind_t kind, uint8_t bus_id,
+                                                     data::ConstDataSpan cfg_bytes);
     /*! @brief Configure registered I2S stream accessors (TX/RX). */
-    lhal::v2::result_t<void> i2sConfig(uint8_t bus_id, const i2s::AccessConfig& cfg);
-    lhal::v2::result_t<void> pdmConfig(uint8_t bus_id, const pdm::AccessConfig& cfg);
+    [[nodiscard]] lhal::v2::result_t<void> configure(uint8_t bus_id, const i2s::AccessConfig& cfg);
+    [[nodiscard]] lhal::v2::result_t<void> configure(uint8_t bus_id, const pdm::AccessConfig& cfg);
+    /*! @brief Older spellings of the I2S / PDM `configure` overloads. */
+    lhal::v2::result_t<void> i2sConfig(uint8_t bus_id, const i2s::AccessConfig& cfg)
+    {
+        return configure(bus_id, cfg);
+    }
+    lhal::v2::result_t<void> pdmConfig(uint8_t bus_id, const pdm::AccessConfig& cfg)
+    {
+        return configure(bus_id, cfg);
+    }
 
     lhal::v2::result_t<void> transfer(uint8_t bus_id, const i2c::TransferDesc& desc, data::ConstDataSpan src,
                                       size_t rx_len, uint8_t store_id = kDiscardStoreId);
@@ -343,7 +353,10 @@ public:
     lhal::v2::result_t<void> registerI2C(uint8_t bus_id, i2c::MasterAccessor& acc);
     /// Each connection needs its own SPI accessor, even for a shared bus.
     lhal::v2::result_t<void> registerSPI(uint8_t bus_id, spi::MasterAccessor& acc);
-    lhal::v2::result_t<void> registerUART(uint8_t bus_id, uart::Accessor& acc);
+    [[nodiscard]] lhal::v2::result_t<void> registerUART(uint8_t bus_id, uart::Accessor& acc);
+    /// One-direction UART bindings: the missing direction returns `UNSUPPORTED`.
+    [[nodiscard]] lhal::v2::result_t<void> registerUART(uint8_t bus_id, uart::TxAccessor& acc);
+    [[nodiscard]] lhal::v2::result_t<void> registerUART(uint8_t bus_id, uart::RxAccessor& acc);
     lhal::v2::result_t<void> registerI2S(uint8_t bus_id, i2s::Accessor& acc);
     lhal::v2::result_t<void> registerI2S(uint8_t bus_id, i2s::TxAccessor& acc);
     lhal::v2::result_t<void> registerI2S(uint8_t bus_id, i2s::RxAccessor& acc);

@@ -37,7 +37,7 @@ namespace lhal::v2::spi {
 
 /*! @brief ESP-IDF full-duplex SPI slave with an Access-scoped receive worker.
 
-  init() owns only configuration and bounce-buffer preparation. beginOperation()
+  init() owns only configuration. beginOperation()
   starts the peripheral and a fixed one-descriptor worker; endOperation() stops
   requeueing and disables new wire acceptance during bounded close cleanup.
   When CS is idle it resets and frees the driver queue, so an unclocked
@@ -82,7 +82,7 @@ public:
     }
     int8_t controllerId(void) const override
     {
-        return _config.controller;
+        return _controller;
     }
     bus::BusCapabilities capabilities(void) const override
     {
@@ -124,8 +124,7 @@ private:
         return (bytes + kDescriptorAlignment - 1) & ~(kDescriptorAlignment - 1);
     }
 
-    static constexpr size_t kBounceStorageCapacity = (kBounceCapacity + 3u) & ~size_t{3u};
-    static constexpr uint32_t kAbortWorkerGraceMs  = 100;
+    static constexpr uint32_t kAbortWorkerGraceMs = 100;
 
     enum class WorkerState : uint8_t { Stopped, Starting, Running, Failed };
 
@@ -171,6 +170,7 @@ private:
     void abandonDriverOwnedStorage();
 
     ::spi_host_device_t _host = SPI2_HOST;
+    int8_t _controller        = -1;
     bool _configured          = false;
     bool _driver_active       = false;
     bool _driver_enabled      = false;
@@ -179,6 +179,7 @@ private:
     struct BounceDeleter {
         void operator()(uint8_t* storage) const;
     };
+    size_t _bounce_capacity = 0;
     std::unique_ptr<uint8_t, BounceDeleter> _tx_bounce;
     std::unique_ptr<uint8_t, BounceDeleter> _rx_bounce;
 

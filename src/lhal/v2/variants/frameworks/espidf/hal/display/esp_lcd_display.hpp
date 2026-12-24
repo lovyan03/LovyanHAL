@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// ESP-IDF `esp_lcd` concrete provider implementing the frozen
+// ESP-IDF `esp_lcd` concrete provider implementing the fixed
 // lhal_if/v2/image/display.h C-ABI contract.
 //
 // Supports both command-based panels (SPI / I2C / 8080 parallel / QSPI via
@@ -9,8 +9,15 @@
 #ifndef LHAL_V2_VARIANTS_FRAMEWORKS_ESPIDF_HAL_DISPLAY_ESP_LCD_DISPLAY_HPP_
 #define LHAL_V2_VARIANTS_FRAMEWORKS_ESPIDF_HAL_DISPLAY_ESP_LCD_DISPLAY_HPP_
 
+#include "../../../../../hal/display/detail.hpp"
+#include "../../../../../../../lhal_if/v2/image/display_source.h"
+#if !defined(LHAL_IF_V2_DISPLAY_SOURCE_ABI_ID) || (LHAL_IF_V2_DISPLAY_SOURCE_ABI_ID != 0x02000001u)
+#error "Incompatible lhal_if/v2/image/display_source.h included"
+#endif
+#include "../../../../../hal/display/fill_pixels.hpp"
 #include "../../../../../hal/display/framebuffer.hpp"
 #include "../../../../../hal/memory/allocator.hpp"
+#include "../../detail/esp_err_map.hpp"
 
 #include <esp_err.h>
 #include <esp_lcd_panel_ops.h>
@@ -31,7 +38,6 @@
 #define LHAL_V2_ESP_LCD_HAS_DISP_SLEEP 1
 #endif
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -88,7 +94,25 @@ struct EspLcdDisplayConfig {
     lhal_if_v2_status_t (*present_cb)(void* user_ctx, const lhal_if_v2_image_rect_t* dirty_rect,
                                       uint32_t timeout_us) = nullptr;
 
-    void* user_ctx = nullptr;
+    /// Optional hook that writes `rect` with exactly `total` bytes pulled from
+    /// `reader`. Enables EXT_SOURCE; without it callers split the rectangle
+    /// over write_rect(). Arguments are already checked, the pixels are in the
+    /// native format, `rect` is in logical coordinates, `total` is row bytes *
+    /// `rect->h`, and no transfer is pending. The hook follows write_rect_from() in display_source.h: synchronous,
+    /// and a failed read() is returned (IO_ERROR if positive).
+    lhal_if_v2_status_t (*write_from_cb)(void* user_ctx, const lhal_if_v2_image_rect_t* rect,
+                                         const lhal_if_v2_display_pixel_reader_t* reader, size_t total) = nullptr;
+
+    /// Optional hook that fills `rect` by sending `total` bytes made of
+    /// repeats of `pattern`, which holds `pattern_bytes` bytes of one color.
+    /// Without it fill_rect() draws one bitmap per staging buffer. The same
+    /// preconditions as `write_from_cb` hold, and no transfer may still read
+    /// `pattern` on return.
+    lhal_if_v2_status_t (*fill_from_cb)(void* user_ctx, const lhal_if_v2_image_rect_t* rect, const uint8_t* pattern,
+                                        size_t pattern_bytes, size_t total) = nullptr;
+
+    void* user_ctx       = nullptr;
+    bool allow_transform = true;  ///< Disable non-identity transforms for fixed panel offsets.
 
     constexpr EspLcdDisplayConfig& setAlign(uint16_t x, uint16_t y) & noexcept
     {
@@ -184,15 +208,24 @@ struct EspLcdDisplayConfig {
         return *this;
     }
 
-    constexpr EspLcdDisplayConfig& setSetBrightnessCb(lhal_if_v2_status_t (*cb)(void*, uint16_t)) & noexcept
+    constexpr EspLcdDisplayConfig& setBrightnessCb(lhal_if_v2_status_t (*cb)(void*, uint16_t)) & noexcept
     {
         set_brightness_cb = cb;
         return *this;
     }
-    constexpr EspLcdDisplayConfig setSetBrightnessCb(lhal_if_v2_status_t (*cb)(void*, uint16_t)) && noexcept
+    constexpr EspLcdDisplayConfig setBrightnessCb(lhal_if_v2_status_t (*cb)(void*, uint16_t)) && noexcept
     {
         set_brightness_cb = cb;
         return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setSetBrightnessCb(lhal_if_v2_status_t (*cb)(void*, uint16_t)) & noexcept
+    {
+        return setBrightnessCb(cb);
+    }
+    constexpr EspLcdDisplayConfig setSetBrightnessCb(lhal_if_v2_status_t (*cb)(void*, uint16_t)) && noexcept
+    {
+        return setBrightnessCb(cb);
     }
 
     constexpr EspLcdDisplayConfig& setPresentCb(lhal_if_v2_status_t (*cb)(void*, const lhal_if_v2_image_rect_t*,
@@ -205,6 +238,34 @@ struct EspLcdDisplayConfig {
                                                                          uint32_t)) && noexcept
     {
         present_cb = cb;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setWriteFromCb(lhal_if_v2_status_t (*cb)(void*, const lhal_if_v2_image_rect_t*,
+                                                                            const lhal_if_v2_display_pixel_reader_t*,
+                                                                            size_t)) & noexcept
+    {
+        write_from_cb = cb;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setWriteFromCb(lhal_if_v2_status_t (*cb)(void*, const lhal_if_v2_image_rect_t*,
+                                                                           const lhal_if_v2_display_pixel_reader_t*,
+                                                                           size_t)) && noexcept
+    {
+        write_from_cb = cb;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setFillFromCb(lhal_if_v2_status_t (*cb)(void*, const lhal_if_v2_image_rect_t*,
+                                                                           const uint8_t*, size_t, size_t)) & noexcept
+    {
+        fill_from_cb = cb;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setFillFromCb(lhal_if_v2_status_t (*cb)(void*, const lhal_if_v2_image_rect_t*,
+                                                                          const uint8_t*, size_t, size_t)) && noexcept
+    {
+        fill_from_cb = cb;
         return *this;
     }
 
@@ -224,8 +285,16 @@ struct EspLcdDisplayConfig {
 class EspLcdDisplay {
 public:
     constexpr EspLcdDisplay() = default;
+    ~EspLcdDisplay() noexcept
+    {
+        end();
+    }
+    EspLcdDisplay(const EspLcdDisplay&)            = delete;
+    EspLcdDisplay& operator=(const EspLcdDisplay&) = delete;
+    EspLcdDisplay(EspLcdDisplay&&)                 = delete;
+    EspLcdDisplay& operator=(EspLcdDisplay&&)      = delete;
 
-    lhal_if_v2_status_t begin(const EspLcdDisplayConfig& cfg) noexcept
+    [[nodiscard]] lhal_if_v2_status_t begin(const EspLcdDisplayConfig& cfg) noexcept
     {
         if (cfg.panel == nullptr || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u ||
             cfg.native_format->pixels_per_unit == 0u || cfg.native_format->bytes_per_unit == 0u) {
@@ -235,7 +304,7 @@ public:
         if (!(bpp == 8u || bpp == 16u || bpp == 24u || bpp == 32u)) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
-        if (!isFormatConsistent(cfg.native_format)) {
+        if (!lhal::v2::display::detail::isFormatConsistent(cfg.native_format)) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
 
@@ -257,7 +326,7 @@ public:
             _has_direct_fb = true;
         }
 
-        _token = nextToken();
+        _token = lhal::v2::display::detail::nextToken();
         return LHAL_IF_V2_OK;
     }
 
@@ -286,53 +355,33 @@ public:
 private:
     static lhal_if_v2_status_t mapEspErr(esp_err_t err) noexcept
     {
-        if (err == ESP_OK) {
-            return LHAL_IF_V2_OK;
-        }
-        if (err == ESP_ERR_INVALID_ARG) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
-        }
-        if (err == ESP_ERR_NOT_SUPPORTED) {
-            return LHAL_IF_V2_UNSUPPORTED;
-        }
-        if (err == ESP_ERR_TIMEOUT) {
-            return LHAL_IF_V2_TIMEOUT_ERROR;
-        }
-        if (err == ESP_ERR_INVALID_STATE) {
-            return LHAL_IF_V2_INVALID_STATE;
-        }
-        return LHAL_IF_V2_IO_ERROR;
+        // Shared mapping; this backend keeps driver-state conflicts distinct.
+        // The cast below relies on HAL error codes and C-ABI status codes
+        // sharing their numeric values for every code the mapping can return.
+        using error_t = ::lhal::v2::error::error_t;
+        static_assert(static_cast<int>(error_t::OK) == LHAL_IF_V2_OK);
+        static_assert(static_cast<int>(error_t::INVALID_ARGUMENT) == LHAL_IF_V2_INVALID_ARGUMENT);
+        static_assert(static_cast<int>(error_t::INVALID_STATE) == LHAL_IF_V2_INVALID_STATE);
+        static_assert(static_cast<int>(error_t::TIMEOUT_ERROR) == LHAL_IF_V2_TIMEOUT_ERROR);
+        static_assert(static_cast<int>(error_t::OUT_OF_RESOURCE) == LHAL_IF_V2_OUT_OF_RESOURCE);
+        static_assert(static_cast<int>(error_t::UNSUPPORTED) == LHAL_IF_V2_UNSUPPORTED);
+        static_assert(static_cast<int>(error_t::IO_ERROR) == LHAL_IF_V2_IO_ERROR);
+        return static_cast<lhal_if_v2_status_t>(::lhal::v2::variants::frameworks::espidf::detail::mapEspErrCommon(
+            err, ::lhal::v2::error::error_t::IO_ERROR, ::lhal::v2::error::error_t::INVALID_STATE));
     }
 
-    static uint32_t absStride(int32_t s) noexcept
+    uint8_t* borrowStage(size_t req, size_t bpx) noexcept
     {
-        return (s < 0) ? static_cast<uint32_t>(-static_cast<int64_t>(s)) : static_cast<uint32_t>(s);
-    }
-
-    static bool isFormatConsistent(lhal_if_v2_pixel_format_t format) noexcept
-    {
-        if (format == nullptr) {
-            return false;
+        if (req == 0u) {
+            return nullptr;
         }
-        const uint8_t bpp = format->bits_per_pixel;
-        if (bpp >= 8u) {
-            return format->pixels_per_unit == 1u && format->bytes_per_unit == format->bytes_per_pixel &&
-                   static_cast<uint32_t>(format->bytes_per_pixel) * 8u == static_cast<uint32_t>(bpp);
+        auto* stage = static_cast<uint8_t*>(_cfg.allocator->allocate(req, lhal::v2::memory::usage_t::Temp));
+        // A successful allocation smaller than one aligned tile must not displace the stack buffer.
+        if (stage != nullptr && req / bpx / _cfg.align_y < _cfg.align_x) {
+            _cfg.allocator->deallocate(stage);
+            return nullptr;
         }
-        if (bpp == 0u || (8u % bpp) != 0u) {
-            return false;
-        }
-        return format->bytes_per_unit == 1u && format->pixels_per_unit == static_cast<uint8_t>(8u / bpp);
-    }
-
-    static uint64_t nextToken() noexcept
-    {
-        static std::atomic<uint32_t> counter{1u};
-        uint32_t v = counter.fetch_add(1u, std::memory_order_relaxed);
-        if (v == 0u) {
-            v = counter.fetch_add(1u, std::memory_order_relaxed);
-        }
-        return static_cast<uint64_t>(v);
+        return stage;
     }
 
     lhal_if_v2_status_t drainAsyncIfPending() noexcept
@@ -442,7 +491,7 @@ private:
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         const uint32_t min_src_stride = lhal_if_v2_pixel_row_bytes(src->format, static_cast<uint16_t>(req_end));
-        if (absStride(src->stride_bytes) < min_src_stride) {
+        if (lhal::v2::display::detail::absStride(src->stride_bytes) < min_src_stride) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         {
@@ -484,13 +533,10 @@ private:
             stage       = static_cast<uint8_t*>(self->_cfg.staging_buf);
             stage_bytes = self->_cfg.staging_buf_bytes;
         } else if (self->_cfg.allocator != nullptr && self->_cfg.temp_alloc_max_bytes != 0u) {
-            const size_t want = static_cast<size_t>(packed_row) * src->height;
-            const size_t cap =
-                (self->_cfg.temp_alloc_max_bytes >= packed_row) ? self->_cfg.temp_alloc_max_bytes : packed_row;
-            const size_t req = (want < cap) ? want : cap;
-            void* p          = self->_cfg.allocator->allocate(req, lhal::v2::memory::usage_t::Temp);
-            if (p != nullptr) {
-                stage         = static_cast<uint8_t*>(p);
+            const uint64_t want = static_cast<uint64_t>(packed_row) * src->height;
+            const size_t req    = lhal::v2::display::detail::stagingRequest(want, self->_cfg.temp_alloc_max_bytes, bpx);
+            stage               = self->borrowStage(req, bpx);
+            if (stage != nullptr) {
                 stage_bytes   = req;
                 borrowed_temp = true;
             }
@@ -502,17 +548,11 @@ private:
 
         const auto* src_base   = static_cast<const uint8_t*>(src->data);
         lhal_if_v2_status_t rv = LHAL_IF_V2_OK;
-        if (stage_bytes >= packed_row) {
+        if (stage_bytes / packed_row >= self->_cfg.align_y) {
             const size_t raw_rows      = stage_bytes / packed_row;
             const uint16_t capped_rows = (raw_rows > 65535u) ? 65535u : static_cast<uint16_t>(raw_rows);
             uint16_t max_rows          = static_cast<uint16_t>((capped_rows / self->_cfg.align_y) * self->_cfg.align_y);
-            if (max_rows == 0u) {
-                if (borrowed_temp) {
-                    self->_cfg.allocator->deallocate(stage);
-                }
-                return LHAL_IF_V2_OUT_OF_RESOURCE;
-            }
-            uint16_t y_off = 0u;
+            uint16_t y_off             = 0u;
             while (y_off < src->height) {
                 const uint16_t remain = static_cast<uint16_t>(src->height - y_off);
                 const uint16_t chunk  = (remain < max_rows) ? remain : max_rows;
@@ -634,13 +674,10 @@ private:
             stage       = static_cast<uint8_t*>(self->_cfg.staging_buf);
             stage_bytes = self->_cfg.staging_buf_bytes;
         } else if (self->_cfg.allocator != nullptr && self->_cfg.temp_alloc_max_bytes != 0u) {
-            const size_t want = static_cast<size_t>(packed_row) * rect->h;
-            const size_t cap =
-                (self->_cfg.temp_alloc_max_bytes >= packed_row) ? self->_cfg.temp_alloc_max_bytes : packed_row;
-            const size_t req = (want < cap) ? want : cap;
-            void* p          = self->_cfg.allocator->allocate(req, lhal::v2::memory::usage_t::Temp);
-            if (p != nullptr) {
-                stage         = static_cast<uint8_t*>(p);
+            const uint64_t want = static_cast<uint64_t>(packed_row) * rect->h;
+            const size_t req    = lhal::v2::display::detail::stagingRequest(want, self->_cfg.temp_alloc_max_bytes, bpx);
+            stage               = self->borrowStage(req, bpx);
+            if (stage != nullptr) {
                 stage_bytes   = req;
                 borrowed_temp = true;
             }
@@ -656,50 +693,17 @@ private:
         const size_t max_px = stage_bytes / bpx;
         const size_t total_px = static_cast<size_t>(rect->w) * rect->h;
         const size_t fill_px  = (total_px < max_px) ? total_px : max_px;
-        if (bpx == 1u) {
-            std::memset(stage, c[0], fill_px);
-        } else if (bpx == 2u) {
-            uint16_t px16 = 0u;
-            std::memcpy(&px16, c, 2u);
-            const uint32_t pair32 = static_cast<uint32_t>(px16) | (static_cast<uint32_t>(px16) << 16);
-            uint8_t* p            = stage;
-            size_t i              = 0u;
-            for (; i + 1u < fill_px; i += 2u) {
-                std::memcpy(p + i * 2u, &pair32, 4u);
-            }
-            if (i < fill_px) {
-                std::memcpy(p + i * 2u, &px16, 2u);
-            }
-        } else if (bpx == 4u) {
-            uint32_t px32 = 0u;
-            std::memcpy(&px32, c, 4u);
-            uint8_t* p = stage;
-            for (size_t i = 0u; i < fill_px; ++i) {
-                std::memcpy(p, &px32, 4u);
-                p += 4u;
-            }
-        } else {
-            uint8_t* p = stage;
-            for (size_t i = 0u; i < fill_px; ++i) {
-                for (uint8_t b = 0u; b < bpx; ++b) {
-                    p[b] = c[b];
-                }
-                p += bpx;
-            }
-        }
+        lhal::v2::display::detail::fillPixels(stage, c, bpx, fill_px);
 
         lhal_if_v2_status_t rv = LHAL_IF_V2_OK;
-        if (stage_bytes >= packed_row) {
+        if (self->_cfg.fill_from_cb != nullptr && rect->h <= SIZE_MAX / packed_row) {
+            rv = self->_cfg.fill_from_cb(self->_cfg.user_ctx, rect, stage, fill_px * bpx,
+                                         static_cast<size_t>(packed_row) * rect->h);
+        } else if (stage_bytes / packed_row >= self->_cfg.align_y) {
             const size_t raw_rows      = stage_bytes / packed_row;
             const uint16_t capped_rows = (raw_rows > 65535u) ? 65535u : static_cast<uint16_t>(raw_rows);
             uint16_t max_rows          = static_cast<uint16_t>((capped_rows / self->_cfg.align_y) * self->_cfg.align_y);
-            if (max_rows == 0u) {
-                if (borrowed_temp) {
-                    self->_cfg.allocator->deallocate(stage);
-                }
-                return LHAL_IF_V2_OUT_OF_RESOURCE;
-            }
-            uint16_t y_off = 0u;
+            uint16_t y_off             = 0u;
             while (y_off < rect->h) {
                 const uint16_t remain = static_cast<uint16_t>(rect->h - y_off);
                 const uint16_t chunk  = (remain < max_rows) ? remain : max_rows;
@@ -804,6 +808,9 @@ private:
         if (ext_id == LHAL_IF_V2_DISPLAY_EXT_DIRECT_FB && self->_has_direct_fb) {
             return &kExtDirectFb;
         }
+        if (ext_id == LHAL_IF_V2_DISPLAY_EXT_SOURCE && self->_cfg.write_from_cb != nullptr) {
+            return &kExtSource;
+        }
         return nullptr;
     }
 
@@ -849,6 +856,9 @@ private:
         if (self->_async_pending || (self->_has_direct_fb && self->_fb.isLocked())) {
             return LHAL_IF_V2_BUSY;
         }
+        if (!self->_cfg.allow_transform && transform_flags != 0u) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
         if (self->_has_direct_fb && (transform_flags & LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY) != 0u) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
@@ -882,6 +892,41 @@ private:
         }
         *out_transform_flags = self->_transform;
         return LHAL_IF_V2_OK;
+    }
+
+    static lhal_if_v2_status_t extWriteRectFrom(void* ctx, uint64_t token, const lhal_if_v2_image_rect_t* rect,
+                                                lhal_if_v2_pixel_format_t fmt,
+                                                const lhal_if_v2_display_pixel_reader_t* reader,
+                                                uint32_t flags) noexcept
+    {
+        auto* self = static_cast<EspLcdDisplay*>(ctx);
+        if (self == nullptr || !self->checkToken(token)) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (rect == nullptr || reader == nullptr || reader->read == nullptr || flags != 0u) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        if (rect->w == 0u || rect->h == 0u) {
+            return LHAL_IF_V2_OK;
+        }
+        if (fmt == nullptr) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        if (!lhal_if_v2_pixel_format_equals(fmt, self->_cfg.native_format)) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+        if (!self->checkRect(rect->x, rect->y, rect->w, rect->h)) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        const uint32_t row_bytes = lhal_if_v2_pixel_row_bytes(self->_cfg.native_format, rect->w);
+        if (rect->h > SIZE_MAX / row_bytes) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        const lhal_if_v2_status_t drained = self->drainAsyncIfPending();
+        if (drained != LHAL_IF_V2_OK) {
+            return drained;
+        }
+        return self->_cfg.write_from_cb(self->_cfg.user_ctx, rect, reader, static_cast<size_t>(row_bytes) * rect->h);
     }
 
     static lhal_if_v2_status_t extSetPower(void* ctx, uint64_t token, uint8_t on) noexcept
@@ -920,8 +965,14 @@ private:
     }
 
     static constexpr lhal_if_v2_display_ops_t kOps = {
-        &EspLcdDisplay::opGetInfo,  &EspLcdDisplay::opWriteRect, &EspLcdDisplay::opReadRect,
-        &EspLcdDisplay::opFillRect, &EspLcdDisplay::opFlush,     &EspLcdDisplay::opQueryExt,
+        &EspLcdDisplay::opGetInfo,
+        &EspLcdDisplay::opWriteRect,
+        &EspLcdDisplay::opReadRect,
+        &EspLcdDisplay::opFillRect,
+        &EspLcdDisplay::opFlush,
+        &EspLcdDisplay::opQueryExt,
+        nullptr,
+        nullptr,
     };
 
     static constexpr lhal_if_v2_display_ext_direct_fb_t kExtDirectFb = {
@@ -938,6 +989,10 @@ private:
         &EspLcdDisplay::extSetPower,
         &EspLcdDisplay::extSetSleep,
         &EspLcdDisplay::extSetBrightness,
+    };
+
+    static constexpr lhal_if_v2_display_ext_source_t kExtSource = {
+        &EspLcdDisplay::extWriteRectFrom,
     };
 
     EspLcdDisplayConfig _cfg{nullptr, 0u, 0u, nullptr};

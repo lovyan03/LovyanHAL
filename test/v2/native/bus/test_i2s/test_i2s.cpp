@@ -14,10 +14,10 @@
 
 namespace {
 
-#define ASSERT_RESULT_OK(expr)                                                                     \
-    do {                                                                                           \
-        auto result_ok = (expr);                                                                   \
-        ASSERT_TRUE(lhal_test_support::resultCompleted(result_ok))                                \
+#define ASSERT_RESULT_OK(expr)                                                                 \
+    do {                                                                                       \
+        auto result_ok = (expr);                                                               \
+        ASSERT_TRUE(lhal_test_support::resultCompleted(result_ok))                             \
             << "err=" << lhal::v2::error::toString(lhal_test_support::resultError(result_ok)); \
     } while (false)
 
@@ -26,8 +26,8 @@ TEST(I2sEspIdfPcmPrimitive, CollapsesHwV2PairsToLeftSlot)
     const uint8_t physical[] = {0x10, 0x11, 0x20, 0x21, 0x30, 0x31, 0x40, 0x41};
     uint8_t logical[4]       = {};
 
-    const size_t written = lhal::v2::i2s::detail_espidf_i2s::collapseStereo16RxPairsToMonoLeft(
-        logical, physical, 2, /*hw_version_1=*/false);
+    const size_t written = lhal::v2::i2s::detail_espidf_i2s::collapseStereo16RxPairsToMonoLeft(logical, physical, 2,
+                                                                                               /*hw_version_1=*/false);
 
     EXPECT_EQ(written, sizeof(logical));
     const uint8_t expected[] = {0x10, 0x11, 0x30, 0x31};
@@ -40,8 +40,8 @@ TEST(I2sEspIdfPcmPrimitive, CollapsesTransposedHwV1PairsToPhysicalLeftSlot)
     const uint8_t physical[] = {0x20, 0x21, 0x10, 0x11, 0x40, 0x41, 0x30, 0x31};
     uint8_t logical[4]       = {};
 
-    const size_t written = lhal::v2::i2s::detail_espidf_i2s::collapseStereo16RxPairsToMonoLeft(
-        logical, physical, 2, /*hw_version_1=*/true);
+    const size_t written = lhal::v2::i2s::detail_espidf_i2s::collapseStereo16RxPairsToMonoLeft(logical, physical, 2,
+                                                                                               /*hw_version_1=*/true);
 
     EXPECT_EQ(written, sizeof(logical));
     const uint8_t expected[] = {0x10, 0x11, 0x30, 0x31};
@@ -53,8 +53,8 @@ TEST(I2sEspIdfPcmPrimitive, ZeroFramesLeaveDestinationUntouched)
     const uint8_t physical[] = {0x10, 0x11, 0x20, 0x21};
     uint8_t logical[]        = {0xA5, 0x5A};
 
-    const size_t written = lhal::v2::i2s::detail_espidf_i2s::collapseStereo16RxPairsToMonoLeft(
-        logical, physical, 0, /*hw_version_1=*/false);
+    const size_t written = lhal::v2::i2s::detail_espidf_i2s::collapseStereo16RxPairsToMonoLeft(logical, physical, 0,
+                                                                                               /*hw_version_1=*/false);
 
     EXPECT_EQ(written, 0u);
     EXPECT_EQ(logical[0], 0xA5);
@@ -121,9 +121,8 @@ public:
         return result;
     }
 
-    lhal::v2::result_t<size_t> writeBackend(
-        lhal::v2::bus::OperationContext<lhal::v2::i2s::AccessConfig>& context, lhal::v2::data::Source* tx,
-        size_t len) override
+    lhal::v2::result_t<size_t> writeBackend(lhal::v2::bus::OperationContext<lhal::v2::i2s::AccessConfig>& context,
+                                            lhal::v2::data::Source* tx, size_t len) override
     {
         last_owner = operationOwner(context);
         last_cfg   = context.config;
@@ -162,9 +161,8 @@ public:
         return stub_writable;
     }
 
-    lhal::v2::result_t<size_t> readBackend(
-        lhal::v2::bus::OperationContext<lhal::v2::i2s::AccessConfig>& context, lhal::v2::data::Sink* rx,
-        size_t len) override
+    lhal::v2::result_t<size_t> readBackend(lhal::v2::bus::OperationContext<lhal::v2::i2s::AccessConfig>& context,
+                                           lhal::v2::data::Sink* rx, size_t len) override
     {
         last_owner  = operationOwner(context);
         last_cfg    = context.config;
@@ -224,8 +222,7 @@ public:
 
 class InspectableI2sAccessor : public lhal::v2::bus::IAccessor {
 public:
-    InspectableI2sAccessor(StubIBus& bus, const lhal::v2::i2s::AccessConfig& config =
-                                              lhal::v2::i2s::AccessConfig{})
+    InspectableI2sAccessor(StubIBus& bus, const lhal::v2::i2s::AccessConfig& config = lhal::v2::i2s::AccessConfig{})
         : lhal::v2::bus::IAccessor{bus}, _typed_bus{bus}, _context{makeOperationContext(config)}
     {
     }
@@ -242,8 +239,7 @@ public:
 
     lhal::v2::result_t<void> begin(lhal::v2::bus::OperationMode mode)
     {
-        _channel =
-            mode == lhal::v2::bus::OperationMode::Tx ? lhal::v2::i2s::Channel::Tx : lhal::v2::i2s::Channel::Rx;
+        _channel = mode == lhal::v2::bus::OperationMode::Tx ? lhal::v2::i2s::Channel::Tx : lhal::v2::i2s::Channel::Rx;
         return _beginOperationAccess(
             _context, ::lhal::v2::bus::WaitFor::us(0), mode,
             [&](uint32_t) { return _typed_bus.lockFor(*this, _channel); },
@@ -499,8 +495,7 @@ TEST(I2sAccessor, CombinedAccessOrdersChildrenAndRollsBackRxFailure)
 
     StubIBus failing_bus;
     failing_bus.fail_rx_begin = true;
-    lhal::v2::i2s::Accessor failing{failing_bus,
-                                       lhal::v2::i2s::AccessConfig{}};
+    lhal::v2::i2s::Accessor failing{failing_bus, lhal::v2::i2s::AccessConfig{}};
     auto begun = failing.beginAccess();
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), lhal::v2::error::error_t::IO_ERROR);
@@ -547,7 +542,7 @@ TEST(TxAccessor, EndFailurePreservesStreamCommitAndAllowsNextAccess)
 
     bus.fail_end         = false;
     const uint8_t next[] = {0xB0};
-    auto next_write = tx.write(next, sizeof(next));
+    auto next_write      = tx.write(next, sizeof(next));
     ASSERT_TRUE(next_write.has_value()) << lhal::v2::error::toString(next_write.error());
     EXPECT_EQ(tx.partialWriteAccepted(), 0u);
 }
@@ -755,8 +750,7 @@ TEST(IBus, DefaultTransferComposesWriteThenRead)
 
     const uint8_t tx[] = {0x90, 0x91};
     uint8_t rx[4]      = {};
-    auto result =
-        dev.transfer(lhal::v2::data::ConstDataSpan{tx, sizeof(tx)}, lhal::v2::data::DataSpan{rx, sizeof(rx)});
+    auto result = dev.transfer(lhal::v2::data::ConstDataSpan{tx, sizeof(tx)}, lhal::v2::data::DataSpan{rx, sizeof(rx)});
 
     ASSERT_TRUE(result.has_value()) << "err=" << lhal::v2::error::toString(result.error());
     EXPECT_EQ(result->tx, sizeof(tx));
@@ -903,8 +897,8 @@ public:
         ASSERT_NE(tx_runtime, nullptr);
         ASSERT_NE(rx_runtime, nullptr);
         rx_wait_forever = rx_runtime->budget.forever();
-        tx_start  = tx_runtime->started_us;
-        rx_start  = rx_runtime->started_us;
+        tx_start        = tx_runtime->started_us;
+        rx_start        = rx_runtime->started_us;
     }
     lhal::v2::result_t<void> beginOperationBackend(
         lhal::v2::bus::OperationContext<lhal::v2::i2s::AccessConfig>& context) override
@@ -1021,4 +1015,78 @@ TEST(CompositeAccessBudget, OwnRxIsRejectedBeforeWaitingForAnotherTasksTx)
     EXPECT_FALSE(duplicate.has_value());
     EXPECT_EQ(duplicate.error(), lhal::v2::error::error_t::INVALID_STATE);
     EXPECT_LT(elapsed, std::chrono::milliseconds(100));
+}
+
+TEST(I2sAccessorNullSpan, RejectsNonEmptyNullSpanBeforeAccess)
+{
+    namespace data  = lhal::v2::data;
+    namespace error = lhal::v2::error;
+    namespace io    = lhal::v2::i2s;
+    StubIBus backend;
+    io::AccessConfig cfg{};
+    io::Accessor accessor{backend, cfg};
+
+    auto w = accessor.write(data::ConstDataSpan{nullptr, 4});
+    ASSERT_FALSE(w.has_value());
+    EXPECT_EQ(w.error(), error::error_t::INVALID_ARGUMENT);
+
+    auto r = accessor.read(data::DataSpan{nullptr, 4});
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), error::error_t::INVALID_ARGUMENT);
+
+    auto t_tx = accessor.transfer(data::ConstDataSpan{nullptr, 4}, {});
+    ASSERT_FALSE(t_tx.has_value());
+    EXPECT_EQ(t_tx.error(), error::error_t::INVALID_ARGUMENT);
+
+    auto t_rx = accessor.transfer({}, data::DataSpan{nullptr, 4});
+    ASSERT_FALSE(t_rx.has_value());
+    EXPECT_EQ(t_rx.error(), error::error_t::INVALID_ARGUMENT);
+}
+
+TEST(I2sAccessor, ZeroLengthTransferRecordsCompleteStatus)
+{
+    StubIBus bus;
+    lhal::v2::i2s::Accessor accessor{bus, lhal::v2::i2s::AccessConfig{}};
+
+    auto result = accessor.transfer(lhal::v2::data::ConstDataSpan{}, lhal::v2::data::DataSpan{});
+    ASSERT_TRUE(result.has_value()) << lhal::v2::error::toString(result.error());
+    EXPECT_EQ(result->tx, 0u);
+    EXPECT_EQ(result->rx, 0u);
+    auto status = accessor.getLastTransferStatus();
+    ASSERT_TRUE(status.has_value()) << lhal::v2::error::toString(status.error());
+    EXPECT_EQ(status->completion, lhal::v2::bus::CompletionLevel::Complete);
+}
+
+TEST(I2sAccessor, NullSpanWriteClearsPreviousAcceptedCount)
+{
+    StubIBus bus;
+    lhal::v2::i2s::Accessor accessor{bus, lhal::v2::i2s::AccessConfig{}};
+
+    const uint8_t payload[] = {0x11, 0x22};
+    ASSERT_RESULT_OK(accessor.write(payload, sizeof(payload)));
+
+    auto rejected = accessor.write(lhal::v2::data::ConstDataSpan{nullptr, 4});
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), lhal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(accessor.tx().partialWriteAccepted(), 0u);
+}
+
+TEST(I2sAccessor, FailedTxOnlyTransferReportsZeroForUnusedRx)
+{
+    StubIBus bus;
+    bus.rx_queue = {0x31, 0x32};
+    lhal::v2::i2s::Accessor accessor{bus, lhal::v2::i2s::AccessConfig{}};
+
+    uint8_t rx[2] = {};
+    ASSERT_RESULT_OK(accessor.read(rx, sizeof(rx)));
+
+    bus.fail_write          = true;
+    const uint8_t payload[] = {0xAA};
+    auto failed =
+        accessor.transfer(lhal::v2::data::ConstDataSpan{payload, sizeof(payload)}, lhal::v2::data::DataSpan{});
+    ASSERT_FALSE(failed.has_value());
+    auto status = accessor.getLastTransferStatus();
+    ASSERT_TRUE(status.has_value()) << lhal::v2::error::toString(status.error());
+    EXPECT_EQ(status->completion, lhal::v2::bus::CompletionLevel::Aborted);
+    EXPECT_EQ(status->totals.rx, 0u);
 }

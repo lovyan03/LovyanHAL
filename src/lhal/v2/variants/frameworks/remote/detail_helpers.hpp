@@ -32,8 +32,8 @@ inline result_t<bus::TransferTotals> decodeStreamTotals(data::ConstDataSpan stor
         }
         return bus::TransferTotals{};
     }
-    const bus::TransferTotals totals{bus_capabilities_wire::getU32LE(stored.data),
-                                     bus_capabilities_wire::getU32LE(stored.data + 4)};
+    const bus::TransferTotals totals{::lhal::v2::bus::wire::getU32(stored.data),
+                                     ::lhal::v2::bus::wire::getU32(stored.data + 4)};
     if (totals.tx > requested.tx || totals.rx > requested.rx) {
         return lhal::v2::make_unexpected(error::error_t::PROTOCOL_ERROR);
     }
@@ -118,7 +118,7 @@ inline result_t<Capabilities> decodeHelloCaps(data::ConstDataSpan resp)
         const size_t tlv_end = tail_off + len;
         if (tag == kHelloExtensionWaitAndOutcome) {
             if (seen_wait || len != 4) return lhal::v2::make_unexpected(error::error_t::PROTOCOL_ERROR);
-            caps.server_max_interval_ms = bus_capabilities_wire::getU32LE(resp.data + tail_off);
+            caps.server_max_interval_ms = ::lhal::v2::bus::wire::getU32(resp.data + tail_off);
             if (caps.server_max_interval_ms == types::TIMEOUT_FOREVER)
                 return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
             seen_wait = true;

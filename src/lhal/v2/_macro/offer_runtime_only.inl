@@ -2,12 +2,12 @@
 // clang-format off
 //
 // Re-includable. The EARLY runtime-only scan pass behind
-// hal/v2/runtime/runtime.hpp: masks every non-runtime capability flag
+// lhal/v2/hal/runtime/runtime.hpp: masks every non-runtime capability flag
 // of the just-included _offer.hpp, then defers to the shared emitter
 // (offer_all.inl).
 //
 // Why an early pass exists: bus::IBus embeds runtime::Mutex BY VALUE,
-// so the runtime kind must be resolved before hal/v2/bus/bus.hpp —
+// so the runtime kind must be resolved before lhal/v2/hal/bus/bus.hpp —
 // long before the HAL entry header's main scan at the end of the umbrella
 // header. Masking (instead of a dedicated emitter) keeps the runtime
 // dispatch block in offer_all.inl identical to every other kind.

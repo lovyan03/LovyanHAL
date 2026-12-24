@@ -1,6 +1,6 @@
 #include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
-// Native gtest for service::ServiceRunner (hal/v2/service/service.hpp).
+// Native gtest for service::ServiceRunner (lhal/v2/hal/service/service.hpp).
 //
 // test_basic covers the happy path (registration order) and the tick
 // conversion helpers; this suite pins the registry semantics the

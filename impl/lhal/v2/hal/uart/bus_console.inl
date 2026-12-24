@@ -8,6 +8,7 @@
 
 #if defined(ESP_PLATFORM)
 #include "lhal/v2/variants/frameworks/freertos/hal/runtime/time.hpp"
+#include "lhal/v2/variants/frameworks/espidf/hal/uart/read_available.hpp"
 #include "lhal/v2/variants/frameworks/espidf/hal/uart/usb_cdc.hpp"
 #include "lhal/v2/variants/frameworks/espidf/hal/uart/usb_jtag.hpp"
 
@@ -216,9 +217,18 @@ result_t<size_t> Bus_console::rawWrite(const uint8_t* data, size_t len, uint32_t
             if (status != ESP_OK)
                 return lhal::v2::make_unexpected(status == ESP_ERR_TIMEOUT ? error::error_t::TIMEOUT_ERROR
                                                                            : error::error_t::IO_ERROR);
-            // The native console's buffer configuration belongs to its owner.
-            // An idle port has room for a byte without guessing its capacity.
-            len = std::min<size_t>(len, 1);
+                // The native console's buffer configuration belongs to its owner.
+                // An idle (just-drained) port has room for one FIFO of bytes
+                // without guessing its ring-buffer capacity, so write a
+                // FIFO-sized chunk per drain wait instead of a single byte.
+#if defined(UART_HW_FIFO_LEN)
+            const size_t fifo_len = static_cast<size_t>(UART_HW_FIFO_LEN(port));
+#elif defined(SOC_UART_FIFO_LEN)
+            const size_t fifo_len = static_cast<size_t>(SOC_UART_FIFO_LEN);
+#else
+            const size_t fifo_len = 128;
+#endif
+            len = std::min<size_t>(len, fifo_len);
             // Acceptance and physical drain have different retry boundaries.
             // Report accepted bytes here; Access end reports the drain outcome.
             const int n = uart_write_bytes(port, data, len);
@@ -231,8 +241,21 @@ result_t<size_t> Bus_console::rawWrite(const uint8_t* data, size_t len, uint32_t
 #elif !defined(_WIN32) && !defined(ARDUINO)
     // Borrowed stdio has no deadline API; changing shared FILE/fd state needs a separate ownership contract.
     (void)timeout_ms;
-    size_t done = ::fwrite(data, 1, len, _file_out);
-    ::fflush(_file_out);
+    if (len == 0) {
+        return size_t{0};
+    }
+    ::clearerr(_file_out);
+    const size_t done = ::fwrite(data, 1, len, _file_out);
+    const bool failed = ::ferror(_file_out) != 0;
+    // A buffered stream accepts the bytes first and fails only here, with no
+    // way to tell how many of them got out.
+    const bool flushed = ::fflush(_file_out) == 0;
+    if (failed || !flushed) {
+        ::clearerr(_file_out);  // The next write must not inherit this failure.
+    }
+    if (!flushed || (failed && done == 0)) {
+        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+    }
     return done;
 #else
     (void)data;
@@ -255,7 +278,12 @@ result_t<size_t> Bus_console::rawRead(uint8_t* buf, size_t len, uint32_t timeout
                 return lhal::v2::make_unexpected(converted_ticks.error());
             }
             const uart_port_t port = static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM);
-            const int n            = uart_read_bytes(port, buf, len, *converted_ticks);
+            const int n            = impl_espidf::readAvailable(port, buf, len, *converted_ticks);
+            // The console may have another reader; losing the wait to it is an
+            // ordinary timeout. A missing driver is not.
+            if (n < 0 && !uart_is_driver_installed(port)) {
+                return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+            }
             return (n > 0) ? static_cast<size_t>(n) : static_cast<size_t>(0);
         }
         default:

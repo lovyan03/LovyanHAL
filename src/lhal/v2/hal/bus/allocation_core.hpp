@@ -12,6 +12,7 @@
 
 #include <cstdlib>
 #include <memory>
+#include <optional>
 
 /*!
   @namespace lhal::v2::bus
@@ -88,7 +89,13 @@ public:
       `Prefer(id)` tries `id` first, then falls back to Auto; `Auto` (the
       default, `intent == {}`) claims the lowest-numbered eligible free
       controller. `forbid & HARDWARE` or an invalid intent is
-      `INVALID_ARGUMENT` (a claim is defined as hardware occupancy). A
+      `INVALID_ARGUMENT` (a claim is defined as hardware occupancy). Every
+      live master of this kind counts as busy, including one acquired with a
+      plain `BusConfig` that no commit has seen; a closed one does not.
+      A master whose backend does not report its controller (`controllerId()`
+      is -1, e.g. the Arduino `Wire` / `SPI` objects) cannot be counted.
+      Returns `BUSY` under the same condition as `commitBuses(wait)`: a bus
+      of this kind is being constructed or closed, or stays quarantined. A
       claimed controller survives `commitBuses(wait)`'s `releaseAll()` rebuild
       (see `HwControllerPool::releaseAll`) and is reserved out of the
       resolver's `used[]` set for the whole commit. Call only while the
@@ -145,6 +152,21 @@ private:
     // bus-lock -> intent-lock / intent-lock -> bus-lock cycle.
     runtime::Mutex _intent_mutex;
     runtime::Mutex _serial_mutex;
+    // Non-reentrant scratch protected by _serial_mutex. The snapshot pins only during commit.
+    struct Entry {
+        IManagedBus* managed_bus           = nullptr;
+        IBus* bus                          = nullptr;
+        types::AllocationIntent intent     = {};
+        types::backend_kind_t backend_kind = types::backend_kind_t::Software;
+        int8_t controller_id               = HwControllerPool::kNone;
+        bool managed                       = false;
+    };
+
+    std::optional<GlobalBusRegistry::LiveSnapshot> _live;
+    Entry _entries[GlobalBusRegistry::kCapacity];
+    IBus* _qbus[GlobalBusRegistry::kCapacity];
+    int8_t _target[GlobalBusRegistry::kCapacity];
+    bool _demote_failed[GlobalBusRegistry::kCapacity];
 };
 
 }  // namespace lhal::v2::bus

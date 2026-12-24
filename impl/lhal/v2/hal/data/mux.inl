@@ -4,6 +4,8 @@
 
 #include "lhal/v2/hal/data/mux.hpp"
 
+#include <algorithm>
+
 namespace lhal::v2::data {
 
 MuxFrameEncoder::MuxFrameEncoder() : MuxFrameEncoder{memory::defaultAllocator()}
@@ -180,8 +182,7 @@ lhal::v2::result_t<size_t> MuxFrameEncoder::pump()
         // Reserve 2 output slots for control frames (Request/Ping/Credit)
         // so concurrent RPCs can interleave immediately between Data
         // packets without stalling behind a saturated stream.
-        constexpr size_t kReservedControlBlocks = 2;
-        if (_output.blockCount() + kReservedControlBlocks >= BlockSource::kMaxBlocks) {
+        if (!detail::hasMuxOutputRoom(_output)) {
             return frames;
         }
 
@@ -364,9 +365,6 @@ MuxFrameDecoder::MuxFrameDecoder() : MuxFrameDecoder{memory::defaultAllocator()}
 
 MuxFrameDecoder::MuxFrameDecoder(memory::Allocator& alloc) : _alloc{&alloc}
 {
-    for (auto& s : _streams) {
-        s.blocks.bindAllocatorOnce(alloc);
-    }
 }
 
 void MuxFrameDecoder::setFrameHandler(frame_handler_t fn, void* ctx)
@@ -408,7 +406,7 @@ Source* MuxFrameDecoder::createStream(uint8_t stream_id, uint8_t* buf, size_t bu
     }
     auto& s = _streams[stream_id];
     if (s.active) {
-        return s.block_mode ? static_cast<Source*>(&s.blocks) : static_cast<Source*>(&s.ring.source());
+        return s.block_mode ? static_cast<Source*>(s.blocks.get()) : static_cast<Source*>(&s.ring.source());
     }
     s.ring.setBuf(buf, buf_size);
     s.direct_sink = nullptr;
@@ -429,7 +427,7 @@ Source* MuxFrameDecoder::createStream(uint8_t stream_id, size_t buf_size)
     // destroyStream() went on to free the unused new one instead.
     auto& s = _streams[stream_id];
     if (s.active) {
-        return s.block_mode ? static_cast<Source*>(&s.blocks) : static_cast<Source*>(&s.ring.source());
+        return s.block_mode ? static_cast<Source*>(s.blocks.get()) : static_cast<Source*>(&s.ring.source());
     }
     auto* buf = static_cast<uint8_t*>(_alloc->allocate(buf_size, memory::usage_t::Persistent));
     if (buf == nullptr) {
@@ -451,15 +449,20 @@ Source* MuxFrameDecoder::createBlockStream(uint8_t stream_id)
     }
     auto& s = _streams[stream_id];
     if (s.active) {
-        return s.block_mode ? static_cast<Source*>(&s.blocks) : static_cast<Source*>(&s.ring.source());
+        return s.block_mode ? static_cast<Source*>(s.blocks.get()) : static_cast<Source*>(&s.ring.source());
     }
     if (!_alloc->hasTempPool()) {
         return nullptr;
     }
+    // Keep the Source address and release counter stable across destroy/recreate.
+    if (!s.blocks) {
+        s.blocks.reset(new (std::nothrow) BlockSource{*_alloc, BlockSource::DmaLending::On});
+        if (!s.blocks) return nullptr;
+    }
     s.direct_sink = nullptr;
     s.block_mode  = true;
     s.active      = true;
-    return &s.blocks;
+    return s.blocks.get();
 }
 
 void MuxFrameDecoder::discardBlockStream(uint8_t stream_id)
@@ -468,7 +471,7 @@ void MuxFrameDecoder::discardBlockStream(uint8_t stream_id)
     auto& s = _streams[stream_id];
     if (!s.active || !s.block_mode) return;
     s.discarding = true;
-    s.blocks.releaseAll();
+    s.blocks->releaseAll();
 }
 
 void MuxFrameDecoder::destroyStream(uint8_t stream_id)
@@ -480,7 +483,7 @@ void MuxFrameDecoder::destroyStream(uint8_t stream_id)
     if (!s.active) {
         return;
     }
-    s.blocks.releaseAll();
+    if (s.blocks) s.blocks->releaseAll();
     // Unbind (not just reset) the ring BEFORE freeing its backing buffer:
     // reset() keeps the buffer bound, so a Source/Sink view held across
     // destroyStream() would still look open and could lend out freed
@@ -504,7 +507,7 @@ bool MuxFrameDecoder::setSink(uint8_t stream_id, Sink& sink)
     }
     auto& s = _streams[stream_id];
     if (s.active && s.block_mode) {
-        s.blocks.releaseAll();
+        s.blocks->releaseAll();
         s.block_mode = false;
     }
     s.direct_sink = &sink;
@@ -529,7 +532,7 @@ Source* MuxFrameDecoder::source(uint8_t stream_id)
         return nullptr;
     }
     auto& s = _streams[stream_id];
-    return s.block_mode ? static_cast<Source*>(&s.blocks) : static_cast<Source*>(&s.ring.source());
+    return s.block_mode ? static_cast<Source*>(s.blocks.get()) : static_cast<Source*>(&s.ring.source());
 }
 
 memory::Allocator* MuxFrameDecoder::allocator() const
@@ -542,7 +545,7 @@ size_t MuxFrameDecoder::blockStreamFreeSlots() const
     size_t min_slots = SIZE_MAX;
     for (const auto& s : _streams) {
         if (s.active && s.block_mode && !s.discarding) {
-            const size_t remaining = BlockSource::kMaxBlocks - s.blocks.blockCount();
+            const size_t remaining = kStreamBlocks - s.blocks->blockCount();
             if (remaining < min_slots) {
                 min_slots = remaining;
             }
@@ -554,10 +557,10 @@ size_t MuxFrameDecoder::blockStreamFreeSlots() const
 size_t MuxFrameDecoder::blockStreamReleasedTotal() const
 {
     // Monotonic across stream destroy/recreate: the BlockSource members are
-    // embedded in the fixed stream slots and never reset their counter.
+    // retained by their stream slots and never reset their counter.
     size_t total = 0;
     for (const auto& s : _streams) {
-        total += s.blocks.releasedTotal();
+        if (s.blocks) total += s.blocks->releasedTotal();
     }
     return total;
 }
@@ -579,9 +582,15 @@ lhal::v2::result_t<size_t> MuxFrameDecoder::pump(Source& wire_in)
         frame::View view;
         frame::DecodeResult result;
         bool pending = _pending_len != 0;
+        // Only the first iteration may wait for the wire.
+        const bool may_wait = iter == 0;
+        const auto arrived  = [&](size_t len) { return detail::SourceReadiness::readyBytes(wire_in, len) >= len; };
+        if (!may_wait && !arrived(1)) {
+            break;
+        }
 
         if (pending) {
-            auto filled = fillPendingFrame(wire_in);
+            auto filled = fillPendingFrame(wire_in, may_wait);
             if (!filled.has_value()) {
                 return lhal::v2::make_unexpected(filled.error());
             }
@@ -595,7 +604,10 @@ lhal::v2::result_t<size_t> MuxFrameDecoder::pump(Source& wire_in)
             }
             result = frame::decode({_pending_frame, _pending_len}, view);
         } else {
-            auto peeked = wire_in.peek(frame::kMaxFrameSize);
+            // Look at what is there. Asking for a longest-possible frame up
+            // front would sit out a read timeout behind every shorter one.
+            const size_t ready = detail::SourceReadiness::readyBytes(wire_in, frame::kMaxFrameSize);
+            auto peeked        = wire_in.peek(ready != 0 ? ready : size_t{1});
             if (!peeked.has_value()) {
                 return lhal::v2::make_unexpected(peeked.error());
             }
@@ -613,6 +625,22 @@ lhal::v2::result_t<size_t> MuxFrameDecoder::pump(Source& wire_in)
                 continue;
             }
             result = frame::decode(peeked.value(), view);
+            // The length byte tells how much is missing, so this takes two
+            // rounds at most: the prefix, then the rest of the frame.
+            while (result.status == frame::DecodeStatus::NeedMore) {
+                const size_t need = frameBytesNeeded(peeked.value());
+                if (!may_wait && !arrived(need)) {
+                    return count;
+                }
+                peeked = wire_in.peek(need);
+                if (!peeked.has_value()) {
+                    return lhal::v2::make_unexpected(peeked.error());
+                }
+                if (peeked.value().size < need) {
+                    break;
+                }
+                result = frame::decode(peeked.value(), view);
+            }
             if (result.status == frame::DecodeStatus::NeedMore) {
                 auto begun = beginPendingFrame(wire_in, peeked.value());
                 if (!begun.has_value()) {
@@ -707,11 +735,18 @@ lhal::v2::result_t<bool> MuxFrameDecoder::beginPendingFrame(Source& wire_in, Con
     return true;
 }
 
-lhal::v2::result_t<bool> MuxFrameDecoder::fillPendingFrame(Source& wire_in)
+lhal::v2::result_t<bool> MuxFrameDecoder::fillPendingFrame(Source& wire_in, bool may_wait)
 {
     updatePendingFrameNeed();
     while (_pending_len < _pending_need) {
-        auto peeked = wire_in.peek(_pending_need - _pending_len);
+        size_t want = _pending_need - _pending_len;
+        if (!may_wait) {
+            want = detail::SourceReadiness::readyBytes(wire_in, want);
+            if (want == 0) {
+                return false;
+            }
+        }
+        auto peeked = wire_in.peek(want);
         if (!peeked.has_value()) {
             return lhal::v2::make_unexpected(peeked.error());
         }
@@ -735,31 +770,27 @@ lhal::v2::result_t<bool> MuxFrameDecoder::fillPendingFrame(Source& wire_in)
     return true;
 }
 
-void MuxFrameDecoder::updatePendingFrameNeed()
+size_t MuxFrameDecoder::frameBytesNeeded(ConstDataSpan head)
 {
-    if (_pending_len == 0) {
-        _pending_need = 1;
-        return;
+    if (head.size == 0) {
+        return 1;
     }
-    const uint8_t len_byte = _pending_frame[0];
+    const uint8_t len_byte = head.data[0];
     if (len_byte == 0) {
-        _pending_need =
-            (_pending_len >= 2 && _pending_frame[1] == static_cast<uint8_t>(frame::Kind::Delimiter)) ? 2 : 1;
-        return;
-    }
-    if (_pending_len < frame::kPrefixSize) {
-        _pending_need = frame::kPrefixSize;
-        return;
+        return (head.size >= 2 && head.data[1] == static_cast<uint8_t>(frame::Kind::Delimiter)) ? 2 : 1;
     }
     // An oversize LEN is rejected by decode() from the header alone;
     // waiting for a full buffer first would stall every following frame
     // behind bytes that can never complete a valid frame.
-    if (len_byte > frame::kMaxLen) {
-        _pending_need = frame::kPrefixSize;
-        return;
+    if (head.size < frame::kPrefixSize || len_byte > frame::kMaxLen) {
+        return frame::kPrefixSize;
     }
-    const size_t need = frame::kPrefixSize + static_cast<size_t>(len_byte);
-    _pending_need     = need <= sizeof(_pending_frame) ? need : sizeof(_pending_frame);
+    return std::min(frame::kPrefixSize + static_cast<size_t>(len_byte), frame::kMaxFrameSize);
+}
+
+void MuxFrameDecoder::updatePendingFrameNeed()
+{
+    _pending_need = frameBytesNeeded({_pending_frame, _pending_len});
 }
 
 void MuxFrameDecoder::consumePendingFrame(size_t consumed)
@@ -798,10 +829,18 @@ bool MuxFrameDecoder::finishSplitDelimiter(uint8_t first)
 void MuxFrameDecoder::releaseAll()
 {
     clearPendingFrame();
-    _after_zero = false;
+    _after_zero        = false;
+    _held_stream_mask  = 0;
+    _held_block_active = false;
     for (uint8_t i = 0; i < kMaxStreams; ++i) {
         destroyStream(i);
     }
+}
+
+void MuxFrameDecoder::setHeldStreamMask(uint16_t mask, bool block_active)
+{
+    _held_stream_mask  = mask;
+    _held_block_active = block_active;
 }
 
 MuxFrameDecoder::~MuxFrameDecoder()
@@ -814,7 +853,16 @@ bool MuxFrameDecoder::deliverData(uint8_t stream_id, ConstDataSpan payload)
     if (stream_id >= kMaxStreams) {
         return true;
     }
+    if (_held_block_active && (_held_stream_mask & (uint16_t{1} << stream_id)) != 0) {
+        // The old destination survives until the queued Hello runs.
+        return false;
+    }
     if (!_streams[stream_id].active) {
+        if ((_held_stream_mask & (uint16_t{1} << stream_id)) != 0) {
+            // The request that creates this stream has not run yet. The
+            // frame is its payload, not stale Data: leave it on the wire.
+            return false;
+        }
         // A Data frame with nowhere to go: `active` is only set by
         // setSink()/createStream()/createBlockStream(), so this is the
         // normal case for a stream_id that was attached without a Sink
@@ -859,7 +907,10 @@ bool MuxFrameDecoder::deliverData(uint8_t stream_id, ConstDataSpan payload)
     // anything) was considered instead but rejected: a payload larger
     // than the ring's total capacity would then never be deliverable,
     // permanently stalling that stream.
-    size_t offset = s.partial_offset < payload.size ? s.partial_offset : 0;
+    // An offset at the end means a failing commit() had accepted the rest:
+    // the frame is delivered, so it is consumed rather than written again.
+    // Whoever owns the Sink has to keep that failure; no retry repeats it.
+    size_t offset = s.partial_offset <= payload.size ? s.partial_offset : 0;
     while (offset < payload.size) {
         auto rsv = dst->reserve(payload.size - offset);
         if (!rsv.has_value() || rsv.value().size == 0) {
@@ -896,7 +947,10 @@ bool MuxFrameDecoder::deliverBlockData(MuxFrameDecoder::Stream& s, ConstDataSpan
     if (_alloc == nullptr) {
         return false;
     }
-    return s.blocks.appendPayload(payload.data, payload.size);
+    if constexpr (kStreamBlocks < BlockSource::kMaxBlocks) {
+        if (s.blocks->blockCount() >= kStreamBlocks) return false;
+    }
+    return s.blocks->appendPayload(payload.data, payload.size);
 }
 
 }  // namespace lhal::v2::data

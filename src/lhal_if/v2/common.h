@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT
  *
- * Common frozen C-ABI definitions shared across all lhal_if/v2 headers.
+ * Common fixed C-ABI definitions shared across all lhal_if/v2 headers.
  *
  * Rules:
  * - Pure C11 / C++17 compatible, zero external dependencies.
- * - Byte-frozen for a given LHAL_IF_V2_COMMON_ABI_ID.
+ * - Byte-fixed for a given LHAL_IF_V2_COMMON_ABI_ID.
  * - Status codes are wire-compatible int8_t values matching HAL v2 error_t.
  *   Callers MUST treat any negative value (< 0) as failure, including codes
  *   not explicitly named in this header.

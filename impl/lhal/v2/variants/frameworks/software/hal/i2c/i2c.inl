@@ -824,11 +824,9 @@ public:
           _timing{timing},
           _synchronous_rx{synchronous_rx}
     {
-        const uint8_t n = desc.prefix_len <= i2c::TransferDesc::PREFIX_CAPACITY ? desc.prefix_len
-                                                                                : i2c::TransferDesc::PREFIX_CAPACITY;
-        if (n > 0) {
-            ::memcpy(_prefix, desc.prefix, n);
-            _header = data::ConstDataSpan{_prefix, n};
+        if (desc.prefix_len > 0) {
+            ::memcpy(_prefix, desc.prefix, desc.prefix_len);
+            _header = data::ConstDataSpan{_prefix, desc.prefix_len};
         }
     }
 

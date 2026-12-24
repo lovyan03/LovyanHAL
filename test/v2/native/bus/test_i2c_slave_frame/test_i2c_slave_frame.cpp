@@ -16,9 +16,9 @@ using namespace lhal::v2;
 using namespace lhal::v2::i2c;
 using error::error_t;
 
-#define ASSERT_OK(expression)                                                    \
-    do {                                                                         \
-        auto segment_result = (expression);                                      \
+#define ASSERT_OK(expression)                                                   \
+    do {                                                                        \
+        auto segment_result = (expression);                                     \
         ASSERT_TRUE(lhal_test_support::resultCompleted(segment_result))         \
             << error::toString(lhal_test_support::resultError(segment_result)); \
     } while (false)
@@ -53,6 +53,14 @@ TEST(I2cSlaveFrame, ReservationIsInvisibleUntilCommitAndZeroDetailIsValid)
     ASSERT_TRUE(empty.has_value());
     EXPECT_EQ(empty->first.size + empty->second.size, 0u);
     ASSERT_OK(queue.popSegments(0));
+
+    // More segments than are committed: both calls report the same code.
+    auto short_peek = queue.peekSegments(1);
+    ASSERT_FALSE(short_peek.has_value());
+    EXPECT_EQ(short_peek.error(), error_t::INVALID_STATE);
+    auto short_pop = queue.popSegments(1);
+    ASSERT_FALSE(short_pop.has_value());
+    EXPECT_EQ(short_pop.error(), error_t::INVALID_STATE);
 }
 
 TEST(I2cSlaveFrame, RepeatedStartSegmentsWrapAsTwoSpans)

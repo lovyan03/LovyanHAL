@@ -124,6 +124,79 @@ TEST(BusConsolePosix, InitRejectsNullStreamsWithoutBecomingUsable)
     EXPECT_EQ(written.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
+TEST(BusConsolePosix, WriteErrorReportsIoErrorAndDoesNotPoisonLaterWrites)
+{
+    ConsoleFiles files;
+    ASSERT_TRUE(files.open());
+
+    // Open a FILE* backed by a writable fd, then temporarily close its fd via
+    // dup2/close to force fwrite() to fail with ferror, then restore a valid fd
+    // and verify a subsequent write succeeds without lingering ferror.
+    int sink_pipe[2] = {-1, -1};
+    ASSERT_EQ(::pipe(sink_pipe), 0);
+    FILE* out = ::fdopen(sink_pipe[1], "w");
+    ASSERT_NE(out, nullptr);
+    ::setvbuf(out, nullptr, _IONBF, 0);
+
+    uart::Bus_console bus;
+    ASSERT_TRUE(bus.init(files.input, out).has_value());
+    uart::TxAccessor tx{bus, uart::AccessConfig{}};
+
+    // Close the underlying fd so fwrite() fails with EBADF (0 bytes, ferror set).
+    const int saved_fd = ::dup(sink_pipe[1]);
+    ASSERT_GE(saved_fd, 0);
+    ASSERT_EQ(::close(sink_pipe[1]), 0);
+
+    const uint8_t first = 0xAA;
+    auto failed         = tx.write(&first, 1);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ::lhal::v2::error::error_t::IO_ERROR);
+    EXPECT_EQ(::ferror(out), 0);
+
+    // Restore the fd and verify a subsequent write succeeds cleanly.
+    ASSERT_EQ(::dup2(saved_fd, sink_pipe[1]), sink_pipe[1]);
+    ::close(saved_fd);
+
+    const uint8_t second = 0x55;
+    auto ok              = tx.write(&second, 1);
+    ASSERT_TRUE(ok.has_value()) << ::lhal::v2::error::toString(ok.error());
+    EXPECT_EQ(ok.value(), 1u);
+
+    uint8_t received = 0;
+    ASSERT_EQ(::read(sink_pipe[0], &received, 1), 1);
+    EXPECT_EQ(received, second);
+
+    (void)bus.close();
+    ::fclose(out);
+    ::close(sink_pipe[0]);
+}
+
+TEST(BusConsolePosix, BufferedWriteLostAtFlushIsReported)
+{
+    ConsoleFiles files;
+    ASSERT_TRUE(files.open());
+    int sink_pipe[2] = {-1, -1};
+    ASSERT_EQ(::pipe(sink_pipe), 0);
+    FILE* out = ::fdopen(sink_pipe[1], "w");
+    ASSERT_NE(out, nullptr);
+    ::setvbuf(out, nullptr, _IOFBF, 256);
+
+    uart::Bus_console bus;
+    ASSERT_TRUE(bus.init(files.input, out).has_value());
+    uart::TxAccessor tx{bus, uart::AccessConfig{}};
+    ASSERT_EQ(::close(sink_pipe[1]), 0);
+
+    // fwrite() only fills the buffer here, so it succeeds; fflush() fails.
+    const uint8_t data[3] = {1, 2, 3};
+    auto lost             = tx.write(data, sizeof(data));
+    ASSERT_FALSE(lost.has_value());
+    EXPECT_EQ(lost.error(), ::lhal::v2::error::error_t::IO_ERROR);
+
+    (void)bus.close();
+    (void)::fclose(out);
+    ::close(sink_pipe[0]);
+}
+
 }  // namespace
 
 #endif

@@ -69,7 +69,7 @@ struct Harness {
     {
         lhal_hostharness::resetSpiSlave();
         lhal_hostharness::spiCsLevel = 1;
-        auto initialized              = bus.init(busConfig());
+        auto initialized             = bus.init(busConfig());
         if (!initialized.has_value()) {
             ADD_FAILURE() << error::toString(initialized.error());
         }
@@ -85,6 +85,19 @@ void expectBegin(Harness& harness, uint32_t timeout_ms = 1000)
 
 }  // namespace
 
+TEST(EspidfSpiSlaveLifecycle, BounceGrowsOnlyWhenRequired)
+{
+    const auto before = lhal_hostharness::alignedHeapAllocations;
+    Harness harness{byteConfig(4)};
+    EXPECT_EQ(lhal_hostharness::alignedHeapAllocations, before);
+    for (auto size : {4u, 129u, 17u}) {
+        auto cfg = harness.accessor.setConfig(byteConfig(size));
+        ASSERT_TRUE(cfg.has_value()) << error::toString(cfg.error());
+        expectBegin(harness);
+        EXPECT_EQ(lhal_hostharness::alignedHeapAllocations, before + (size == 4 ? 2u : 4u));
+        ASSERT_TRUE(harness.accessor.stopListening(bus::WaitFor::ms(100)).completed());
+    }
+}
 TEST(EspidfSpiSlaveLifecycle, PaddedDescriptorDoesNotExtendPublicFrame)
 {
     Harness harness{byteConfig(17)};
@@ -291,7 +304,7 @@ TEST(EspidfSpiSlaveLifecycle, BeginQueueTimeoutUsesAbortCleanupAndDetachesCaller
     // The public wait only controls acquisition. Time out the worker's first
     // queue operation to exercise startup abort without inventing an interval.
     lhal_hostharness::fakeSpiSlave().timeout_queue = true;
-    auto begun                                      = harness.accessor.startListening();
+    auto begun                                     = harness.accessor.startListening();
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), error::error_t::TIMEOUT_ERROR);
     EXPECT_FALSE(harness.accessor.isListening());
@@ -340,7 +353,7 @@ TEST(EspidfSpiSlaveLifecycle, DriverFreeFailureStillDetachesAndCloseRetryRecover
     EXPECT_EQ(first_close.error(), error::error_t::INVALID_STATE);
 
     lhal_hostharness::fakeSpiSlave().fail_free = false;
-    const auto started                          = std::chrono::steady_clock::now();
+    const auto started                         = std::chrono::steady_clock::now();
     EXPECT_TRUE(harness.bus.close().has_value());
     EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(1));
 }
@@ -387,6 +400,31 @@ TEST(EspidfSpiSlaveLifecycle, StopListeningPreservesCompletedTransactionAfterCsR
     ASSERT_TRUE(read_res.has_value());
     EXPECT_EQ(read_res.value(), rx.size());
     EXPECT_EQ(got, rx);
+}
+
+TEST(EspidfSpiSlaveLifecycle, ControllerIdTracksActiveHostAcrossInitAndClose)
+{
+    lhal::v2::spi::SpiSlaveBus_espidf bus;
+    EXPECT_EQ(bus.controllerId(), -1);
+
+    lhal::v2::spi::SlaveBusConfig cfg{};
+    cfg.pin_clk    = 12;
+    cfg.pin_mosi   = 11;
+    cfg.pin_miso   = 13;
+    cfg.pin_cs     = 10;
+    cfg.controller = -1;
+    auto init0     = bus.init(cfg);
+    ASSERT_TRUE(init0.has_value()) << lhal::v2::error::toString(init0.error());
+    EXPECT_EQ(bus.controllerId(), 0);
+    ASSERT_TRUE(bus.close().has_value());
+    EXPECT_EQ(bus.controllerId(), -1);
+
+    cfg.controller = 1;
+    auto init1     = bus.init(cfg);
+    ASSERT_TRUE(init1.has_value()) << lhal::v2::error::toString(init1.error());
+    EXPECT_EQ(bus.controllerId(), 1);
+    ASSERT_TRUE(bus.close().has_value());
+    EXPECT_EQ(bus.controllerId(), -1);
 }
 
 int main(int argc, char** argv)

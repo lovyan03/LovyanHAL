@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include <lhal/v2/hal/display/framebuffer.hpp>
 #include <lhal_if/v2/image/display.hpp>
+#include <lhal_if/v2/image/display_source.h>
 
 #include <array>
 #include <cstdint>
@@ -13,12 +14,140 @@ extern "C" {
 lhal_if_v2_status_t lhal_if_display_c11_probe(lhal_if_v2_display_handle_t h, uint16_t x, uint16_t y,
                                               uint32_t raw_color);
 int lhal_if_display_c11_equals_rgb565_be(lhal_if_v2_pixel_format_t other);
+lhal_if_v2_status_t lhal_if_display_source_c11_probe(lhal_if_v2_display_handle_t h, const lhal_if_v2_image_rect_t* rect,
+                                                     lhal_if_v2_pixel_format_t fmt);
 }
 
 using lhal::v2::display::FramebufferDisplay;
 using lhal_if::v2::DisplayHandle;
 using lhal_if::v2::ImageConstView;
 using lhal_if::v2::ImageView;
+
+TEST(FramebufferDisplayTest, RebindDropsPalette)
+{
+    FramebufferDisplay fb;
+    uint8_t px{};
+    uint32_t color{};
+    const auto fmt = lhal_if_v2_pixel_format_index8();
+    ASSERT_EQ(fb.begin(&px, 1, 1, fmt), LHAL_IF_V2_OK);
+    ASSERT_EQ(fb.attachPalette(&color, lhal_if_v2_pixel_format_rgba8888(), 1), LHAL_IF_V2_OK);
+    ASSERT_NE(fb.handle().extPalette(), nullptr);
+    ASSERT_EQ(fb.begin(&px, 1, 1, fmt), LHAL_IF_V2_OK);
+    EXPECT_EQ(fb.handle().extPalette(), nullptr);
+}
+
+TEST(FramebufferDisplayTest, OverlappingPackedRowsUseForwardPixelOrder)
+{
+    for (auto fmt : {lhal_if_v2_pixel_format_mono1_msb(), lhal_if_v2_pixel_format_gray2_msb(),
+                     lhal_if_v2_pixel_format_gray4_msb()}) {
+        const uint16_t unit = fmt->pixels_per_unit;
+        std::array<uint8_t, 4> pixels{0x39, 0x42, 0x87, 0x16};
+        const std::array<uint8_t, 4> expected{0x39, 0x39, 0x39, 0x39};
+        FramebufferDisplay fb;
+        ASSERT_EQ(fb.begin(pixels.data(), unit * 4, 1, fmt), LHAL_IF_V2_OK);
+        ImageConstView src(pixels.data(), fmt, unit * 3, 1);
+        ASSERT_EQ(fb.handle().writeRect(unit, 0, src), LHAL_IF_V2_OK);
+        EXPECT_EQ(pixels, expected);
+        pixels = {0x39, 0x42, 0x87, 0x16};
+        ImageView dst(pixels.data() + 1, fmt, unit * 3, 1);
+        ASSERT_EQ(fb.handle().readRect(0, 0, dst), LHAL_IF_V2_OK);
+        EXPECT_EQ(pixels, expected);
+    }
+}
+
+TEST(FramebufferDisplayTest, PackedRowsPreserveNeighbors)
+{
+    for (auto fmt : {lhal_if_v2_pixel_format_mono1_msb(), lhal_if_v2_pixel_format_mono1_lsb(),
+                     lhal_if_v2_pixel_format_gray2_msb(), lhal_if_v2_pixel_format_gray4_msb()}) {
+        const uint16_t unit  = fmt->pixels_per_unit;
+        const uint16_t width = unit * 4;
+        for (uint16_t inset = 0; inset <= 1; ++inset) {
+            const uint16_t x = unit + inset;
+            const uint16_t w = unit * 3 - 2 * inset;
+            std::array<uint8_t, 4> pixels{}, expected{}, out{};
+            const std::array<uint8_t, 4> src{0x31, 0x92, 0xAB, 0x7D};
+            FramebufferDisplay fb;
+            ASSERT_EQ(fb.begin(pixels.data(), width, 1, fmt), LHAL_IF_V2_OK);
+            auto h     = fb.handle();
+            auto model = [&](bool fill) {
+                for (unsigned i = x; i < x + w; ++i) {
+                    const unsigned shift =
+                        (fmt->bit_order == LHAL_IF_V2_BIT_ORDER_MSB_FIRST ? unit - 1 - i % unit : i % unit) *
+                        fmt->bits_per_pixel;
+                    const unsigned mask  = ((1u << fmt->bits_per_pixel) - 1u) << shift;
+                    const unsigned value = fill ? (1u << shift) : src[i / unit];
+                    expected[i / unit]   = static_cast<uint8_t>((expected[i / unit] & ~mask) | (value & mask));
+                }
+            };
+            ASSERT_EQ(h.fillRect({x, 0, w, 1}, 1), LHAL_IF_V2_OK);
+            model(true);
+            EXPECT_EQ(pixels, expected);
+            ImageConstView input(src.data(), fmt, width, 1);
+            ASSERT_EQ(h.writeRect(x, 0, input.subView(x, 0, w, 1)), LHAL_IF_V2_OK);
+            model(false);
+            EXPECT_EQ(pixels, expected);
+            ImageView output(out.data(), fmt, width, 1);
+            auto view = output.subView(x, 0, w, 1);
+            ASSERT_EQ(h.readRect(x, 0, view), LHAL_IF_V2_OK);
+            EXPECT_EQ(out, expected);
+        }
+    }
+}
+
+TEST(FillPixels, RepeatsThePixelAndNothingElse)
+{
+    const uint8_t pixel[4] = {0x12, 0x34, 0x56, 0x78};
+    for (size_t bpx = 1; bpx <= 4; ++bpx) {
+        for (size_t offset = 0; offset < 4; ++offset) {
+            for (size_t count = 0; count <= 70; ++count) {
+                uint8_t buf[4 + 70 * 4 + 1];
+                std::memset(buf, 0xEE, sizeof(buf));
+                lhal::v2::display::detail::fillPixels(buf + offset, pixel, bpx, count);
+                for (size_t i = 0; i < sizeof(buf); ++i) {
+                    const bool inside = i >= offset && i < offset + count * bpx;
+                    ASSERT_EQ(buf[i], inside ? pixel[(i - offset) % bpx] : 0xEE)
+                        << "bpx " << bpx << " offset " << offset << " count " << count << " byte " << i;
+                }
+            }
+        }
+    }
+}
+
+TEST(FillPixels, RowsKeepToTheirRectangle)
+{
+    const uint8_t pixel[4]   = {0x12, 0x34, 0x56, 0x78};
+    constexpr size_t kStride = 80;
+    for (size_t bpx = 1; bpx <= 4; ++bpx) {
+        for (size_t count : {size_t{1}, size_t{5}, size_t{16}, size_t{17}, size_t{19}}) {
+            uint8_t buf[kStride * 4];
+            std::memset(buf, 0xEE, sizeof(buf));
+            lhal::v2::display::detail::fillPixelRows(buf + kStride + 3, kStride, 2, pixel, bpx, count);
+            for (size_t i = 0; i < sizeof(buf); ++i) {
+                const size_t row = i / kStride, col = i % kStride;
+                const bool inside = (row == 1 || row == 2) && col >= 3 && col < 3 + count * bpx;
+                ASSERT_EQ(buf[i], inside ? pixel[(col - 3) % bpx] : 0xEE)
+                    << "bpx " << bpx << " count " << count << " byte " << i;
+            }
+        }
+    }
+}
+
+TEST(FillPixels, BottomUpRowsKeepToTheirRectangle)
+{
+    // A framebuffer stored bottom-up starts at its last row and steps back.
+    const uint8_t pixel[3]      = {0x12, 0x34, 0x56};
+    constexpr ptrdiff_t kStride = 80;
+    for (size_t count : {size_t{2}, size_t{17}}) {
+        uint8_t buf[kStride * 4];
+        std::memset(buf, 0xEE, sizeof(buf));
+        lhal::v2::display::detail::fillPixelRows(buf + 2 * kStride + 1, -kStride, 2, pixel, 3, count);
+        for (size_t i = 0; i < sizeof(buf); ++i) {
+            const size_t row = i / kStride, col = i % kStride;
+            const bool inside = (row == 1 || row == 2) && col >= 1 && col < 1 + count * 3;
+            ASSERT_EQ(buf[i], inside ? pixel[(col - 1) % 3] : 0xEE) << "count " << count << " byte " << i;
+        }
+    }
+}
 
 TEST(LhalIfDisplay, Rgb565BeFillWriteReadAndSubView)
 {
@@ -255,6 +384,225 @@ TEST(LhalIfDisplay, InvalidCustomFormatRejected)
     FramebufferDisplay fb;
     EXPECT_EQ(fb.begin(fb_mem.data(), 4u, 4u, &bad_fmt), LHAL_IF_V2_INVALID_ARGUMENT);
     EXPECT_FALSE(fb.handle().valid());
+}
+
+TEST(LhalIfDisplay, SourceExtensionFromPureC)
+{
+    const lhal_if_v2_image_rect_t rect = {0u, 0u, 2u, 3u};
+    std::array<uint8_t, 4 * 4> fb_mem{};
+    FramebufferDisplay fb;
+    ASSERT_EQ(fb.begin(fb_mem.data(), 4u, 4u, lhal_if_v2_pixel_format_gray8()), LHAL_IF_V2_OK);
+    // A provider without the extension answers NULL.
+    EXPECT_EQ(lhal_if_display_source_c11_probe(fb.handle(), &rect, lhal_if_v2_pixel_format_gray8()),
+              LHAL_IF_V2_UNSUPPORTED);
+
+    // A provider that pulls row by row through the C callback.
+    static std::array<uint8_t, 6> pulled;
+    pulled.fill(0u);
+    static const lhal_if_v2_display_ext_source_t ext = {
+        [](void*, uint64_t, const lhal_if_v2_image_rect_t* r, lhal_if_v2_pixel_format_t fmt,
+           const lhal_if_v2_display_pixel_reader_t* reader, uint32_t) -> lhal_if_v2_status_t {
+            const size_t row = lhal_if_v2_pixel_row_bytes(fmt, r->w);
+            for (size_t y = 0; y < r->h; ++y) {
+                const auto st = reader->read(reader->ctx, pulled.data() + y * row, row);
+                if (st != LHAL_IF_V2_OK) return st;
+            }
+            return LHAL_IF_V2_OK;
+        }};
+    lhal_if_v2_display_ops_t ops = *fb.handle().raw.ops;
+    ops.query_ext                = [](void*, uint64_t, uint32_t id) -> const void* {
+        return id == LHAL_IF_V2_DISPLAY_EXT_SOURCE ? &ext : nullptr;
+    };
+    const lhal_if_v2_display_handle_t h = {fb.handle().raw.ctx, &ops, fb.handle().raw.token};
+    EXPECT_EQ(lhal_if_display_source_c11_probe(h, &rect, lhal_if_v2_pixel_format_gray8()), LHAL_IF_V2_OK);
+    EXPECT_EQ(pulled, (std::array<uint8_t, 6>{1u, 2u, 3u, 4u, 5u, 6u}));
+}
+
+TEST(LhalIfDisplay, NullAccessOpsDisplayHandleAndGuardAreNoOps)
+{
+    uint8_t buf[4 * 4 * 2] = {};
+    FramebufferDisplay fb;
+    ASSERT_EQ(fb.begin(buf, 4u, 4u, lhal_if_v2_pixel_format_rgb565_be()), LHAL_IF_V2_OK);
+    auto h = fb.handle();
+    ASSERT_EQ(h.raw.ops->begin_access, nullptr);
+    ASSERT_EQ(h.raw.ops->end_access, nullptr);
+    EXPECT_FALSE(h.hasAccessScope());
+
+    // ABI layout: begin_access / end_access are appended immediately after query_ext.
+    static_assert(offsetof(lhal_if_v2_display_ops_t, begin_access) ==
+                      offsetof(lhal_if_v2_display_ops_t, query_ext) + sizeof(void*),
+                  "begin_access must immediately follow query_ext");
+    static_assert(offsetof(lhal_if_v2_display_ops_t, end_access) ==
+                      offsetof(lhal_if_v2_display_ops_t, begin_access) + sizeof(void*),
+                  "end_access must immediately follow begin_access");
+
+    EXPECT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
+    bool consumed = false;
+    EXPECT_EQ(h.endAccess(&consumed), LHAL_IF_V2_OK);
+    EXPECT_TRUE(consumed);
+    consumed = false;
+    EXPECT_EQ(h.endAccess(&consumed), LHAL_IF_V2_OK);
+    EXPECT_TRUE(consumed);
+
+    {
+        lhal_if::v2::DisplayAccessGuard guard{h};
+        EXPECT_TRUE(guard.ok());
+        EXPECT_TRUE(static_cast<bool>(guard));
+        EXPECT_EQ(guard.status(), LHAL_IF_V2_OK);
+        EXPECT_EQ(guard.finish(), LHAL_IF_V2_OK);
+    }
+
+    static_assert(!std::is_copy_constructible<lhal_if::v2::DisplayAccessGuard>::value,
+                  "DisplayAccessGuard must not be copy-constructible");
+    static_assert(!std::is_copy_assignable<lhal_if::v2::DisplayAccessGuard>::value,
+                  "DisplayAccessGuard must not be copy-assignable");
+    static_assert(!std::is_move_constructible<lhal_if::v2::DisplayAccessGuard>::value,
+                  "DisplayAccessGuard must not be move-constructible");
+    static_assert(!std::is_move_assignable<lhal_if::v2::DisplayAccessGuard>::value,
+                  "DisplayAccessGuard must not be move-assignable");
+
+    DisplayHandle invalid{};
+    EXPECT_FALSE(invalid.hasAccessScope());
+    EXPECT_EQ(invalid.beginAccess(), LHAL_IF_V2_CLOSED);
+    consumed = true;
+    EXPECT_EQ(invalid.endAccess(&consumed), LHAL_IF_V2_CLOSED);
+    EXPECT_FALSE(consumed);
+    {
+        lhal_if::v2::DisplayAccessGuard guard{invalid};
+        EXPECT_FALSE(guard.ok());
+        EXPECT_EQ(guard.status(), LHAL_IF_V2_CLOSED);
+        EXPECT_EQ(guard.finish(), LHAL_IF_V2_CLOSED);
+    }
+}
+
+TEST(LhalIfDisplay, HalfNullAccessOpsReturnUnsupportedWithoutCalling)
+{
+    uint8_t buf[4 * 4 * 2] = {};
+    FramebufferDisplay fb;
+    ASSERT_EQ(fb.begin(buf, 4u, 4u, lhal_if_v2_pixel_format_rgb565_be()), LHAL_IF_V2_OK);
+
+    static int calls = 0;
+    calls            = 0;
+    auto dummy_begin = [](void*, uint64_t) -> lhal_if_v2_status_t {
+        ++calls;
+        return LHAL_IF_V2_OK;
+    };
+    auto dummy_end = [](void*, uint64_t, uint8_t* out_consumed) -> lhal_if_v2_status_t {
+        ++calls;
+        if (out_consumed != nullptr) {
+            *out_consumed = 1u;
+        }
+        return LHAL_IF_V2_OK;
+    };
+
+    lhal_if_v2_display_ops_t begin_only = *fb.handle().raw.ops;
+    begin_only.begin_access             = dummy_begin;
+    begin_only.end_access               = nullptr;
+    DisplayHandle h_begin{lhal_if_v2_display_handle_t{fb.handle().raw.ctx, &begin_only, fb.handle().raw.token}};
+    EXPECT_FALSE(h_begin.hasAccessScope());
+    EXPECT_EQ(h_begin.beginAccess(), LHAL_IF_V2_UNSUPPORTED);
+    bool consumed = true;
+    EXPECT_EQ(h_begin.endAccess(&consumed), LHAL_IF_V2_UNSUPPORTED);
+    EXPECT_FALSE(consumed);
+    EXPECT_EQ(calls, 0);
+
+    lhal_if_v2_display_ops_t end_only = *fb.handle().raw.ops;
+    end_only.begin_access             = nullptr;
+    end_only.end_access               = dummy_end;
+    DisplayHandle h_end{lhal_if_v2_display_handle_t{fb.handle().raw.ctx, &end_only, fb.handle().raw.token}};
+    EXPECT_FALSE(h_end.hasAccessScope());
+    EXPECT_EQ(h_end.beginAccess(), LHAL_IF_V2_UNSUPPORTED);
+    consumed = true;
+    EXPECT_EQ(h_end.endAccess(&consumed), LHAL_IF_V2_UNSUPPORTED);
+    EXPECT_FALSE(consumed);
+    EXPECT_EQ(calls, 0);
+}
+
+TEST(LhalIfDisplay, DisplayAccessGuardFollowsConsumedOutputAndIsInactiveOnBeginFailure)
+{
+    uint8_t buf[4 * 4 * 2] = {};
+    FramebufferDisplay fb;
+    ASSERT_EQ(fb.begin(buf, 4u, 4u, lhal_if_v2_pixel_format_rgb565_be()), LHAL_IF_V2_OK);
+
+    struct Probe {
+        lhal_if_v2_status_t begin_rv = LHAL_IF_V2_OK;
+        lhal_if_v2_status_t end_rv   = LHAL_IF_V2_OK;
+        uint8_t end_consumed         = 1u;
+        int begin_calls              = 0;
+        int end_calls                = 0;
+    } probe{};
+
+    lhal_if_v2_display_ops_t ops = *fb.handle().raw.ops;
+    ops.begin_access             = [](void* ctx, uint64_t) -> lhal_if_v2_status_t {
+        auto* p = static_cast<Probe*>(ctx);
+        ++p->begin_calls;
+        return p->begin_rv;
+    };
+    ops.end_access = [](void* ctx, uint64_t, uint8_t* out_consumed) -> lhal_if_v2_status_t {
+        auto* p = static_cast<Probe*>(ctx);
+        ++p->end_calls;
+        if (out_consumed != nullptr) {
+            *out_consumed = p->end_consumed;
+        }
+        return p->end_rv;
+    };
+    DisplayHandle h{lhal_if_v2_display_handle_t{&probe, &ops, 1u}};
+    EXPECT_TRUE(h.hasAccessScope());
+
+    // Begin failure: guard stays inactive and neither finish() nor dtor calls end_access.
+    probe.begin_rv = LHAL_IF_V2_BUSY;
+    {
+        lhal_if::v2::DisplayAccessGuard guard{h};
+        EXPECT_FALSE(guard.ok());
+        EXPECT_EQ(guard.status(), LHAL_IF_V2_BUSY);
+        EXPECT_EQ(guard.finish(), LHAL_IF_V2_BUSY);
+    }
+    EXPECT_EQ(probe.begin_calls, 1);
+    EXPECT_EQ(probe.end_calls, 0);
+
+    // Unconsumed finish (e.g. BUSY from callback): guard retains ownership for retry.
+    probe.begin_rv     = LHAL_IF_V2_OK;
+    probe.end_rv       = LHAL_IF_V2_BUSY;
+    probe.end_consumed = 0u;
+    {
+        lhal_if::v2::DisplayAccessGuard guard{h};
+        ASSERT_TRUE(guard.ok());
+        EXPECT_EQ(guard.finish(), LHAL_IF_V2_BUSY);
+        EXPECT_EQ(probe.end_calls, 1);
+        probe.end_rv       = LHAL_IF_V2_OK;
+        probe.end_consumed = 1u;
+        EXPECT_EQ(guard.finish(), LHAL_IF_V2_OK);
+        EXPECT_EQ(probe.end_calls, 2);
+    }
+    // Already released on consumed finish(): dtor does not call end_access again.
+    EXPECT_EQ(probe.end_calls, 2);
+
+    // If finish() is unconsumed and caller does not retry, dtor retries end_access once.
+    probe.end_rv       = LHAL_IF_V2_BUSY;
+    probe.end_consumed = 0u;
+    {
+        lhal_if::v2::DisplayAccessGuard guard{h};
+        ASSERT_TRUE(guard.ok());
+        EXPECT_EQ(guard.finish(), LHAL_IF_V2_BUSY);
+        EXPECT_EQ(probe.end_calls, 3);
+        probe.end_rv       = LHAL_IF_V2_OK;
+        probe.end_consumed = 1u;
+    }
+    EXPECT_EQ(probe.end_calls, 4);
+
+    // Consumed finish returning an error (sticky or close error): guard releases
+    // ownership immediately, preserves the error on repeat finish(), and dtor does not retry.
+    probe.end_rv       = LHAL_IF_V2_IO_ERROR;
+    probe.end_consumed = 1u;
+    {
+        lhal_if::v2::DisplayAccessGuard guard{h};
+        ASSERT_TRUE(guard.ok());
+        EXPECT_EQ(guard.finish(), LHAL_IF_V2_IO_ERROR);
+        EXPECT_EQ(probe.end_calls, 5);
+        EXPECT_EQ(guard.finish(), LHAL_IF_V2_IO_ERROR);
+        EXPECT_EQ(probe.end_calls, 5);
+    }
+    EXPECT_EQ(probe.end_calls, 5);
 }
 
 int main(int argc, char** argv)

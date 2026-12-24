@@ -180,8 +180,6 @@ result_t<spi::MasterAccessor*> BytecodeRunner::startSpiStream(uint8_t bus_id, da
     const bool has_receipt = slot.has_pending_interval;
     auto interval          = detail::takeInterval(slot, bus::WaitForever{});
     if (!interval.has_value()) return lhal::v2::make_unexpected(interval.error());
-    if (has_receipt && !interval->forever() && interval->microseconds() == 0 && !slot.request_wait_immediate)
-        return lhal::v2::make_unexpected(error_t::TIMEOUT_ERROR);
     owned_access = !accessor->inAccess();
     if (owned_access) {
         auto begun = detail::beginSpiAccess(slot, *accessor, *interval, has_receipt, true, slot.request_wait_immediate);
@@ -294,8 +292,6 @@ result_t<i2c::MasterAccessor*> BytecodeRunner::startI2cStream(uint8_t bus_id, da
     const bool has_receipt = slot.has_pending_interval;
     auto interval          = detail::takeInterval(slot, bus::WaitForever{});
     if (!interval.has_value()) return lhal::v2::make_unexpected(interval.error());
-    if (has_receipt && !interval->forever() && interval->microseconds() == 0 && !slot.request_wait_immediate)
-        return lhal::v2::make_unexpected(error_t::TIMEOUT_ERROR);
     owned_access = !accessor->inAccess();
     if (owned_access) {
         auto begun = detail::beginBoundAccess(*accessor, *interval, has_receipt, slot.request_wait_immediate);
@@ -433,14 +429,18 @@ result_t<void> BytecodeRunner::uartReadContinuationChunk(uint8_t bus_id, data::D
 {
     _has_execution_outcome = false;
     auto* bus              = binding(types::bus_kind_t::UART, bus_id);
-    if (bus == nullptr || bus->main == nullptr) {
+    if (bus == nullptr) {
         return lhal::v2::make_unexpected(error_t::INVALID_STATE);
     }
-    auto* acc                           = static_cast<uart::Accessor*>(bus->main);
-    const auto saved_cfg                = acc->rx().getConfig();
+    // The combined and the RX-only registration both record the RX direction.
+    auto* rx = static_cast<uart::RxAccessor*>(bus->rx);
+    if (rx == nullptr) {
+        return lhal::v2::make_unexpected(error_t::UNSUPPORTED);
+    }
+    const auto saved_cfg                = rx->getConfig();
     auto continuation_cfg               = saved_cfg;
     continuation_cfg.first_byte_timeout = continuation_cfg.inter_byte_timeout;
-    auto configured                     = acc->rx().setConfig(continuation_cfg);
+    auto configured                     = rx->setConfig(continuation_cfg);
     if (!configured.has_value()) {
         return configured;
     }
@@ -448,7 +448,7 @@ result_t<void> BytecodeRunner::uartReadContinuationChunk(uint8_t bus_id, data::D
     size_t actual_tx_len = 0;
     auto transfer = streamTransferChunk(types::bus_kind_t::UART, bus_id, {}, {}, dst, actual_tx_len, actual_rx_len,
                                         continuation_wait, wait_immediate);
-    auto restored = acc->rx().setConfig(saved_cfg);
+    auto restored = rx->setConfig(saved_cfg);
     if (!transfer.has_value()) {
         return transfer;
     }

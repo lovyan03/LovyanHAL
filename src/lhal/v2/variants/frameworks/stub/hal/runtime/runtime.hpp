@@ -14,7 +14,7 @@
 #include "../../../../../hal/error.hpp"
 
 // This header is always compiled (the unconditional runtime fallback — see
-// hal/v2/runtime/runtime.hpp), including on bare-metal Arduino cores with no
+// lhal/v2/hal/runtime/runtime.hpp), including on bare-metal Arduino cores with no
 // RTOS (RP2040 / SAMD51: see _checker.hpp's variant allowlist), where
 // <thread> exists as a header but declares no std::this_thread /
 // std::thread (same condition M5Utility's compatibility_feature.cpp
@@ -24,7 +24,7 @@
 #include <new>
 #include <system_error>
 #include <thread>
-#include "../../../detail/thread_create_error.hpp"
+#include "../../../detail/std_thread_task.hpp"
 #else
 #define LHAL_STUB_RUNTIME_HAS_STD_THREAD_ 0
 // yield() below calls the portable Arduino ::yield() free function; this
@@ -76,17 +76,26 @@ inline void fakeReset(void)
 }
 
 /*!
-  @brief Opaque task identity for the single-task fake: a fixed non-null
-  address.
+  @brief Opaque task identity for the stub fake: a fixed non-null address
+  per task.
 
-  The stub models one logical task, so every caller shares this id
+  With host threads available, each std::thread gets its own id so
+  multi-threaded native tests exercise owner checks faithfully; without
+  them the stub models one logical task and every caller shares the id
   (consistent with the single-owner Mutex). Meaningful for same-value
   comparison only; never dereferenced.
  */
 inline void* currentTaskId(void)
 {
+#if LHAL_STUB_RUNTIME_HAS_STD_THREAD_ == 1
+    // One id per host thread: multi-threaded native tests must not all
+    // look like the same task to owner checks.
+    thread_local char id = 0;
+    return &id;
+#else
     static char id;
     return &id;
+#endif
 }
 
 /*!
@@ -198,69 +207,8 @@ public:
 };
 
 #if LHAL_STUB_RUNTIME_HAS_STD_THREAD_
-/*!
-  @brief std::thread-backed task satisfying the runtime::Task contract.
-
-  `name`, `stack_size`, `priority`, and `core` are accepted for API
-  parity with FreeRTOS targets and ignored by this backend.
- */
-class Task {
-public:
-    using entry_fn_t = void (*)(void*);
-
-    Task(void) = default;
-    ~Task(void)
-    {
-        join();
-    }
-    Task(const Task&)            = delete;
-    Task& operator=(const Task&) = delete;
-
-    ::lhal::v2::result_t<void> start(entry_fn_t fn, void* arg, const char* name = nullptr, size_t stack_size = 4096,
-                                     int priority = 1,
-                                     int core     = -1 /* types::TASK_CORE_ANY; placement ignored by this backend */)
-    {
-        (void)name;
-        (void)stack_size;
-        (void)priority;
-        (void)core;
-        if (fn == nullptr) {
-            return ::lhal::v2::make_unexpected(::lhal::v2::error::error_t::INVALID_ARGUMENT);
-        }
-        if (joinable()) {
-            return ::lhal::v2::make_unexpected(::lhal::v2::error::error_t::INVALID_STATE);
-        }
-#if !defined(__cpp_exceptions)
-        (void)arg;
-        return ::lhal::v2::make_unexpected(::lhal::v2::error::error_t::UNSUPPORTED);
-#else
-        try {
-            _thread = std::thread{fn, arg};
-        } catch (const std::bad_alloc&) {
-            return ::lhal::v2::make_unexpected(::lhal::v2::error::error_t::OUT_OF_RESOURCE);
-        } catch (const std::system_error& e) {
-            return ::lhal::v2::make_unexpected(
-                ::lhal::v2::variants::frameworks::detail::mapThreadCreateError(e.code()));
-        }
-#endif
-        return {};
-    }
-
-    void join(void)
-    {
-        if (_thread.joinable()) {
-            _thread.join();
-        }
-    }
-
-    bool joinable(void) const
-    {
-        return _thread.joinable();
-    }
-
-private:
-    std::thread _thread;
-};
+/*! @brief std::thread-backed task (shared with the posix runtime). */
+using Task = ::lhal::v2::variants::frameworks::detail::StdThreadTask;
 #else
 /*!
   @brief No-op task for targets with no threading facility (bare-metal

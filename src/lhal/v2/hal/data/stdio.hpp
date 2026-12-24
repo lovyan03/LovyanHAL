@@ -4,18 +4,19 @@
 
 #include "../data.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 
 #if defined(ESP_PLATFORM)
 #include <fcntl.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <unistd.h>
 #elif defined(_WIN32)
 // Windows: TODO if ever needed
 #else
 #include <fcntl.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
@@ -30,7 +31,7 @@ namespace lhal::v2::data {
 
   peek() attempts a non-blocking read to fill the internal buffer,
   returning whatever is available. A zero-length return means no data
-  yet (not end-of-stream). Uses select() on the underlying fd for
+  yet (not end-of-stream). Uses poll() on the underlying fd for
   non-blocking detection.
  */
 class StdioSource : public Source {
@@ -42,21 +43,55 @@ public:
     result_t<ConstDataSpan> peek(size_t max_len) override
     {
         compact();
+        if (_file == nullptr) {
+            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        if (max_len == 0) {
+            return ConstDataSpan{_buf, 0};
+        }
         if (_used < kCapacity) {
             int fd = fileno(_file);
-            if (fd >= 0 && readable(fd)) {
+            if (fd < 0) {
+                _read_error = true;
+                if (_used == 0) {
+                    return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+                }
+            }
+            const int readiness = fd >= 0 ? readable(fd) : 0;
+            if (readiness < 0) {
+                // poll() itself failed (e.g. EBADF): not "no data yet".
+                _read_error = true;
+                if (_used == 0) {
+                    return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+                }
+            } else if (readiness > 0) {
                 size_t room = kCapacity - _used;
                 size_t want = room < max_len ? room : max_len;
                 ssize_t n   = ::read(fd, _buf + _used, want);
                 if (n > 0) {
                     _used += static_cast<size_t>(n);
+                    _read_error = false;
                 } else if (n == 0) {
                     _eof = true;
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    // A failed read is not end-of-stream: record it and,
+                    // when nothing is buffered, surface it as an I/O error
+                    // instead of looking like "no data yet".
+                    _read_error = true;
+                    if (_used == 0) {
+                        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+                    }
                 }
             }
         }
         size_t avail = _used < max_len ? _used : max_len;
         return ConstDataSpan{_buf, avail};
+    }
+
+    /*! @brief Whether the last underlying read failed with an I/O error. */
+    bool readError() const
+    {
+        return _read_error;
     }
 
     /*!
@@ -90,17 +125,22 @@ public:
     }
 
 private:
-    static bool readable(int fd)
+    // 1 = readable, 0 = not readable yet, -1 = poll() itself failed.
+    // poll(2) has no FD_SETSIZE ceiling on the descriptor number.
+    static int readable(int fd)
     {
 #if !defined(_WIN32)
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(fd, &fds);
-        struct timeval tv = {0, 0};
-        return ::select(fd + 1, &fds, nullptr, nullptr, &tv) > 0;
+        struct pollfd pfd {};
+        pfd.fd      = fd;
+        pfd.events  = POLLIN;
+        const int r = ::poll(&pfd, 1, 0);
+        if (r < 0 && errno == EINTR) {
+            return 0;  // interrupted before any readiness was observed
+        }
+        return r;
 #else
         (void)fd;
-        return true;
+        return 1;
 #endif
     }
 
@@ -118,10 +158,11 @@ private:
 
     static constexpr size_t kCapacity = 512;
 
-    FILE* _file    = nullptr;
-    size_t _cursor = 0;
-    size_t _used   = 0;
-    bool _eof      = false;
+    FILE* _file      = nullptr;
+    size_t _cursor   = 0;
+    size_t _used     = 0;
+    bool _eof        = false;
+    bool _read_error = false;
     uint8_t _buf[kCapacity];
 };
 

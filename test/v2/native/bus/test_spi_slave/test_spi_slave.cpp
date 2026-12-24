@@ -13,12 +13,12 @@ namespace {
 
 using namespace lhal::v2;
 
-#define ASSERT_OK(expression)                                                   \
-    do {                                                                        \
-        auto result = (expression);                                             \
+#define ASSERT_OK(expression)                                                  \
+    do {                                                                       \
+        auto result = (expression);                                            \
         if (!lhal_test_support::resultCompleted(result)) {                     \
             FAIL() << error::toString(lhal_test_support::resultError(result)); \
-        }                                                                       \
+        }                                                                      \
     } while (false)
 
 class FakeSlaveBus : public spi::ISlaveBus {
@@ -512,6 +512,72 @@ TEST(SpiSlaveAccessor, ExplicitClearIsInactiveOnly)
     ASSERT_OK(fixture.accessor.startListening());
     EXPECT_EQ(fixture.accessor.clearTx().error(), error::error_t::INVALID_STATE);
     EXPECT_EQ(fixture.accessor.clearRx().error(), error::error_t::INVALID_STATE);
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
+}
+
+TEST(SpiSlaveAccessor, RxReservationBlocksSetConfigAndStartListening)
+{
+    FakeSlaveBus bus;
+    spi::SlaveAccessConfig config;
+    config.rx_mode = slave::QueueMode::Frame;
+    AccessorFixture<8, 8, 2, 2> fixture{bus, config};
+
+    auto reservation = fixture.accessor.backendRxQueue().frameSink().reserveFrame(2);
+    ASSERT_TRUE(reservation.has_value()) << error::toString(reservation.error());
+    EXPECT_EQ(fixture.accessor.setConfig(config).error(), error::error_t::INVALID_STATE);
+    EXPECT_EQ(fixture.accessor.startListening().error(), error::error_t::INVALID_STATE);
+
+    ASSERT_OK(fixture.accessor.backendRxQueue().cancelReservation());
+    ASSERT_OK(fixture.accessor.startListening());
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
+}
+
+TEST(SpiSlaveAccessor, CompletedRxFrameRaisesFrameCompletedEvent)
+{
+    FakeSlaveBus bus;
+    AccessorFixture<8, 8, 0, 2> fixture{bus};
+    EventObservation observation;
+    ASSERT_OK(fixture.accessor.setEventCallback(&observeEvent, &observation));
+    ASSERT_OK(fixture.accessor.startListening());
+    const uint8_t request[] = {1, 2, 3};
+    ASSERT_OK(bus.simulateFrame({request, sizeof(request)}));
+    ASSERT_OK(fixture.accessor.dispatchEvents());
+    ASSERT_EQ(observation.calls, 1u);
+    EXPECT_TRUE(slave::any(observation.last.events & slave::SlaveEvent::FrameCompleted));
+
+    // The frame is still unconsumed: acknowledging must re-notify the
+    // level (FrameCompleted is a level event, not a one-shot edge).
+    ASSERT_OK(fixture.accessor.acknowledgeEvents(observation.last.events));
+    ASSERT_OK(fixture.accessor.dispatchEvents());
+    ASSERT_EQ(observation.calls, 2u);
+    EXPECT_TRUE(slave::any(observation.last.events & slave::SlaveEvent::FrameCompleted));
+
+    // Once consumed, the same acknowledge cycle must not raise
+    // FrameCompleted again (other level events such as TxSpace may
+    // legitimately re-notify in the same dispatch).
+    ASSERT_OK(fixture.accessor.rxFrames().popFrame());
+    ASSERT_OK(fixture.accessor.acknowledgeEvents(observation.last.events));
+    ASSERT_OK(fixture.accessor.dispatchEvents());
+    EXPECT_TRUE(observation.calls == 2u || !slave::any(observation.last.events & slave::SlaveEvent::FrameCompleted));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
+}
+
+TEST(SpiSlaveAccessor, RxReservationLeakedDuringListeningIsRecoveredAtStop)
+{
+    FakeSlaveBus bus;
+    AccessorFixture<8, 8, 2, 2> fixture{bus};
+    ASSERT_OK(fixture.accessor.startListening());
+
+    auto leaked = fixture.accessor.backendRxQueue().frameSink().reserveFrame(2);
+    ASSERT_TRUE(leaked.has_value()) << error::toString(leaked.error());
+    auto ended = fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
+    EXPECT_EQ(ended.operation(), error::error_t::INVALID_STATE);
+    EXPECT_EQ(ended.ending(), bus::EndState::Released);
+    EXPECT_FALSE(fixture.accessor.isListening());
+    EXPECT_FALSE(fixture.accessor.backendRxQueue().hasReservation());
+
+    // The recovered queue lets listening start again cleanly.
+    ASSERT_OK(fixture.accessor.startListening());
     ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 

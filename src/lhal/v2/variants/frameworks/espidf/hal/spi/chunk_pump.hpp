@@ -39,16 +39,6 @@ struct DataChunk {
     bool awaiting_buffers = false;
 };
 
-inline bool chunkUsesBothBuffers(const DataChunk& chunk)
-{
-    return chunk.tx > 0 && chunk.rx > 0;
-}
-
-inline int rxBufferIndexForChunk(const DataChunk& chunk, int tx_idx)
-{
-    return chunkUsesBothBuffers(chunk) ? (tx_idx ^ 1) : tx_idx;
-}
-
 inline bool canPrepareNextWhileInFlight(const DataChunk& front)
 {
     // An RX chunk owns a retained Sink lend until completion. Calling

@@ -136,7 +136,7 @@ static void initBuses()
     // INVALID_STATE; use env:RemoteServer_esp32_host_i2c when the host should
     // own the I2C bus instead (e.g. RemoteI2S amplifier init on Core2).
     lhal::v2::i2c::BusConfig i2c_cfg = lhal::v2::i2c::BusConfig{}.setPinScl(PIN_I2C_SCL).setPinSda(PIN_I2C_SDA);
-    auto i2c_init_r               = i2c_bus.init(i2c_cfg);
+    auto i2c_init_r                  = i2c_bus.init(i2c_cfg);
     ESP_LOGI("MUX", "I2C init scl=%d sda=%d: %s", PIN_I2C_SCL, PIN_I2C_SDA, i2c_init_r.has_value() ? "OK" : "FAIL");
 
     if (i2c_init_r.has_value()) {
@@ -254,15 +254,42 @@ static lhal::v2::remote::RemoteServerAdapter* g_adapter = nullptr;
 #if LHAL_EXAMPLE_REMOTE_TRANSPORT_USB_JTAG
 #include <driver/usb_serial_jtag.h>
 
+#include <cstring>
+
 static struct JtagReader : public lhal::v2::data::StreamReader {
+    // The JTAG driver has no arrived-byte count, so readableBytes()
+    // fills this cache without waiting and reports its size; without
+    // it the count stays zero and reception crawls one frame at a time.
+    uint8_t cache[512];
+    size_t head  = 0;
+    size_t count = 0;
+
     lhal::v2::result_t<size_t> read(lhal::v2::data::DataSpan dst) override
     {
-        int n = usb_serial_jtag_read_bytes(dst.data, dst.size, pdMS_TO_TICKS(2));
-        return static_cast<size_t>(n > 0 ? n : 0);
+        if (dst.data == nullptr || dst.size == 0) {
+            return static_cast<size_t>(0);
+        }
+        if (count == 0) {
+            int n = usb_serial_jtag_read_bytes(dst.data, dst.size, pdMS_TO_TICKS(2));
+            return static_cast<size_t>(n > 0 ? n : 0);
+        }
+        const size_t n = dst.size < count ? dst.size : count;
+        ::memcpy(dst.data, cache + head, n);
+        head += n;
+        count -= n;
+        if (count == 0) {
+            head = 0;
+        }
+        return n;
     }
     lhal::v2::result_t<size_t> readableBytes() override
     {
-        return static_cast<size_t>(0);
+        if (count == 0) {
+            head  = 0;
+            int n = usb_serial_jtag_read_bytes(cache, sizeof(cache), 0);
+            count = static_cast<size_t>(n > 0 ? n : 0);
+        }
+        return count;
     }
 } g_jtag_reader;
 
@@ -291,7 +318,8 @@ extern "C" void app_main(void)
     (void)usb_serial_jtag_driver_install(&jtag_cfg);
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    static lhal::v2::data::StreamSource wire_src{g_jtag_reader, lhal::v2::data::DataSpan{rx_scratch, sizeof(rx_scratch)}};
+    static lhal::v2::data::StreamSource wire_src{g_jtag_reader,
+                                                 lhal::v2::data::DataSpan{rx_scratch, sizeof(rx_scratch)}};
     static lhal::v2::data::StreamSink wire_snk{g_jtag_writer, lhal::v2::data::DataSpan{tx_scratch, sizeof(tx_scratch)}};
 #else
     auto bus_cfg = lhal::v2::uart::BusConfig{}

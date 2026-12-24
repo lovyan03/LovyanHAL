@@ -402,6 +402,40 @@ TEST(RemoteServerWorkerPool, DoneCapacityAllowsWireDrainAndRetryFront)
     pool.stop();
 }
 
+TEST(RemoteServerWorkerPool, EnqueueRejectsOversizePayloadAndClampsOrderKey)
+{
+    remote::RemoteServerWorkerPool pool;
+    std::atomic<uint32_t> executed_order_key{UINT32_MAX};
+    auto execute = [](void* raw, uint8_t, const remote::RemoteServerWorkerPool::WorkItem& work,
+                      remote::RemoteServerWorkerPool::DoneItem& done) {
+        static_cast<std::atomic<uint32_t>*>(raw)->store(work.order_key, std::memory_order_release);
+        done.wants_response = work.wants_response;
+        done.status         = error::error_t::OK;
+    };
+    ASSERT_TRUE(pool.start(1, execute, &executed_order_key).has_value());
+
+    remote::RemoteServerWorkerPool::WorkItem item{};
+    item.epoch          = pool.epoch();
+    item.wants_response = true;
+
+    item.payload_len = sizeof(item.payload) + 1;
+    auto oversize    = pool.enqueue(item);
+    ASSERT_FALSE(oversize.has_value());
+    EXPECT_EQ(oversize.error(), error::error_t::INVALID_ARGUMENT);
+
+    // An order_key above 32 is clamped to unordered (0), never shifted.
+    item.payload_len = 0;
+    item.order_key   = 100;
+    item.seq         = 42;
+    ASSERT_TRUE(pool.enqueue(item).has_value());
+    for (int i = 0; i < 1000 && pool.outstandingWorkCount() != 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(pool.outstandingWorkCount(), 0u);
+    EXPECT_EQ(executed_order_key.load(std::memory_order_acquire), 0u);
+    pool.stop();
+}
+
 TEST(MuxRemote, FullDoneQueueRejectsWorkWithoutBlockingWireRelease)
 {
     struct CountingI2cBus : public i2c::IBus {
@@ -978,8 +1012,10 @@ struct LostPongPeer {
     remote::RemoteServerHandler handler{};
     std::atomic<size_t> requests{0};
     uint8_t request_seqs[2]{};
-    size_t pings           = 0;
-    uint8_t first_ping_seq = 0;
+    size_t pings             = 0;
+    uint8_t first_ping_seq   = 0;
+    size_t polls_after_stale = 0;
+    bool answered            = false;
 
     static result_t<void> onFrame(void* ctx, frame::Kind kind, uint8_t seq, data::ConstDataSpan payload,
                                   data::MuxFrameEncoder& enc, data::MuxFrameDecoder& dec)
@@ -998,13 +1034,23 @@ struct LostPongPeer {
             } else if (peer.pings == 2) {
                 // An empty snapshot with the old seq must not cancel either request.
                 return enc.writeFrame(frame::Kind::Pong, peer.first_ping_seq, {});
-            } else if (peer.requests == 2) {
-                auto sent = enc.writeFrame(frame::Kind::Response, peer.request_seqs[0], {});
-                if (!sent.has_value()) return sent;
-                return enc.writeFrame(frame::Kind::Response, peer.request_seqs[1], {});
             }
         }
         return {};
+    }
+
+    // Answers a few polls after the stale Pong: the session judges a Pong at
+    // the end of the pass that read it, so a Response in the same pass would
+    // hide a wrong cancellation. Waiting for a third Ping is no option, since
+    // the silence limit tolerates one lost Pong and expires right then.
+    static result_t<void> onPoll(void* ctx, data::MuxFrameEncoder& enc)
+    {
+        auto& peer = *static_cast<LostPongPeer*>(ctx);
+        if (peer.answered || peer.pings < 2 || peer.requests != 2 || ++peer.polls_after_stale < 4) return {};
+        peer.answered = true;
+        auto sent     = enc.writeFrame(frame::Kind::Response, peer.request_seqs[0], {});
+        if (!sent.has_value()) return sent;
+        return enc.writeFrame(frame::Kind::Response, peer.request_seqs[1], {});
     }
 };
 
@@ -1113,8 +1159,9 @@ TEST(MuxRemote, ConcurrentLivenessRetriesLostPingAndIgnoresLateOldPong)
     peer.handler.max_inflight       = 2;
     attachRealServer(session, adapter, peer.handler, server);
     adapter.setHandler(&LostPongPeer::onFrame, &peer);
+    adapter.setPollHandler(&LostPongPeer::onPoll, &peer);
     remote::RemoteSession::Config config{};
-    config.response_timeout_ms = 160;
+    config.response_timeout_ms = 400;
     session.setConfig(config);
     ASSERT_TRUE(session.hello().has_value());
 
@@ -1145,7 +1192,7 @@ TEST(MuxRemote, ConcurrentLivenessRetriesLostPingAndIgnoresLateOldPong)
 
     ASSERT_TRUE(first_result.has_value()) << "err=" << error::toString(first_result.error());
     ASSERT_TRUE(other_result.has_value()) << "err=" << error::toString(other_result.error());
-    EXPECT_GE(peer.pings, 3u);
+    EXPECT_EQ(peer.pings, 2u);
 }
 
 TEST(MuxRemote, Stage2ConcurrentMultiBusParallelExecution)
@@ -2032,6 +2079,168 @@ inline void waitForCompleted(const std::atomic<size_t>& completed, size_t want)
     ASSERT_GE(completed.load(std::memory_order_acquire), want);
 }
 
+TEST(MuxRemote, CreditUsesPenultimateSlotAndRetriesWhenBlocked)
+{
+    for (size_t free = 0; free <= 2; ++free) {
+        SCOPED_TRACE(free);
+        SessionPair pair;
+        // Keep the advertised value constant as the output queue drains.
+        mem::Allocator independent;
+        data::MuxFrameDecoder receiver{independent};
+        remote::detail::CreditNotifier notifier;
+        MuxFrameCapture capture;
+        pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
+        const size_t used = data::BlockSource::kMaxBlocks - free;
+        for (size_t i = 0; i < used; ++i) {
+            auto queued = pair.enc_b.writeDelimiter();
+            ASSERT_TRUE(queued.has_value()) << error::toString(queued.error());
+        }
+        notifier.pump(pair.enc_b, receiver);
+        EXPECT_EQ(pair.enc_b.output().blockCount(), used + (free == 2 ? 1u : 0u));
+        pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+        EXPECT_EQ(capture.frames.size(), free == 2 ? 1u : 0u);
+        notifier.pump(pair.enc_b, receiver);
+        notifier.pump(pair.enc_b, receiver);
+        pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+        ASSERT_EQ(capture.frames.size(), 1u);
+        EXPECT_EQ(capture.frames.front().kind, frame::Kind::Credit);
+    }
+}
+
+TEST(MuxRemote, BlockedStreamReplyDoesNotWaitForWorker)
+{
+    SessionPair pair;
+    MuxFrameCapture capture;
+    pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
+    GatedFirstI2cBus device;
+    i2c::MasterAccessConfig cfg{};
+    cfg.address = 0x48;
+    cfg.freq    = 100000;
+    i2c::MasterAccessor accessor{device, cfg};
+    EchoUARTBus uart_device;
+    uart_device.rx_queue = {0x53};
+    uart::AccessConfig uart_cfg{};
+    uart_cfg.baud_rate          = 921600;
+    uart_cfg.first_byte_timeout = bus::WaitFor::ms(100);
+    uart::Accessor uart_accessor{uart_device, uart_cfg};
+    uint8_t scratch[remote::kMaxScriptSize];
+    remote::Server server{{scratch, sizeof(scratch)}};
+    auto registered = server.registerI2C(0, accessor);
+    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
+    registered = server.registerUART(0, uart_accessor);
+    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
+    remote::RemoteServerHandler handler{};
+    handler.server = &server;
+    auto started   = handler.startWorkers(1, 2);
+    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
+    ReleaseGateOnExit release{device.release_first};
+
+    uint8_t buf[remote::kMaxScriptSize];
+    data::MemorySink script{buf, sizeof(buf)};
+    bytecode::BytecodeEncoder encoder{script};
+    auto encoded = encoder.streamTransfer(types::bus_kind_t::UART, 0, 2, 0, 1, {});
+    if (encoded.has_value()) encoded = encoder.end();
+    ASSERT_TRUE(encoded.has_value()) << error::toString(encoded.error());
+    auto sent = handleScript(handler, 7, {buf, script.written()}, pair.enc_b, pair.dec_b);
+    ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
+    for (size_t i = 3; i < data::BlockSource::kMaxBlocks; ++i) {
+        auto queued = pair.enc_b.writeDelimiter();
+        ASSERT_TRUE(queued.has_value()) << error::toString(queued.error());
+    }
+    auto polled = remote::RemoteServerHandler::poll(&handler, pair.enc_b);
+    ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+    ASSERT_EQ(uart_device.read_calls, 1u);
+    ASSERT_TRUE(server.hasPendingStreams());
+
+    const auto work = makeI2cTxScript(0);
+    sent            = handleScript(handler, 0x83, {work.data(), work.size()}, pair.enc_b, pair.dec_b);
+    ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!device.first_started.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    ASSERT_TRUE(device.first_started.load());
+
+    // Hold the worker inside the bus until all three polls return. The
+    // deadline only breaks a deadlock if poll regresses to taking the lock.
+    std::atomic<bool> finished{false};
+    std::thread polling{[&] {
+        for (size_t free : {2u, 1u, 0u}) {
+            if (free != 2) {
+                auto queued = pair.enc_b.writeDelimiter();
+                EXPECT_TRUE(queued.has_value()) << error::toString(queued.error());
+            }
+            auto r = remote::RemoteServerHandler::poll(&handler, pair.enc_b);
+            EXPECT_TRUE(r.has_value()) << error::toString(r.error());
+            EXPECT_EQ(pair.enc_b.output().blockCount(), data::BlockSource::kMaxBlocks - free);
+            EXPECT_TRUE(server.hasPendingStreams());
+        }
+        finished.store(true);
+    }};
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!finished.load() && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+    EXPECT_TRUE(finished.load());
+    device.release_first.store(true);
+    polling.join();
+    waitForCompleted(device.completed, 1);
+    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+    polled = remote::RemoteServerHandler::poll(&handler, pair.enc_b);
+    ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+    EXPECT_FALSE(server.hasPendingStreams());
+    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+    ASSERT_EQ(capture.frames.size(), 1u);
+    EXPECT_NE(findFrame(capture, frame::Kind::Response, 7), nullptr);
+}
+
+TEST(MuxRemote, WorkerCompletionLeavesTwoControlSlots)
+{
+    SessionPair pair;
+    MuxFrameCapture capture;
+    pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
+    GatedFirstI2cBus device;
+    device.release_first.store(true);
+    i2c::MasterAccessConfig cfg{};
+    cfg.address = 0x48;
+    cfg.freq    = 100000;
+    i2c::MasterAccessor accessor{device, cfg};
+    uint8_t scratch[remote::kMaxScriptSize];
+    remote::Server server{{scratch, sizeof(scratch)}};
+    auto registered = server.registerI2C(0, accessor);
+    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
+    remote::RemoteServerHandler handler{};
+    handler.server = &server;
+    auto started   = handler.startWorkers(1, 3);
+    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
+    const auto script = makeI2cTxScript(0);
+    // The single worker must publish both completions before running the third request.
+    for (uint8_t seq : {uint8_t{1}, uint8_t{2}, uint8_t{0x83}}) {
+        auto sent = handleScript(handler, seq, {script.data(), script.size()}, pair.enc_b, pair.dec_b);
+        ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
+    }
+    waitForCompleted(device.completed, 3);
+    for (size_t i = 3; i < data::BlockSource::kMaxBlocks; ++i) {
+        auto queued = pair.enc_b.writeDelimiter();
+        ASSERT_TRUE(queued.has_value()) << error::toString(queued.error());
+    }
+    for (int i = 0; i < 3; ++i) {
+        auto polled = remote::RemoteServerHandler::poll(&handler, pair.enc_b);
+        ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+        EXPECT_EQ(pair.enc_b.output().blockCount(), data::BlockSource::kMaxBlocks - 2);
+        uint8_t seqs[2]{};
+        ASSERT_EQ(handler.encodeActiveSeqs(seqs, 2), 1u);
+        EXPECT_EQ(seqs[0], 2);
+    }
+    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+    ASSERT_EQ(capture.frames.size(), 1u);
+    EXPECT_NE(findFrame(capture, frame::Kind::Response, 1), nullptr);
+    auto resumed = remote::RemoteServerHandler::poll(&handler, pair.enc_b);
+    ASSERT_TRUE(resumed.has_value()) << error::toString(resumed.error());
+    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+    ASSERT_EQ(capture.frames.size(), 2u);
+    EXPECT_NE(findFrame(capture, frame::Kind::Response, 2), nullptr);
+    uint8_t seq;
+    EXPECT_EQ(handler.encodeActiveSeqs(&seq, 1), 0u);
+    handler.stopWorkers();
+}
+
 TEST(MuxRemote, HelloDeferredResetKeepsNewSessionWorkerResponse)
 {
     SessionPair pair;
@@ -2444,6 +2653,61 @@ TEST(MuxRemote, ServiceDrainsFullOutputBeforePolling)
     EXPECT_GT(probe.wrote, 0u);
 }
 
+// An encoder with one output block free but no frame memory behind it,
+// so its next writeFrame() fails. A queue with no free block no longer
+// reaches the write at all (the request is held until a block frees up),
+// and the default allocator never runs dry on a host: it falls back to
+// the heap. This one has a pool and nothing else.
+struct ExhaustedFrameMemory {
+    mem::Allocator alloc{mem::FallbackOps{[](size_t, mem::usage_t) -> void* { return nullptr; }, [](void*) {}}};
+    data::MuxFrameEncoder enc{alloc};
+    std::vector<void*> held;
+
+    explicit ExhaustedFrameMemory(bool exhaust_now = true)
+    {
+        if (exhaust_now) {
+            fillTo(data::BlockSource::kMaxBlocks - 1);
+            holdRemainingMemory();
+        }
+    }
+
+    void fillTo(size_t blocks)
+    {
+        std::array<uint8_t, frame::kMaxPayload> payload{};
+        while (enc.output().blockCount() < blocks) {
+            auto written = enc.writeFrame(frame::Kind::Response, 3, {payload.data(), payload.size()});
+            if (!written.has_value()) {
+                ADD_FAILURE() << "filler: " << error::toString(written.error());
+                break;
+            }
+        }
+    }
+
+    // Call with one output block free: the next writeFrame() then fails
+    // for lack of memory, not for lack of a block.
+    void holdRemainingMemory()
+    {
+        for (size_t i = 0; i < 4 * mem::Allocator::tempBlockCount(); ++i) {
+            void* block = alloc.allocate(frame::kMaxFrameSize, mem::usage_t::Temp);
+            if (block == nullptr) break;
+            held.push_back(block);
+        }
+        EXPECT_EQ(enc.output().blockCount(), data::BlockSource::kMaxBlocks - 1);
+        EXPECT_FALSE(enc.writeFrame(frame::Kind::Ping, 0, {}).has_value()) << "frame memory is not exhausted";
+    }
+
+    void release()
+    {
+        for (void* block : held) alloc.deallocate(block);
+        held.clear();
+    }
+
+    ~ExhaustedFrameMemory()
+    {
+        release();
+    }
+};
+
 // A synchronous response that cannot be written must still retire its
 // active seq: keeping it registered would make every later Pong vouch
 // for a request whose response will never arrive, so the host waits
@@ -2464,30 +2728,26 @@ TEST(MuxRemote, FailedSyncResponseUnregistersActiveSeq)
     remote::RemoteServerHandler handler{};
     handler.server = &server;
 
-    // Fill the encoder so the synchronous Response cannot be written.
-    std::array<uint8_t, frame::kMaxPayload> payload{};
-    for (;;) {
-        auto written = pair.enc_b.writeFrame(frame::Kind::Response, 3, {payload.data(), payload.size()});
-        if (!written.has_value()) {
-            break;
-        }
-    }
+    // Exhaust frame memory so the synchronous Response cannot be written.
+    ExhaustedFrameMemory exhausted;
     const auto script = makeI2cTxScript(0);
-    auto handled      = handleScript(handler, 1, {script.data(), script.size()}, pair.enc_b, pair.dec_b);
+    auto handled      = handleScript(handler, 1, {script.data(), script.size()}, exhausted.enc, pair.dec_b);
     ASSERT_FALSE(handled.has_value());
+    EXPECT_EQ(handler.pendingIncomingCount(), 0u);
+    exhausted.release();
 
     // Only the filler frames are on the wire; drain them (the wire FIFO
     // is smaller than the filled output, so pump until empty), then
     // Ping: the Pong must not list seq 1.
-    for (int i = 0; i < 100 && pair.enc_b.output().blockCount() != 0; ++i) {
-        pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+    for (int i = 0; i < 100 && exhausted.enc.output().blockCount() != 0; ++i) {
+        pumpEncoderToDecoder(exhausted.enc, pair.wire_ba, pair.dec_a);
     }
     capture.frames.clear();
-    ASSERT_TRUE(
-        remote::RemoteServerHandler::handler(&handler, frame::Kind::Ping, 7, {}, pair.enc_b, pair.dec_b).has_value());
+    ASSERT_TRUE(remote::RemoteServerHandler::handler(&handler, frame::Kind::Ping, 7, {}, exhausted.enc, pair.dec_b)
+                    .has_value());
     const CapturedMuxFrame* pong = nullptr;
     for (int i = 0; i < 100 && pong == nullptr; ++i) {
-        pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+        pumpEncoderToDecoder(exhausted.enc, pair.wire_ba, pair.dec_a);
         pong = findFrame(capture, frame::Kind::Pong, 7);
     }
     ASSERT_NE(pong, nullptr);
@@ -2600,6 +2860,52 @@ TEST(MuxRemote, PollSessionSkipsWhileConcurrentLeaseHeld)
         FAIL() << "pollSession blocked behind a held ConcurrentLease";
     }
     poller.join();
+}
+
+TEST(MuxRemote, KeepaliveReportsClosedAfterHandleCloseDespiteInterval)
+{
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    remote::RemoteBackend backend{session};
+    struct KeepaliveState : remote::RemoteConnectionState {
+        remote::RemoteSession& sess;
+        remote::RemoteBackend& be;
+        remote::Capabilities caps{};
+        KeepaliveState(remote::RemoteSession& s, remote::RemoteBackend& b) : sess{s}, be{b}
+        {
+        }
+        remote::RemoteSession& session() override
+        {
+            return sess;
+        }
+        std::shared_ptr<remote::RemoteSessionHandle> sessionHandle() override
+        {
+            return sess.sharedHandle();
+        }
+        remote::RemoteBackend& backend() override
+        {
+            return be;
+        }
+        const remote::Capabilities& capabilities() const override
+        {
+            return caps;
+        }
+    } state{session, backend};
+
+    remote::PumpConfig cfg{};
+    cfg.keepalive             = true;
+    cfg.keepalive_interval_ms = 60000;
+    // The first call records the keepalive timestamp under the lease;
+    // its ping result itself is not what this test exercises.
+    (void)state.keepalive(cfg);
+
+    ASSERT_TRUE(session.sharedHandle()->close().has_value());
+
+    // The interval has not expired, but a closed session must surface
+    // CLOSED instead of being hidden by the interval early-out.
+    auto second = state.keepalive(cfg);
+    ASSERT_FALSE(second.has_value());
+    EXPECT_EQ(second.error(), error::error_t::CLOSED);
 }
 
 TEST(MuxRemote, SessionLeaseSelfReentryFailsWithoutWaitingForTimeout)
@@ -2985,38 +3291,154 @@ TEST(MuxRemote, FailedWriteErrorAlsoUnregistersActiveSeq)
     SessionPair pair;
     MuxFrameCapture capture;
     pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-    remote::RemoteServerHandler handler{};
-    handler.server = &server;
-
-    std::array<uint8_t, frame::kMaxPayload> payload{};
-    for (;;) {
-        auto written = pair.enc_b.writeFrame(frame::Kind::Response, 3, {payload.data(), payload.size()});
-        if (!written.has_value()) {
-            break;
-        }
-    }
-    // Nothing is registered on bus 0, so processing fails and the
-    // handler tries (and fails) to write the error frame.
     const auto script = makeI2cTxScript(0);
-    auto handled      = handleScript(handler, 1, {script.data(), script.size()}, pair.enc_b, pair.dec_b);
-    ASSERT_FALSE(handled.has_value());
 
-    for (int i = 0; i < 100 && pair.enc_b.output().blockCount() != 0; ++i) {
+    // A handler without a server answers through writeError(). Control
+    // run, with frame memory available: the Control frame arrives.
+    {
+        remote::RemoteServerHandler control{};
+        auto handled = handleScript(control, 1, {script.data(), script.size()}, pair.enc_b, pair.dec_b);
+        ASSERT_TRUE(handled.has_value()) << error::toString(handled.error());
         pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+        ASSERT_NE(findFrame(capture, frame::Kind::Control, 1), nullptr) << "this path does not reach writeError";
+        capture.frames.clear();
+    }
+
+    // Now the same reply with no memory for its frame. The request is
+    // held first (full queue), which is what registers its seq.
+    remote::RemoteServerHandler handler{};
+    ExhaustedFrameMemory exhausted{false};
+    exhausted.fillTo(data::BlockSource::kMaxBlocks);
+    auto handled = handleScript(handler, 1, {script.data(), script.size()}, exhausted.enc, pair.dec_b);
+    ASSERT_TRUE(handled.has_value()) << error::toString(handled.error());
+    ASSERT_EQ(handler.pendingIncomingCount(), 1u);
+    uint8_t active[4]{};
+    ASSERT_EQ(handler.encodeActiveSeqs(active, sizeof(active)), 1u);
+    EXPECT_EQ(active[0], 1);
+
+    pumpEncoderToDecoder(exhausted.enc, pair.wire_ba, pair.dec_a);
+    ASSERT_LT(exhausted.enc.output().blockCount(), data::BlockSource::kMaxBlocks - 1);
+    exhausted.fillTo(data::BlockSource::kMaxBlocks - 1);
+    exhausted.holdRemainingMemory();
+    auto polled = remote::RemoteServerHandler::poll(&handler, exhausted.enc);
+    ASSERT_FALSE(polled.has_value()) << "the error report was written after all";
+    EXPECT_EQ(handler.pendingIncomingCount(), 0u);
+    EXPECT_EQ(handler.encodeActiveSeqs(active, sizeof(active)), 0u);
+    exhausted.release();
+
+    for (int i = 0; i < 100 && exhausted.enc.output().blockCount() != 0; ++i) {
+        pumpEncoderToDecoder(exhausted.enc, pair.wire_ba, pair.dec_a);
     }
     capture.frames.clear();
-    ASSERT_TRUE(
-        remote::RemoteServerHandler::handler(&handler, frame::Kind::Ping, 7, {}, pair.enc_b, pair.dec_b).has_value());
+    ASSERT_TRUE(remote::RemoteServerHandler::handler(&handler, frame::Kind::Ping, 7, {}, exhausted.enc, pair.dec_b)
+                    .has_value());
     const CapturedMuxFrame* pong = nullptr;
     for (int i = 0; i < 100 && pong == nullptr; ++i) {
-        pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+        pumpEncoderToDecoder(exhausted.enc, pair.wire_ba, pair.dec_a);
         pong = findFrame(capture, frame::Kind::Pong, 7);
     }
     ASSERT_NE(pong, nullptr);
     EXPECT_EQ(std::count(pong->payload.begin(), pong->payload.end(), uint8_t{1}), 0)
         << "seq of the failed error report is still advertised as active";
+    EXPECT_EQ(findFrame(capture, frame::Kind::Control, 1), nullptr);
+}
+
+// With workers running, a request held for an output block also holds
+// the ones behind it, including work a worker could take at once: letting
+// those through would reorder the host's requests.
+TEST(MuxRemote, HeldRequestKeepsWorkerRequestsBehindIt)
+{
+    SessionPair pair;
+    MuxFrameCapture capture;
+    pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
+    GatedFirstI2cBus device;
+    device.release_first.store(true);
+    i2c::MasterAccessConfig cfg{};
+    cfg.address = 0x48;
+    cfg.freq    = 100000;
+    i2c::MasterAccessor accessor{device, cfg};
+    uint8_t scratch[remote::kMaxScriptSize];
+    remote::Server server{{scratch, sizeof(scratch)}};
+    auto registered = server.registerI2C(0, accessor);
+    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
+    remote::RemoteServerHandler handler{};
+    handler.server = &server;
+    auto started   = handler.startWorkers(1, 2);
+    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
+
+    // Explicit Begin/End runs on the wire task and replies from there.
+    const auto wire_script = [] {
+        uint8_t buf[remote::kMaxScriptSize];
+        data::MemorySink sink{buf, sizeof(buf)};
+        bytecode::BytecodeEncoder encoder{sink};
+        EXPECT_TRUE(encoder.busAccessBegin(types::bus_kind_t::I2C, 0).has_value());
+        EXPECT_TRUE(encoder.busAccessEnd(types::bus_kind_t::I2C, 0).has_value());
+        EXPECT_TRUE(encoder.end().has_value());
+        return std::vector<uint8_t>{buf, buf + sink.written()};
+    }();
+    const auto worker_script = makeI2cTxScript(0);
+    ASSERT_TRUE(server.shouldRunOnWireThread({wire_script.data(), wire_script.size()}));
+    ASSERT_FALSE(server.shouldRunOnWireThread({worker_script.data(), worker_script.size()}));
+
+    while (pair.enc_b.output().blockCount() < data::BlockSource::kMaxBlocks) {
+        auto queued = pair.enc_b.writeDelimiter();
+        ASSERT_TRUE(queued.has_value()) << error::toString(queued.error());
+    }
+    auto sent = handleScript(handler, 1, {wire_script.data(), wire_script.size()}, pair.enc_b, pair.dec_b);
+    ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
+    ASSERT_EQ(handler.pendingIncomingCount(), 1u);
+    for (uint8_t seq : {uint8_t{2}, uint8_t{0x83}}) {
+        sent = handleScript(handler, seq, {worker_script.data(), worker_script.size()}, pair.enc_b, pair.dec_b);
+        ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
+    }
+    EXPECT_EQ(handler.pendingIncomingCount(), 3u);
+    uint8_t seqs[8]{};
+    ASSERT_EQ(handler.encodeActiveSeqs(seqs, sizeof(seqs)), 2u);
+    EXPECT_EQ(seqs[0], 1);
+    EXPECT_EQ(seqs[1], 2);
+    // An overtaking worker item would start within this window.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(device.calls.load(), 0u) << "worker request overtook the held one";
+    auto polled = remote::RemoteServerHandler::poll(&handler, pair.enc_b);
+    ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+    EXPECT_EQ(handler.pendingIncomingCount(), 3u);
+    EXPECT_EQ(device.calls.load(), 0u);
+
+    for (int i = 0; i < 100 && pair.enc_b.output().blockCount() != 0; ++i) {
+        pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+    }
+    polled = remote::RemoteServerHandler::poll(&handler, pair.enc_b);
+    ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+    EXPECT_EQ(handler.pendingIncomingCount(), 0u);
+    waitForCompleted(device.completed, 2);
+    for (int i = 0; i < 500 && findFrame(capture, frame::Kind::Response, 2) == nullptr; ++i) {
+        polled = remote::RemoteServerHandler::poll(&handler, pair.enc_b);
+        ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+        pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+        if (findFrame(capture, frame::Kind::Response, 2) == nullptr) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    // The held wire request replied first, then the worker's.
+    size_t first_reply  = capture.frames.size();
+    size_t worker_reply = capture.frames.size();
+    for (size_t i = 0; i < capture.frames.size(); ++i) {
+        const auto& f = capture.frames[i];
+        if (f.seq == 1 && (f.kind == frame::Kind::Response || f.kind == frame::Kind::Control) &&
+            first_reply == capture.frames.size()) {
+            first_reply = i;
+        }
+        if (f.seq == 2 && f.kind == frame::Kind::Response && worker_reply == capture.frames.size()) {
+            worker_reply = i;
+        }
+    }
+    ASSERT_LT(first_reply, capture.frames.size()) << "held request never replied";
+    ASSERT_LT(worker_reply, capture.frames.size()) << "worker request never replied";
+    EXPECT_LT(first_reply, worker_reply);
+    EXPECT_EQ(device.calls.load(), 2u);
+    uint8_t seq;
+    EXPECT_EQ(handler.encodeActiveSeqs(&seq, 1), 0u);
+    handler.stopWorkers();
 }
 
 // One accessor object must not be registered under two bus ids: the
@@ -3223,6 +3645,124 @@ TEST(MuxRemote, TxOnlyI2sBindingRejectsReadAsUnsupported)
         runner, types::bus_kind_t::I2S, 0, {}, {}, {dst_buf, sizeof(dst_buf)}, actual_tx, actual_rx, nullptr);
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), error::error_t::UNSUPPORTED);
+}
+
+// While a Hello reset is deferred behind an active worker, an old-session
+// stream remains active on the decoder. A held new-session TX request using
+// the same stream ID must still keep its Data on the wire until the deferred
+// reset destroys the old stream.
+TEST(MuxRemote, DeferredHelloResetHoldsNewSessionStreamDataOverOldActiveStream)
+{
+    SessionPair pair;
+    MuxFrameCapture capture;
+    pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
+
+    GatedFirstI2cBus i2c_device;
+    i2c::MasterAccessConfig i2c_cfg{};
+    i2c_cfg.address = 0x48;
+    i2c_cfg.freq    = 100000;
+    i2c::MasterAccessor i2c_acc{i2c_device, i2c_cfg};
+
+    RecordingI2SBus i2s_device{64};
+    i2s::AccessConfig i2s_cfg{};
+    i2s_cfg.sample_rate_hz  = 16000;
+    i2s_cfg.bits_per_sample = 16;
+    i2s_cfg.channels        = 1;
+    i2s_cfg.write_timeout   = bus::WaitFor::ms(500);
+    i2s::TxAccessor i2s_acc{i2s_device, i2s_cfg};
+
+    uint8_t scratch[remote::kMaxScriptSize];
+    remote::Server server{{scratch, sizeof(scratch)}};
+    ASSERT_TRUE(server.registerI2C(0, i2c_acc).has_value());
+    ASSERT_TRUE(server.registerI2S(0, i2s_acc).has_value());
+
+    remote::RemoteServerHandler handler{};
+    handler.server = &server;
+    ASSERT_TRUE(handler.startWorkers(1, 2).has_value());
+    struct WorkerGuard {
+        GatedFirstI2cBus& bus;
+        remote::RemoteServerHandler& h;
+        ~WorkerGuard()
+        {
+            bus.release_first.store(true, std::memory_order_release);
+            h.stopWorkers();
+        }
+    } guard{i2c_device, handler};
+
+    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
+    adapter.setHandler(&remote::RemoteServerHandler::handler, &handler);
+    adapter.setPollHandler(&remote::RemoteServerHandler::poll, &handler);
+
+    // 1. Open an old-session I2S TX stream on stream_id 2 first (while no
+    //    worker is blocking lockWireExclusive) so dec_b has it active.
+    constexpr uint8_t kStreamId = 2;
+    auto makeI2sTxStreamPayload = [](uint8_t sid, uint32_t tx_len) {
+        uint8_t buf[remote::kMaxScriptSize];
+        buf[0] = 0;
+        data::MemorySink sink{buf + 1, sizeof(buf) - 1};
+        bytecode::BytecodeEncoder enc{sink};
+        EXPECT_TRUE(enc.streamTransfer(types::bus_kind_t::I2S, 0, sid, tx_len, 0, {}).has_value());
+        EXPECT_TRUE(enc.end().has_value());
+        return std::vector<uint8_t>{buf, buf + 1 + sink.written()};
+    };
+    const auto old_stream_req = makeI2sTxStreamPayload(kStreamId, 8);
+    ASSERT_TRUE(remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 1,
+                                                     {old_stream_req.data(), old_stream_req.size()}, pair.enc_b,
+                                                     pair.dec_b)
+                    .has_value());
+    ASSERT_NE(pair.dec_b.source(kStreamId), nullptr);
+
+    // 2. Occupy the worker so Hello defers resetSession().
+    const auto worker_script = makeI2cTxScript(0);
+    ASSERT_TRUE(
+        handleScript(handler, 2, {worker_script.data(), worker_script.size()}, pair.enc_b, pair.dec_b).has_value());
+    for (int i = 0; i < 500 && !i2c_device.first_started.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(i2c_device.first_started.load(std::memory_order_acquire));
+
+    // 3. Fill output to 31 blocks and send HelloReq: handleHello() runs immediately,
+    //    defers resetSession() behind the active worker, and fills the 32nd block.
+    while (pair.enc_b.output().blockCount() + 1 < data::BlockSource::kMaxBlocks) {
+        ASSERT_TRUE(pair.enc_b.writeDelimiter().has_value());
+    }
+    ASSERT_TRUE(remote::RemoteServerHandler::handler(&handler, frame::Kind::HelloReq, 3, {}, pair.enc_b, pair.dec_b)
+                    .has_value());
+    ASSERT_EQ(pair.enc_b.output().blockCount(), data::BlockSource::kMaxBlocks);
+    ASSERT_NE(pair.dec_b.source(kStreamId), nullptr);
+
+    // 4. Pipeline a new-session TX stream Request + Data on the same stream_id while
+    //    the output is full and the Hello reset is still deferred.
+    const auto new_stream_req    = makeI2sTxStreamPayload(kStreamId, 6);
+    const uint8_t new_payload[6] = {'N', 'E', 'W', 'D', 'A', 'T'};
+    ASSERT_TRUE(
+        pair.enc_a.writeFrame(frame::Kind::Request, 4, {new_stream_req.data(), new_stream_req.size()}).has_value());
+    ASSERT_TRUE(pair.enc_a.writeFrame(frame::Kind::Data, kStreamId, {new_payload, sizeof(new_payload)}).has_value());
+    ASSERT_TRUE(pair.enc_a.pump().has_value());
+    ASSERT_TRUE(remote::detail::drainToSink(pair.enc_a.output(), pair.wire_ab.sink()).has_value());
+
+    // Pump decoder: Request is held, and Data must stay on the wire instead of
+    // being absorbed by the old active stream.
+    auto pumped = pair.dec_b.pump(pair.wire_ab.source());
+    ASSERT_TRUE(pumped.has_value()) << error::toString(pumped.error());
+    ASSERT_EQ(handler.pendingIncomingCount(), 1u);
+    auto old_peek = pair.dec_b.source(kStreamId)->peek(1);
+    ASSERT_TRUE(old_peek.has_value());
+    EXPECT_EQ(old_peek->size, 0u) << "new-session Data was absorbed into the old active stream";
+
+    // 5. Release the old worker, drain output, and service until the new TX finishes.
+    i2c_device.release_first.store(true, std::memory_order_release);
+    waitForCompleted(i2c_device.completed, 1);
+
+    for (int i = 0; i < 200 && findFrame(capture, frame::Kind::Response, 4) == nullptr; ++i) {
+        ASSERT_TRUE(adapter.service().has_value());
+        pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+        if (findFrame(capture, frame::Kind::Response, 4) == nullptr) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    ASSERT_NE(findFrame(capture, frame::Kind::Response, 4), nullptr) << "new-session TX stream never replied";
+    EXPECT_EQ(i2s_device.bytes, (std::vector<uint8_t>{'N', 'E', 'W', 'D', 'A', 'T'}));
 }
 
 }  // namespace

@@ -3,7 +3,7 @@
 #define LHAL_FRAMEWORK_CHECKER_HPP
 
 // ARDUINO / FREERTOS / SDL are also defined, with the SAME names, by the
-// frozen hal/v0/framework_checker.hpp. Identical-token redefinition is
+// legacy hal/v0/framework_checker.hpp. Identical-token redefinition is
 // well-formed, so sharing is intentional — but any edit here that changes
 // those three definitions breaks the contract and shows up as a
 // redefinition warning in the coexist fences (test_coexist_include,

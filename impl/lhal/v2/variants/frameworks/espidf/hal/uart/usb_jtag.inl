@@ -90,6 +90,9 @@ result_t<size_t> Bus_espidf_usb_jtag::rawWrite(const uint8_t* data, size_t len, 
     if (!_installed) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
+    if (len == 0) {
+        return size_t{0};
+    }
     const int written = usb_serial_jtag_write_bytes(data, len, *converted_ticks);
     if (written < 0 || static_cast<size_t>(written) > len) {
         return lhal::v2::make_unexpected(error::error_t::IO_ERROR);

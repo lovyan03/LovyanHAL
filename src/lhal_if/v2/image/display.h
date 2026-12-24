@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: MIT
  *
- * Minimal frozen C-ABI contract for platform-neutral display output/input.
+ * Minimal C-ABI contract for platform-neutral display output/input.
  *
  * Rules:
  * - Header-only, zero external dependencies (C11 / C++17 compatible).
- * - Byte-frozen for a given LHAL_IF_V2_DISPLAY_ABI_ID per target ABI.
- *   Never append fields to structs under this ABI ID; extensions must use new
+ * - Layout-fixed for a given LHAL_IF_V2_DISPLAY_ABI_ID per target ABI once
+ *   published (pre-release ABI is not yet finalized). After publication, do
+ *   not append fields to structs under the same ABI ID; extensions use new
  *   struct names and query_ext().
  * - No shape drawing or color conversion implementation belongs here.
  * - `token == 0` is always invalid across all lhal_if/v2 handle categories.
@@ -54,9 +55,11 @@ typedef struct lhal_if_v2_display_info_s {
 typedef struct lhal_if_v2_display_ops_s {
     /*
      * Member requirements: get_info, write_rect and flush are REQUIRED
-     * (a valid handle's ops must provide them). read_rect, fill_rect and
-     * query_ext may be NULL; a NULL read_rect/fill_rect behaves as
-     * LHAL_IF_V2_UNSUPPORTED and a NULL query_ext yields NULL for every ID.
+     * (a valid handle's ops must provide them). read_rect, fill_rect,
+     * query_ext, begin_access and end_access may be NULL; a NULL
+     * read_rect/fill_rect behaves as LHAL_IF_V2_UNSUPPORTED, a NULL query_ext
+     * yields NULL for every ID, and NULL begin_access/end_access means the
+     * display has no Access-batching scope (drawing works as usual).
      *
      * Query current logical geometry, native format, and capability flags.
      * Returns LHAL_IF_V2_INVALID_ARGUMENT if out_info is NULL.
@@ -75,7 +78,10 @@ typedef struct lhal_if_v2_display_ops_s {
      * - Out-of-bounds rect, unaligned rect, NULL src/src->data/src->format,
      *   stride_bytes == 0 or |stride_bytes| smaller than required row bytes,
      *   or unknown flags return LHAL_IF_V2_INVALID_ARGUMENT without side effects.
-     * - Without FLAG_ASYNC, src->data may be reused immediately on return.
+     * - Without FLAG_ASYNC, src->data may be reused as soon as the call returns
+     *   LHAL_IF_V2_OK. After an error the bus may not have confirmed that it is
+     *   done with the data; on displays with begin_access(), keep it until a
+     *   later outermost begin_access() returns LHAL_IF_V2_OK.
      * - With FLAG_ASYNC, caller MUST keep src->data immutable until a
      *   subsequent flush() returns LHAL_IF_V2_OK.
      */
@@ -122,6 +128,79 @@ typedef struct lhal_if_v2_display_ops_s {
 
     /* Query optional extension table by immutable 32-bit ID (NULL if unsupported). */
     const void* (*query_ext)(void* ctx, uint64_t token, uint32_t ext_id);
+
+    /*
+     * Optional Access-batching scope (both NULL or both non-NULL).
+     * Capability discovery is the ops pointers themselves (`begin_access != NULL
+     * && end_access != NULL`); no `LHAL_IF_V2_DISPLAY_CAP_*` bit is defined.
+     *
+     * Holds the underlying bus Access open across multiple drawing calls so
+     * each call borrows the active Access instead of acquiring and releasing
+     * the bus every time. Calls outside the scope acquire and release per call
+     * as before.
+     *
+     * - Acquisition follows the wait and exclusion policy configured on the
+     *   display's accessor (same as a single draw outside the scope) and may
+     *   block indefinitely by default. If begin_access() returns anything
+     *   other than LHAL_IF_V2_OK, no scope was opened (callers inspect the
+     *   returned status such as BUSY to decide whether to retry).
+     * - Nestable by count: the outermost begin_access() acquires the bus
+     *   Access and the outermost end_access() releases it.
+     * - `out_consumed` on end_access() (optional; ignored when NULL) is set to
+     *   1 if this call consumed one nesting level (popped an inner level or
+     *   closed the outermost scope, even when returning a sticky or close
+     *   error), and 0 if no level was consumed (invalid token, no active
+     *   scope, or the underlying Access remained open). Calling the outermost
+     *   end_access() from a transfer callback on the same display is a
+     *   contract violation (it cannot close the Access and sets
+     *   *out_consumed = 0).
+     * - Do NOT pair an end_access() with a begin_access() that returned
+     *   anything other than LHAL_IF_V2_OK.
+     * - On providers that implement begin_access/end_access, calling
+     *   end_access() without a matching begin_access() returns
+     *   LHAL_IF_V2_INVALID_STATE with *out_consumed = 0. On a valid handle
+     *   where both pointers are NULL, the C++ DisplayHandle wrapper does not
+     *   track counts and always returns LHAL_IF_V2_OK with *out_consumed = true
+     *   as a virtual no-op level (so mismatched calls stay silent on NULL-op
+     *   displays); an invalid handle returns LHAL_IF_V2_CLOSED with
+     *   *out_consumed = false.
+     * - The scope is owned by the task that opened it; do not pass the handle
+     *   across tasks while a scope is active. This includes nested
+     *   begin_access() calls: they only count, without waiting or checking the
+     *   calling task.
+     * - Sticky error: any non-OK, non-BUSY error inside the scope (including
+     *   argument/unsupported errors) is latched as the scope's first error.
+     *   Every subsequent call in the scope except get_info(), query_ext()
+     *   (whose returned extension entries still gate on the sticky error), and
+     *   inner end_access() (which still pops its level) returns that same
+     *   first error immediately after token validation without side effects
+     *   (including empty rectangles, read_rect(), flush(), set_brightness(),
+     *   and nested begin_access()). Errors of get_info() itself are never
+     *   latched (it does not touch the bus). BUSY is not latched; the call returns BUSY
+     *   and the scope remains open for retry.
+     * - After an error is returned inside a scope, callers must not free or
+     *   overwrite pixel buffers passed to draws in that scope until the
+     *   outermost end_access() has consumed the scope (*out_consumed = 1) and
+     *   a subsequent outermost begin_access() on this handle returns
+     *   LHAL_IF_V2_OK (do not treat a draw returning OK as proof of recovery,
+     *   since empty rectangles return OK without touching the bus). Likewise,
+     *   after a scope ends with an error, before accessing another device on
+     *   the same SDK bus through a non-HAL driver, confirm that both the
+     *   subsequent outermost begin_access() and its end_access() return
+     *   LHAL_IF_V2_OK; otherwise the SDK bus lock may still be held.
+     * - Exclusion details depend on the underlying bus implementation. For
+     *   example, on a local ESP-IDF hardware SPI bus the scope holds both the
+     *   SDK bus lock (`spi_device_acquire_bus`) and its PM lock for the entire
+     *   scope: another HAL Accessor on the same task gets INVALID_STATE, other
+     *   tasks wait on the bus mutex, and synchronously waiting for completion
+     *   on another device of the same SDK bus (directly on the same task or by
+     *   waiting on another task) will not return (deadlock). No duration cap
+     *   is enforced here; callers sharing a bus with another device (e.g. SD
+     *   card) must end the scope before accessing it, even on displays where
+     *   begin_access/end_access are NULL.
+     */
+    lhal_if_v2_status_t (*begin_access)(void* ctx, uint64_t token);
+    lhal_if_v2_status_t (*end_access)(void* ctx, uint64_t token, uint8_t* out_consumed);
 } lhal_if_v2_display_ops_t;
 
 /*

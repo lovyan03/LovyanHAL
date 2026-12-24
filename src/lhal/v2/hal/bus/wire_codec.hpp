@@ -14,35 +14,40 @@ struct WireCodec;
 
 namespace wire {
 
-inline void putU16(uint8_t* dst, uint16_t v)
+// Little-endian field helpers shared by every wire format of the library.
+// constexpr so that codecs can also be checked at compile time.
+
+constexpr void putU16(uint8_t* dst, uint16_t v)
 {
     dst[0] = static_cast<uint8_t>(v & 0xFF);
     dst[1] = static_cast<uint8_t>(v >> 8);
 }
 
-inline void putI16(uint8_t* p, int16_t value)
+constexpr void putI16(uint8_t* p, int16_t value)
 {
     putU16(p, static_cast<uint16_t>(value));
 }
 
-inline uint16_t getU16(const uint8_t* p)
+constexpr uint16_t getU16(const uint8_t* p)
 {
-    return static_cast<uint16_t>(p[0] | (p[1] << 8));
+    // Widen to unsigned first: where `int` is 16 bits wide, shifting the
+    // promoted byte into the sign bit would be undefined.
+    return static_cast<uint16_t>(static_cast<unsigned>(p[0]) | (static_cast<unsigned>(p[1]) << 8));
 }
 
-inline int16_t getI16(const uint8_t* p)
+constexpr int16_t getI16(const uint8_t* p)
 {
     return static_cast<int16_t>(getU16(p));
 }
 
 template <size_t Unit>
-inline uint8_t bufferUnits(size_t value)
+constexpr uint8_t bufferUnits(size_t value)
 {
     const size_t units = (value + Unit - 1) / Unit;
     return units > 255 ? 255 : static_cast<uint8_t>(units);
 }
 
-inline void putU32(uint8_t* dst, uint32_t v)
+constexpr void putU32(uint8_t* dst, uint32_t v)
 {
     dst[0] = static_cast<uint8_t>(v & 0xFF);
     dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
@@ -50,18 +55,18 @@ inline void putU32(uint8_t* dst, uint32_t v)
     dst[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
 }
 
-inline void putU64(uint8_t* dst, uint64_t value)
+constexpr void putU64(uint8_t* dst, uint64_t value)
 {
     for (unsigned shift = 0; shift < 64; shift += 8) dst[shift / 8] = static_cast<uint8_t>(value >> shift);
 }
 
-inline uint32_t getU32(const uint8_t* p)
+constexpr uint32_t getU32(const uint8_t* p)
 {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
 }
 
-inline bool u32FieldExceeds(data::ConstDataSpan src, size_t offset, uint32_t limit)
+constexpr bool u32FieldExceeds(data::ConstDataSpan src, size_t offset, uint32_t limit)
 {
     return src.data != nullptr && offset <= src.size && src.size - offset >= 4 && getU32(src.data + offset) > limit;
 }

@@ -156,6 +156,9 @@ TEST(I2cBusIntent, BackendWithoutADomainIdRefusesBeforeTouchingDirectUsersBuses)
         auto committed = h.view.commitBuses(v2::bus::WaitForever{});
         ASSERT_FALSE(committed.has_value());
         EXPECT_EQ(committed.error(), v2::error::error_t::OUT_OF_RESOURCE);
+        auto claimed = h.view.claimController();
+        ASSERT_FALSE(claimed.has_value());
+        EXPECT_EQ(claimed.error(), v2::error::error_t::OUT_OF_RESOURCE);
         auto closed = h.view.close(direct_handle);
         ASSERT_FALSE(closed.has_value());
         EXPECT_EQ(closed.error(), v2::error::error_t::OUT_OF_RESOURCE);
@@ -480,6 +483,147 @@ TEST(I2cBusIntent, BusViewClaimControllerSurfaceRoundTrips)
     auto claim4 = h.view.claimController();
     ASSERT_TRUE(claim4.has_value()) << "err=" << v2::error::toString(claim4.error());
     EXPECT_EQ(claim4.value(), 0);  // freed index reused
+}
+
+// --- Claim x a master acquired with a plain BusConfig ------------------------
+// Such a bus takes its controller without the intent resolver, so the claim has
+// to look at the live buses instead of only at the resolver's own leases.
+namespace {
+
+// A portable factory that always lands on controller 0, like a first plain
+// acquire on a real chip.
+v2::result_t<std::unique_ptr<v2::i2c::IBus>> fakePortableOnController0(const v2::bus::LocalResourceContext&,
+                                                                       const v2::i2c::IBusConfig&)
+{
+    return std::unique_ptr<v2::i2c::IBus>{new (std::nothrow) FakeBackend(v2::types::backend_kind_t::Hardware, 0)};
+}
+
+struct PlainMasterHarness : public I2cIntentHarness {
+    v2::bus::LocalPortableProvider<v2::i2c::BusTraits> provider{&fakePortableOnController0};
+
+    explicit PlainMasterHarness(uint8_t hw_capacity) : I2cIntentHarness{&fakeSwFactory, &fakeHwFactory, hw_capacity}
+    {
+        backend.registerPortableProvider(provider);
+    }
+    ~PlainMasterHarness()
+    {
+        lhal_test_support::closeDomainBuses(backend.ownerDomainId());
+    }
+    v2::result_t<v2::i2c::BusHandle> acquirePlain()
+    {
+        return view.acquire(v2::i2c::IBusConfig{}.setPinScl(22).setPinSda(21));
+    }
+};
+
+}  // namespace
+
+TEST(I2cBusIntent, AutoClaimSkipsTheControllerOfAPlainMaster)
+{
+    PlainMasterHarness h{/*hw_capacity=*/2};
+    auto bus = h.acquirePlain();
+    ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
+    ASSERT_EQ(lhal_test_support::peekBus(bus.value())->controllerId(), 0);
+
+    auto claim = h.view.claimController();
+    ASSERT_TRUE(claim.has_value()) << "err=" << v2::error::toString(claim.error());
+    EXPECT_EQ(claim.value(), 1);
+}
+
+TEST(I2cBusIntent, PreferredClaimFallsBackWhenAPlainMasterHoldsTheController)
+{
+    PlainMasterHarness h{/*hw_capacity=*/2};
+    auto bus = h.acquirePlain();
+    ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
+
+    auto preferred = h.view.claimController(v2::i2c::preferController(0));
+    ASSERT_TRUE(preferred.has_value()) << "err=" << v2::error::toString(preferred.error());
+    EXPECT_EQ(preferred.value(), 1);
+}
+
+namespace {
+
+// Claims from inside the construction of a master, when its registry slot is
+// reserved but the controller it will take is not known yet.
+struct ClaimDuringConstruction {
+    static v2::i2c::BusView* view;
+    static v2::result_t<int8_t> automatic;
+    static v2::result_t<int8_t> out_of_range;
+
+    static v2::result_t<std::unique_ptr<v2::i2c::IBus>> make(const v2::bus::LocalResourceContext& resources,
+                                                             const v2::i2c::IBusConfig& config)
+    {
+        automatic    = view->claimController();
+        out_of_range = view->claimController(v2::i2c::requireController(2));
+        return fakePortableOnController0(resources, config);
+    }
+};
+v2::i2c::BusView* ClaimDuringConstruction::view = nullptr;
+v2::result_t<int8_t> ClaimDuringConstruction::automatic{int8_t{0}};
+v2::result_t<int8_t> ClaimDuringConstruction::out_of_range{int8_t{0}};
+
+}  // namespace
+
+TEST(I2cBusIntent, ClaimIsBusyWhileAMasterIsBeingConstructed)
+{
+    I2cIntentHarness h{&fakeSwFactory, &fakeHwFactory, /*hw_capacity=*/2};
+    v2::bus::LocalPortableProvider<v2::i2c::BusTraits> provider{&ClaimDuringConstruction::make};
+    h.backend.registerPortableProvider(provider);
+    // A claim made earlier must survive the refused one.
+    auto earlier = h.view.claimController(v2::i2c::requireController(1));
+    ASSERT_TRUE(earlier.has_value()) << "err=" << v2::error::toString(earlier.error());
+
+    ClaimDuringConstruction::view = &h.view;
+    auto bus                      = h.view.acquire(v2::i2c::IBusConfig{}.setPinScl(22).setPinSda(21));
+    ClaimDuringConstruction::view = nullptr;
+    ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
+
+    ASSERT_FALSE(ClaimDuringConstruction::automatic.has_value());
+    EXPECT_EQ(ClaimDuringConstruction::automatic.error(), v2::error::error_t::BUSY);
+    // A controller that does not exist is a configuration error at any time.
+    ASSERT_FALSE(ClaimDuringConstruction::out_of_range.has_value());
+    EXPECT_EQ(ClaimDuringConstruction::out_of_range.error(), v2::error::error_t::INVALID_ARGUMENT);
+
+    // Settled: 0 belongs to the master, 1 to the earlier claim.
+    auto after = h.view.claimController();
+    ASSERT_FALSE(after.has_value());
+    EXPECT_EQ(after.error(), v2::error::error_t::OUT_OF_RESOURCE);
+    ASSERT_TRUE(h.view.close(bus.value()).has_value());
+    EXPECT_TRUE(h.view.releaseClaimedController(1).has_value());
+}
+
+TEST(I2cBusIntent, ClaimOfAPlainMastersControllerIsAShortage)
+{
+    PlainMasterHarness h{/*hw_capacity=*/1};
+    auto bus = h.acquirePlain();
+    ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
+
+    auto required = h.view.claimController(v2::i2c::requireController(0));
+    ASSERT_FALSE(required.has_value());
+    EXPECT_EQ(required.error(), v2::error::error_t::OUT_OF_RESOURCE);
+    auto any = h.view.claimController();
+    ASSERT_FALSE(any.has_value());
+    EXPECT_EQ(any.error(), v2::error::error_t::OUT_OF_RESOURCE);
+
+    ASSERT_TRUE(h.view.close(bus.value()).has_value());
+    auto after = h.view.claimController();
+    ASSERT_TRUE(after.has_value()) << "err=" << v2::error::toString(after.error());
+    EXPECT_EQ(after.value(), 0);
+}
+
+TEST(I2cBusIntent, ClaimReusesTheControllerOfAClosedManagedMaster)
+{
+    // No commit runs between the close and the claim, so the lease the last
+    // commit recorded must not outlive the bus.
+    I2cIntentHarness h{&fakeSwFactory, &fakeHwFactory, /*hw_capacity=*/1};
+    auto bus = h.view.acquire(reqByIndex(0, v2::i2c::requireHardware()));
+    ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
+    ASSERT_TRUE(h.view.commitBuses(v2::bus::WaitForever{}).has_value());
+    ASSERT_FALSE(h.view.claimController().has_value());
+
+    ASSERT_TRUE(h.view.close(bus.value()).has_value());
+    auto claim = h.view.claimController();
+    ASSERT_TRUE(claim.has_value()) << "err=" << v2::error::toString(claim.error());
+    EXPECT_EQ(claim.value(), 0);
 }
 
 TEST(I2cBusIntent, ReleaseClaimedControllerAllowsMasterToUseIt)

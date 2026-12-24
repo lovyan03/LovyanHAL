@@ -9,6 +9,7 @@
 #include "lhal/v2/hal/diag.hpp"
 #include "lhal/v2/hal/resource_domain.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstdint>
 #include <new>
@@ -57,27 +58,36 @@ template <class Port>
 constexpr bool
     hasWriteCapacity<Port, std::void_t<decltype(static_cast<int>(std::declval<Port&>().availableForWrite()))>> = true;
 
+// Whether `Port` declares the query itself instead of inheriting a default one.
+template <class Class, class Result>
+Class* declaringClass(Result (Class::*)());
+template <class Class, class Result>
+Class* declaringClass(Result (Class::*)() const);
+
+template <class Port, class = void>
+constexpr bool declaresWriteSpace = false;
+
 template <class Port>
-result_t<size_t> writeWithTimeout(Port& serial, const uint8_t* data, size_t len, uint32_t timeout_ms)
+constexpr bool declaresWriteSpace<Port, std::void_t<decltype(declaringClass(&Port::availableForWrite))>> =
+    std::is_same_v<decltype(declaringClass(&Port::availableForWrite)), Port*>;
+
+// Free TX space as the port reports it. Print's default implementation returns
+// 0 at all times, so 0 alone does not tell a full buffer from a port that does
+// not report its space (TCP clients, files, the UARTs of some cores).
+// The port types are template parameters so that a core without the query on
+// one of them never instantiates the call.
+template <class StreamType = ::Stream, class SerialType = ::HardwareSerial>
+int reportedWriteSpace(StreamType& stream, bool hardware_serial)
 {
-    auto& stream = static_cast<::Stream&>(serial);
-    if constexpr (hasWriteCapacity<Port>) {
-        const uint32_t started_ms = millis();
-        do {
-            const int available = serial.availableForWrite();
-            if (available > 0) {
-                const size_t written = stream.write(data, std::min(len, static_cast<size_t>(available)));
-                if (written != 0) return written;
-            }
-            if (bus::remainingTimeout(started_ms, timeout_ms, millis()) == 0) break;
-            delay(1);
-        } while (bus::remainingTimeout(started_ms, timeout_ms, millis()) != 0);
-    } else {
-        // The core owns the wait when its stream cannot report TX buffer space.
-        const size_t written = stream.write(data, len);
-        if (written != 0) return written;
+    if constexpr (hasWriteCapacity<StreamType>) {
+        return stream.availableForWrite();
+    } else if constexpr (hasWriteCapacity<SerialType>) {
+        // Some cores only expose the buffer query on the hardware UART type.
+        if (hardware_serial) return static_cast<SerialType&>(stream).availableForWrite();
     }
-    return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
+    (void)stream;
+    (void)hardware_serial;
+    return 0;
 }
 
 }  // namespace impl_arduino
@@ -91,8 +101,9 @@ result_t<void> Bus_arduino::teardown(void)
     }
     runtime::ScopedUnlock state_unlock{_state_mutex};
 
-    _serial    = nullptr;
-    _hw_serial = false;
+    _serial        = nullptr;
+    _hw_serial     = false;
+    _reports_space = false;
     resetReadDrainState();
     return {};
 }
@@ -139,9 +150,13 @@ result_t<void> Bus_arduino::initBorrowedDirect(const IBusConfig& config, ::Strea
         return lhal::v2::make_unexpected(locked.error());
     }
     runtime::ScopedUnlock state_unlock{_state_mutex};
-    _config          = config;
-    _serial          = &stream;
-    _hw_serial       = hardware_serial;
+    _config    = config;
+    _serial    = &stream;
+    _hw_serial = hardware_serial;
+    // A UART type with its own query reports its space even if it is full of
+    // earlier output now. Otherwise only a positive value tells.
+    _reports_space = (hardware_serial && impl_arduino::declaresWriteSpace<::HardwareSerial>) ||
+                     impl_arduino::reportedWriteSpace(stream, hardware_serial) > 0;
     auto initialized = markInitializationSucceeded(false);
     if (!initialized.has_value()) {
         _serial = nullptr;
@@ -247,28 +262,55 @@ result_t<void> Bus_arduino::endOperationBackend(bus::OperationContext<uart::Acce
 result_t<size_t> Bus_arduino::rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms)
 {
     if (len == 0) return size_t{0};
-    if (timeout_ms == types::TIMEOUT_FOREVER) return _serial->write(data, len);
-
-    if constexpr (!impl_arduino::hasWriteCapacity<::Stream>) {
-        // Some cores only expose the buffer query on the hardware UART type.
-        if (_hw_serial) {
-            return impl_arduino::writeWithTimeout(*static_cast<::HardwareSerial*>(_serial), data, len, timeout_ms);
+    if (timeout_ms == types::TIMEOUT_FOREVER) {
+        // The core may wait for space itself, so it gets everything at once.
+        size_t written = _serial->write(data, len);
+        while (written == 0) {
+            delay(1);
+            written = _serial->write(data, len);
         }
+        return written;
     }
-    return impl_arduino::writeWithTimeout(*_serial, data, len, timeout_ms);
+
+    const uint32_t started_ms = millis();
+    do {
+        const int available = impl_arduino::reportedWriteSpace(*_serial, _hw_serial);
+        if (available > 0) {
+            _reports_space       = true;
+            const size_t written = _serial->write(data, std::min(len, static_cast<size_t>(available)));
+            if (written != 0) return written;
+        } else if (!_reports_space) {
+            // Waiting for a space report that never comes would fail every
+            // write, so the core owns the wait on such a port.
+            const size_t written = _serial->write(data, len);
+            if (written != 0) return written;
+        }
+        if (bus::remainingTimeout(started_ms, timeout_ms, millis()) == 0) break;
+        delay(1);
+    } while (bus::remainingTimeout(started_ms, timeout_ms, millis()) != 0);
+    return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
 }
 
 result_t<size_t> Bus_arduino::rawRead(uint8_t* buf, size_t len, uint32_t timeout_ms)
 {
     const uint32_t start = millis();
-    while (_serial->available() <= 0) {
-        if (millis() - start >= timeout_ms) {
+    // TIMEOUT_FOREVER is not a finite deadline (as in rawWrite above).
+    const bool forever = timeout_ms == types::TIMEOUT_FOREVER;
+    int available      = _serial->available();
+    while (available <= 0) {
+        if (!forever && millis() - start >= timeout_ms) {
             return static_cast<size_t>(0);
         }
         delay(1);
+        available = _serial->available();
     }
-    size_t count = 0;
-    while (count < len && _serial->available() > 0) {
+    // Read only the snapshot that is already available: Stream offers no
+    // portable non-blocking bulk read, so this keeps the wait out of the
+    // copy loop without calling methods a core may not provide.
+    const size_t snapshot = static_cast<size_t>(available);
+    const size_t target   = len < snapshot ? len : snapshot;
+    size_t count          = 0;
+    while (count < target) {
         const int value = _serial->read();
         if (value < 0) {
             break;
@@ -280,7 +322,9 @@ result_t<size_t> Bus_arduino::rawRead(uint8_t* buf, size_t len, uint32_t timeout
 
 result_t<size_t> Bus_arduino::rawReadableBytes()
 {
-    return static_cast<size_t>(_serial->available());
+    // Some ports report a negative count while they are not started.
+    const int available = _serial->available();
+    return available > 0 ? static_cast<size_t>(available) : size_t{0};
 }
 
 result_t<size_t> Bus_arduino::writeBackend(bus::OperationContext<uart::AccessConfig>& context, data::Source* src,

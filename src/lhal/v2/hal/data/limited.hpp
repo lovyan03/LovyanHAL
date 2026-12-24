@@ -109,6 +109,12 @@ public:
     }
 
 private:
+    size_t readyBytes(size_t max_len) override
+    {
+        const size_t want = std::min(max_len, _remaining);
+        return (want == 0 || _base == nullptr) ? max_len : detail::SourceReadiness::readyBytes(*_base, want);
+    }
+
     Source* _base     = nullptr;
     size_t _remaining = 0;
 };

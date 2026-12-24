@@ -58,12 +58,12 @@ using data::DataSpan;
 using error::error_t;
 using namespace slave;
 
-#define ASSERT_OK(expression)                                                         \
-    do {                                                                              \
-        auto queue_result = (expression);                                             \
+#define ASSERT_OK(expression)                                                        \
+    do {                                                                             \
+        auto queue_result = (expression);                                            \
         if (!lhal_test_support::resultCompleted(queue_result)) {                     \
             FAIL() << error::toString(lhal_test_support::resultError(queue_result)); \
-        }                                                                             \
+        }                                                                            \
     } while (false)
 
 template <size_t Bytes, size_t Descriptors>
@@ -142,6 +142,66 @@ TEST(SlaveQueueContract, ByteQueueWrapsAndReturnsShortSuccess)
     ASSERT_TRUE(read);
     EXPECT_EQ(*read, 5u);
     EXPECT_EQ(all, (std::array<uint8_t, 5>{{4, 5, 6, 7, 8}}));
+}
+
+TEST(SlaveQueueContract, ByteQueueNonPowerOfTwoCapacitySurvivesCounterWrap)
+{
+    // Capacity 3 is not a power of two: the counter wrap (at 2 * capacity)
+    // must stay invisible, so a long stream crossing many wraps keeps its
+    // byte order and readable/writable accounting.
+    FixtureStorage<3, 0> storage;
+    SlaveQueue queue;
+    ASSERT_OK(queue.bind(storage.view(), QueueMode::Byte));
+
+    uint8_t produced = 0;
+    uint8_t consumed = 0;
+    for (int round = 0; round < 200; ++round) {
+        const std::array<uint8_t, 2> out{{produced, static_cast<uint8_t>(produced + 1)}};
+        produced     = static_cast<uint8_t>(produced + 2);
+        auto written = queue.write({out.data(), out.size()});
+        ASSERT_TRUE(written.has_value()) << error::toString(written.error());
+        ASSERT_EQ(*written, 2u);
+        EXPECT_EQ(queue.readable(), 2u);
+        EXPECT_EQ(queue.writable(), 1u);
+
+        std::array<uint8_t, 2> in{};
+        auto read = queue.read({in.data(), in.size()});
+        ASSERT_TRUE(read.has_value()) << error::toString(read.error());
+        ASSERT_EQ(*read, 2u);
+        EXPECT_EQ(in[0], consumed);
+        EXPECT_EQ(in[1], static_cast<uint8_t>(consumed + 1));
+        consumed = static_cast<uint8_t>(consumed + 2);
+        EXPECT_EQ(queue.readable(), 0u);
+        EXPECT_EQ(queue.writable(), 3u);
+    }
+}
+
+TEST(SlaveQueueContract, FrameQueueNonPowerOfTwoCapacitySurvivesCounterWrap)
+{
+    // Byte capacity 5 and descriptor capacity 3 wrap at different points;
+    // frames crossing both wraps must keep payload and metadata intact.
+    FixtureStorage<5, 3> storage;
+    SlaveQueue queue;
+    ASSERT_OK(queue.bind(storage.view(), QueueMode::Frame, 7));
+
+    for (uint32_t frame = 0; frame < 100; ++frame) {
+        const uint8_t base = static_cast<uint8_t>(frame * 3u);
+        const std::array<uint8_t, 3> payload{{base, static_cast<uint8_t>(base + 1), static_cast<uint8_t>(base + 2)}};
+        auto written = queue.writeFrame({payload.data(), payload.size()}, metadata(frame, 3));
+        ASSERT_TRUE(written.has_value()) << error::toString(written.error());
+        EXPECT_EQ(queue.readableFrames(), 1u);
+
+        auto peeked = queue.peekFrame();
+        ASSERT_TRUE(peeked.has_value()) << error::toString(peeked.error());
+        EXPECT_EQ(peeked->metadata.frame_id, frame);
+        ASSERT_EQ(peeked->first.size + peeked->second.size, 3u);
+        std::array<uint8_t, 3> joined{};
+        std::copy(peeked->first.data, peeked->first.data + peeked->first.size, joined.data());
+        std::copy(peeked->second.data, peeked->second.data + peeked->second.size, joined.data() + peeked->first.size);
+        EXPECT_EQ(joined, payload);
+        ASSERT_OK(queue.popFrame());
+        EXPECT_EQ(queue.readableFrames(), 0u);
+    }
 }
 
 TEST(SlaveQueueContract, EmptyAndFullAreWouldBlockButZeroLengthSucceeds)

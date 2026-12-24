@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace lhal::v2::remote {
 
@@ -119,12 +120,16 @@ public:
     // calls between enqueue and failure — see quarantineStream() below).
     result_t<void> request(data::ConstDataSpan script, uint8_t* out_seq);
     // Rebase the response timeout on this request's outbound stream progress.
-    // A nonzero total_timeout_ms caps the whole call (raised to at least the
-    // session response timeout) without widening silence detection: the
+    // A nonzero total_timeout_ms runs from the start or last RX commit
+    // (at least the session timeout) without widening silence detection: the
     // monitoring Ping cadence and the no-Pong deadline always use
-    // Config::response_timeout_ms.
+    // Config::response_timeout_ms. last_rx_ms is polled until the call
+    // returns: keep it alive that long, and write it only from the rx Sink's
+    // commit(), which this session's pump calls. The same applies to
+    // requestStreamConcurrent().
     result_t<void> request(data::ConstDataSpan script, uint8_t* out_seq, const data::LimitedSource* activity,
-                           uint32_t total_timeout_ms = 0, const bus::Wait* admission = nullptr);
+                           uint32_t total_timeout_ms = 0, const bus::Wait* admission = nullptr,
+                           const std::optional<uint32_t>* last_rx_ms = nullptr);
     result_t<void> requestNoResponse(data::ConstDataSpan script);
     result_t<void> hello();
     uint32_t peerIntervalLimitMs() const
@@ -135,6 +140,8 @@ public:
     {
         return _peer_wait_outcome;
     }
+    /// A peer with a full output queue may omit the Pong, so ping() can
+    /// return TIMEOUT_ERROR even while the peer is alive.
     result_t<void> ping();
     result_t<void> reset();
     result_t<size_t> poll(size_t max_msgs = 8);
@@ -172,7 +179,8 @@ public:
                                              const data::LimitedSource* activity    = nullptr,
                                              const bus::OperationRuntime* admission = nullptr,
                                              types::bus_kind_t target_kind          = types::bus_kind_t::Unknown,
-                                             uint8_t target_bus_id = 0xFF, bool* out_target_busy = nullptr);
+                                             uint8_t target_bus_id = 0xFF, bool* out_target_busy = nullptr,
+                                             const std::optional<uint32_t>* last_rx_ms = nullptr);
 
     // Timeout/ambiguous-failure variant of detachStream(): the stream_id is
     // not returned to the free pool immediately (an unanswered or
@@ -297,7 +305,8 @@ private:
     result_t<remote::detail::DrainProgress> drainTx();
     void sendCreditIfChanged();
     result_t<void> awaitResponse(uint8_t seq, frame::Kind want_kind, const data::LimitedSource* activity = nullptr,
-                                 uint32_t enqueued_ping_gen = 0, uint32_t total_timeout_ms = 0);
+                                 uint32_t enqueued_ping_gen = 0, uint32_t total_timeout_ms = 0,
+                                 const std::optional<uint32_t>* last_rx_ms = nullptr);
     static void frameHandlerThunk(void* ctx, const frame::View& view);
     void onFrame(const frame::View& view);
     static void staleDataThunk(void* ctx, uint8_t stream_id);
@@ -385,6 +394,10 @@ private:
         size_t resp_len = 0;
     };
     void releaseSlotLocked(size_t idx);
+    // One pass of the concurrent wait loop; releases _wire_mutex (see session.inl).
+    bool pumpInflightSlotLocked(InflightSlot& slot, const data::LimitedSource* activity, size_t& tx_remaining,
+                                uint32_t call_base_ms, uint32_t call_timeout, uint32_t session_timeout,
+                                uint32_t ping_interval_ms);
     runtime::Mutex _wire_mutex;
     InflightSlot _slots[kMaxInflight]{};
     uint32_t _last_concurrent_ping_ms = 0;

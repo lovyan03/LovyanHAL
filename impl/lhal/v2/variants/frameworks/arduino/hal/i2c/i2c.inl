@@ -4,7 +4,7 @@
 
 #include "lhal/v2/hal/log.hpp"
 #include "lhal/v2/variants/frameworks/arduino/hal/i2c/i2c.hpp"
-#include "lhal/v2/variants/frameworks/arduino/hal/i2c/begin_result.hpp"
+#include "lhal/v2/variants/frameworks/arduino/detail/begin_result.hpp"
 #include "lhal/v2/hal/bus/bus.hpp"
 #include "lhal/v2/hal/resource_domain.hpp"
 #include "lhal/v2/hal/runtime/runtime.hpp"
@@ -287,7 +287,7 @@ result_t<void> Bus_arduino::adoptBorrowedNative(::TwoWire& wire, const IBusConfi
     _stall_source_hz = 0;
     auto initialized = markInitializationSucceeded(false);
     if (!initialized.has_value()) {
-        _wire = nullptr;
+        (void)teardown();
         return initialized;
     }
     return {};
@@ -340,15 +340,15 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
     // TwoWire::begin(uint8_t) means "start as I2C slave at this address" on
     // the portable Arduino Wire API, not pin selection.
     if (config.pin_sda >= 0 && config.pin_scl >= 0) {
-        began = wire_begin_detail::invokeWireBegin(
+        began = ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin(
             [&] { return wire->begin(static_cast<int>(config.pin_sda), static_cast<int>(config.pin_scl)); });
     } else {
-        began = wire_begin_detail::invokeWireBegin([&] { return wire->begin(); });
+        began = ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin([&] { return wire->begin(); });
     }
 #else
     // Portable cores fix SDA/SCL per Wire instance (board variant file);
     // a configured pin pair cannot be honored here and is ignored.
-    began = wire_begin_detail::invokeWireBegin([&] { return wire->begin(); });
+    began = ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin([&] { return wire->begin(); });
 #endif
 
     if (!began) {
@@ -377,32 +377,9 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
 
 result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::TwoWire> policy)
 {
-    // The borrowed object was set up by its owner: no pin of the local device
-    // is resolved here, so this entry does not wait for a Hal to be bound.
-    if (!initializationAllowed(false)) {
-        return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
-    }
-    if (!impl_arduino::borrowedWireReady(policy.resource())) {
-        return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
-    }
-    auto reset = teardown();
-    if (!reset.has_value()) {
-        return reset;
-    }
-    _config = config;
-    _wire   = &policy.resource();
-#if defined(ARDUINO_ARCH_ESP32) && __has_include(<esp32-hal-i2c.h>)
-    _borrowed_capacity = impl_arduino::WireState::capacity(policy.resource());
-#endif
-    _owns_wire       = false;
-    _stall_source_hz = 0;
-    _last_freq       = 0;
-    recordEffectiveFrequency(0);
-    _last_timeout_ms       = 0;
-    _timeout_applied       = false;
-    _last_stretch_limit_us = 0;
-    auto initialized       = markInitializationSucceeded(false);
-    return initialized;
+    // Delegate to adoptBorrowedNative so a failed initialization rolls
+    // the borrowed pointer back instead of leaving it installed.
+    return adoptBorrowedNative(policy.resource(), config);
 }
 
 result_t<void> Bus_arduino::teardown(void)
@@ -461,6 +438,11 @@ result_t<void> Bus_arduino::recoverWireAfterFault(error::error_t fault)
     const bool observable = false;
 #endif
     if (!_rebuild_pending) {
+        if (fault == error::error_t::I2C_NO_ACK) {
+            // Normal NACK (e.g. absent address during scan) is not a wire fault;
+            // skip GPIO line-idle polling and Wire rebuild (matches Bus_espidf gen5).
+            return {};
+        }
         if (observable) {
             if (confirmBusIdle().has_value()) {
                 return {};
@@ -468,8 +450,6 @@ result_t<void> Bus_arduino::recoverWireAfterFault(error::error_t fault)
         } else if (!_owns_wire) {
             // Unobservable borrowed Wire cannot be inspected or reinitialized
             // safely; do not quarantine it into an unrecoverable Stuck state.
-            return {};
-        } else if (fault == error::error_t::I2C_NO_ACK) {
             return {};
         }
     }
@@ -482,13 +462,13 @@ result_t<void> Bus_arduino::recoverWireAfterFault(error::error_t fault)
     bool began = false;
 #if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266)
     if (_config.pin_sda >= 0 && _config.pin_scl >= 0) {
-        began = wire_begin_detail::invokeWireBegin(
+        began = ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin(
             [&] { return _wire->begin(static_cast<int>(_config.pin_sda), static_cast<int>(_config.pin_scl)); });
     } else {
-        began = wire_begin_detail::invokeWireBegin([&] { return _wire->begin(); });
+        began = ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin([&] { return _wire->begin(); });
     }
 #else
-    began = wire_begin_detail::invokeWireBegin([&] { return _wire->begin(); });
+    began = ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin([&] { return _wire->begin(); });
 #endif
     _last_freq             = 0;
     _last_timeout_ms       = 0;
@@ -686,8 +666,9 @@ result_t<void> Bus_arduino::transferContiguousBackend(bus::OperationContext<i2c:
     if (prefix.size > tx_capacity || tx.size > tx_capacity - prefix.size) {
         return lhal::v2::make_unexpected(error::error_t::BUFFER_OVERFLOW);
     }
+    // Same code as the TX side: the request is valid, the Wire buffer is short.
     if (rx.size > rxBufferCapacity()) {
-        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        return lhal::v2::make_unexpected(error::error_t::BUFFER_OVERFLOW);
     }
     const bool has_write      = prefix.size > 0 || tx.size > 0;
     const bool empty_transfer = !has_write && rx.size == 0;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Native gtest for the frozen C-ABI contract (<lhal_if/v2/bus/i2c.{h,hpp}>),
+// Native gtest for the fixed C-ABI contract (<lhal_if/v2/bus/i2c.{h,hpp}>),
 // brand namespace re-exports, pre-START plan validation, close retry token
 // preservation, and pure-C direct usage.
 
@@ -9,7 +9,9 @@
 #include <LovyanHAL.hpp>
 #include <lhal_if/v2/bus/i2c.hpp>
 
+#include <chrono>
 #include <cstdint>
+#include <thread>
 #include <type_traits>
 
 extern "C" int lhal_if_v2_c11_smoke(int16_t pin_scl, int16_t pin_sda, lhal_if_v2_status_t* out_transfer_status);
@@ -158,6 +160,36 @@ TEST_F(LhalIfI2cTest, PreStartValidationRejectsMalformedAndUnsupportedChains)
     ASSERT_TRUE(lhal::v2::Lovyan_Hal.I2C.close(bus.value()).has_value());
 }
 
+TEST_F(LhalIfI2cTest, ZeroLengthReadAndEmptyDirectionChangeAreUnsupported)
+{
+    auto bus = lhal::v2::Lovyan_Hal.I2C.acquire(lhal::v2::i2c::BusConfig{}.setPinScl(22).setPinSda(21));
+    ASSERT_TRUE(bus.has_value());
+    lhal_if::v2::I2cHandle h = bus.value();
+
+    lhal_if_v2_i2c_target_t tgt{0x44, 0, 0, 400000u, 0};
+    uint8_t buf[4] = {};
+
+    // Single zero-length READ -> UNSUPPORTED before START.
+    lhal_if_v2_i2c_msg_t zero_read{buf, 0, LHAL_IF_V2_I2C_FLAG_READ};
+    EXPECT_EQ(h.transfer(tgt, &zero_read, 1u), LHAL_IF_V2_UNSUPPORTED);
+
+    // WRITE(NO_STOP, 0B) + READ -> UNSUPPORTED (empty write side).
+    lhal_if_v2_i2c_msg_t empty_write_side[2] = {
+        {buf, 0, LHAL_IF_V2_I2C_FLAG_WRITE | LHAL_IF_V2_I2C_FLAG_NO_STOP},
+        {buf, 1, LHAL_IF_V2_I2C_FLAG_READ},
+    };
+    EXPECT_EQ(h.transfer(tgt, empty_write_side, 2u), LHAL_IF_V2_UNSUPPORTED);
+
+    // WRITE(NO_STOP) + READ(0B) -> UNSUPPORTED (empty read side).
+    lhal_if_v2_i2c_msg_t empty_read_side[2] = {
+        {buf, 1, LHAL_IF_V2_I2C_FLAG_WRITE | LHAL_IF_V2_I2C_FLAG_NO_STOP},
+        {buf, 0, LHAL_IF_V2_I2C_FLAG_READ},
+    };
+    EXPECT_EQ(h.transfer(tgt, empty_read_side, 2u), LHAL_IF_V2_UNSUPPORTED);
+
+    ASSERT_TRUE(lhal::v2::Lovyan_Hal.I2C.close(bus.value()).has_value());
+}
+
 TEST_F(LhalIfI2cTest, ClosePreservesTokenOnBusyAndAllowsRetry)
 {
     lhal_if_v2_i2c_bus_config_t cfg{22, 21, 0u};
@@ -181,6 +213,76 @@ TEST_F(LhalIfI2cTest, ClosePreservesTokenOnBusyAndAllowsRetry)
     EXPECT_EQ(lhal_if_v2_i2c_close(&h), LHAL_IF_V2_OK);
     EXPECT_EQ(h.token, 0u);
     EXPECT_EQ(lhal_if_v2_i2c_close(&h), LHAL_IF_V2_CLOSED);
+}
+
+TEST_F(LhalIfI2cTest, LockWaitZeroIsSingleTryLockAttempt)
+{
+    auto bus = lhal::v2::Lovyan_Hal.I2C.acquire(lhal::v2::i2c::BusConfig{}.setPinScl(22).setPinSda(21));
+    ASSERT_TRUE(bus.has_value()) << lhal::v2::error::toString(bus.error());
+    lhal_if::v2::I2cHandle h = bus.value();
+
+    lhal_if_v2_i2c_target_t tgt{0x44, 0, 0, 400000u, 0u};
+    uint8_t buf[1] = {};
+    lhal_if_v2_i2c_msg_t msg{buf, 1, LHAL_IF_V2_I2C_FLAG_WRITE};
+
+    // Free bus: the single attempt takes the lock.
+    EXPECT_NE(h.transfer(tgt, &msg, 1u), LHAL_IF_V2_TIMEOUT_ERROR);
+
+    // Held bus: lock_wait_us == 0 must give up at once instead of falling
+    // back to the provider default (wait indefinitely). A regression hangs
+    // here and is reported by the gtest watchdog.
+    lhal::v2::i2c::MasterAccessor holder{bus.value(), lhal::v2::i2c::MasterAccessConfig{}.setAddress(0x45)};
+    auto held = holder.beginAccess(lhal::v2::bus::WaitFor::us(0));
+    ASSERT_TRUE(held.has_value()) << lhal::v2::error::toString(held.error());
+    lhal_if_v2_status_t contended = LHAL_IF_V2_OK;
+    std::thread worker{[&] { contended = h.transfer(tgt, &msg, 1u); }};
+    worker.join();
+    EXPECT_EQ(contended, LHAL_IF_V2_TIMEOUT_ERROR);
+
+    auto ended = holder.endAccess();
+    ASSERT_TRUE(ended.has_value()) << lhal::v2::error::toString(ended.error());
+    ASSERT_TRUE(lhal::v2::Lovyan_Hal.I2C.close(bus.value()).has_value());
+}
+
+TEST_F(LhalIfI2cTest, LockWaitUint32MaxWaitsUntilBusIsReleased)
+{
+    auto bus = lhal::v2::Lovyan_Hal.I2C.acquire(lhal::v2::i2c::BusConfig{}.setPinScl(22).setPinSda(21));
+    ASSERT_TRUE(bus.has_value()) << lhal::v2::error::toString(bus.error());
+    lhal_if::v2::I2cHandle h = bus.value();
+
+    lhal_if_v2_i2c_target_t tgt{0x44, 0, 0, 400000u, UINT32_MAX};
+    uint8_t buf[1] = {};
+    lhal_if_v2_i2c_msg_t msg{buf, 1, LHAL_IF_V2_I2C_FLAG_WRITE};
+
+    lhal::v2::i2c::MasterAccessor holder{bus.value(), lhal::v2::i2c::MasterAccessConfig{}.setAddress(0x45)};
+    auto held = holder.beginAccess(lhal::v2::bus::WaitFor::us(0));
+    ASSERT_TRUE(held.has_value()) << lhal::v2::error::toString(held.error());
+
+    // The waiter outlives the hold; only a longer hold makes this assert easier.
+    lhal_if_v2_status_t waited = LHAL_IF_V2_TIMEOUT_ERROR;
+    std::thread worker{[&] { waited = h.transfer(tgt, &msg, 1u); }};
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto ended = holder.endAccess();
+    worker.join();
+    ASSERT_TRUE(ended.has_value()) << lhal::v2::error::toString(ended.error());
+    EXPECT_NE(waited, LHAL_IF_V2_TIMEOUT_ERROR);
+    EXPECT_NE(waited, LHAL_IF_V2_BUSY);
+
+    // The C++ wrapper binds with the indefinite wait unless told otherwise.
+    lhal_if::v2::I2cDevice dev;
+    ASSERT_EQ(dev.begin(bus.value(), 0x44, 400000u), LHAL_IF_V2_OK);
+    auto held_again = holder.beginAccess(lhal::v2::bus::WaitFor::us(0));
+    ASSERT_TRUE(held_again.has_value()) << lhal::v2::error::toString(held_again.error());
+    lhal_if_v2_status_t dev_waited = LHAL_IF_V2_TIMEOUT_ERROR;
+    std::thread dev_worker{[&] { dev_waited = dev.write(buf, sizeof(buf)); }};
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto ended_again = holder.endAccess();
+    dev_worker.join();
+    ASSERT_TRUE(ended_again.has_value()) << lhal::v2::error::toString(ended_again.error());
+    EXPECT_NE(dev_waited, LHAL_IF_V2_TIMEOUT_ERROR);
+    EXPECT_NE(dev_waited, LHAL_IF_V2_BUSY);
+
+    ASSERT_TRUE(lhal::v2::Lovyan_Hal.I2C.close(bus.value()).has_value());
 }
 
 TEST_F(LhalIfI2cTest, PureC11ClientSmoke)

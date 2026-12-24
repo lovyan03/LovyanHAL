@@ -175,21 +175,6 @@ public:
 private:
     friend class MuxFrameDecoder;
 
-    struct DeferredAllocatorBinding {};
-
-    // Mux receive queues are read only through this class, so they lend.
-    explicit BlockSource(DeferredAllocatorBinding) : _alloc{nullptr}, _lending{DmaLending::On}
-    {
-    }
-
-    void bindAllocatorOnce(memory::Allocator& alloc)
-    {
-        LHAL_ASSERT(_alloc == nullptr, "BlockSource allocator may only be bound once");
-        if (_alloc == nullptr) {
-            _alloc = &alloc;
-        }
-    }
-
     // Offsets are 16-bit. A run's usable capacity is clamped to UINT16_MAX
     // even when the allocation behind it is larger.
     struct Block {

@@ -83,9 +83,9 @@ static void example_task(void*)
 extern "C" void app_main(void)
 {
 #if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
-    xTaskCreate(example_task, "example", 4096, nullptr, 1, nullptr);
+    xTaskCreate(example_task, "example", 8192, nullptr, 1, nullptr);
 #else
-    xTaskCreatePinnedToCore(example_task, "example", 4096, nullptr, 1, nullptr, 1);
+    xTaskCreatePinnedToCore(example_task, "example", 8192, nullptr, 1, nullptr, 1);
 #endif
 }
 #elif !defined(ARDUINO)

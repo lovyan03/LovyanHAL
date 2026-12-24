@@ -495,7 +495,7 @@ protected:
     template <class Context, class BeginHook>
     result_t<void> _beginOneShot(Context& context, BeginHook&& begin)
     {
-        const auto started_us = service::sharedNowUs();
+        const auto started_us = context.config.lock_wait.forever() ? 0 : service::sharedNowUs();
         auto begun            = begin();
         if (begun.has_value()) context.runtime.limitQueueWait(started_us, context.config.lock_wait);
         return begun;
@@ -997,10 +997,13 @@ result_t<void> IAccessor::_beginOperationAccess(Context& context, Wait wait, Ope
     if (_bus == nullptr) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    OperationRuntime acquisition;
-    acquisition.begin(interval != nullptr ? interval->started_us : service::sharedNowUs(),
-                      interval != nullptr ? interval->budget : wait, mode);
-    if (!detail::waitFitsMilliseconds(acquisition.budget) ||
+    // The acquisition needs only its start and its budget. An unbounded one
+    // has no deadline to measure, so it reads no clock.
+    const Wait acquisition_budget = interval != nullptr ? interval->budget : wait;
+    const bool bounded            = !acquisition_budget.forever();
+    const uint64_t acquisition_started_us =
+        interval != nullptr ? interval->started_us : (bounded ? service::sharedNowUs() : 0);
+    if (!detail::waitFitsMilliseconds(acquisition_budget) ||
         (_receipt_interval != nullptr && !detail::waitFitsMilliseconds(_receipt_interval->budget))) {
         return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
     }
@@ -1009,9 +1012,15 @@ result_t<void> IAccessor::_beginOperationAccess(Context& context, Wait wait, Ope
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
 
-    context.runtime.begin(service::sharedNowUs(), WaitForever{}, mode);
+    // The budget is unbounded until the lock is held, and started_us is read
+    // only against a bounded budget: it is stamped below, once per path.
+    context.runtime.begin(0, WaitForever{}, mode);
     context.runtime.stage = TransferStage::Lock;
-    auto lock_ms          = remainingTimeout(acquisition, service::sharedNowUs());
+    auto lock_ms          = types::TIMEOUT_FOREVER;
+    if (bounded) {
+        lock_ms =
+            detail::waitMilliseconds(remainingWait(acquisition_budget, acquisition_started_us, service::sharedNowUs()));
+    }
     if (_receipt_interval != nullptr) {
         const auto receipt_ms = remainingTimeout(*_receipt_interval, service::sharedNowUs());
         if (receipt_ms == 0) return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
@@ -1040,13 +1049,20 @@ result_t<void> IAccessor::_beginOperationAccess(Context& context, Wait wait, Ope
         return roll_back(error::error_t::TIMEOUT_ERROR);
     }
     // An implicit slave start gets a separate backend budget after the lock.
-    // Explicit waits share their deadline with backend preparation.
-    const auto now             = service::sharedNowUs();
-    context.runtime.started_us = now;
-    context.runtime.budget =
-        use_slave_preparation_wait ? _bus->_slavePreparationWait() : remainingWait(acquisition, now);
-    if (_receipt_interval != nullptr) {
-        context.runtime.budget = detail::shorterWait(context.runtime.budget, remainingWait(*_receipt_interval, now));
+    // Explicit waits share their deadline with backend preparation. An
+    // unbounded local acquisition leaves the unbounded budget set above: the
+    // recovery and the begin hook then have no deadline to measure, and the
+    // rebase below stamps the start of the Access.
+    if (bounded || use_slave_preparation_wait || _receipt_interval != nullptr) {
+        const auto now             = service::sharedNowUs();
+        context.runtime.started_us = now;
+        context.runtime.budget     = use_slave_preparation_wait
+                                         ? _bus->_slavePreparationWait()
+                                         : remainingWait(acquisition_budget, acquisition_started_us, now);
+        if (_receipt_interval != nullptr) {
+            context.runtime.budget =
+                detail::shorterWait(context.runtime.budget, remainingWait(*_receipt_interval, now));
+        }
     }
     auto recovered = _bus->recoverAccess(context.runtime);
     if (!recovered.has_value()) return roll_back(recovered.error());
@@ -1059,7 +1075,10 @@ result_t<void> IAccessor::_beginOperationAccess(Context& context, Wait wait, Ope
     }
     // Local I/O has no Access-wide deadline. Retain only the received
     // protocol admission cap where an older peer supplied one.
-    detail::ScopedReceiptInterval::rebase(*this, context.runtime, service::sharedNowUs(), WaitForever{});
+    // Local observers use the post-lock start even for unbounded Access.
+    // A receipt already supplies its own timestamp.
+    detail::ScopedReceiptInterval::rebase(*this, context.runtime, _receipt_interval ? 0 : service::sharedNowUs(),
+                                          WaitForever{});
     context.runtime.stage = TransferStage::Unknown;
     context.runtime.state |= OperationStateFlags::BackendStarted;
     _operation_active = true;

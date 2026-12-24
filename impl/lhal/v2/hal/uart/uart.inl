@@ -564,6 +564,9 @@ void Accessor::adoptTransferStatus(const result_t<bus::TransferStatus>& before,
 
 result_t<size_t> Accessor::write(data::ConstDataSpan src_bytes)
 {
+    if (src_bytes.size != 0 && src_bytes.data == nullptr) {
+        return _tx.write(src_bytes);  // Refuses it and clears the accepted count of the previous write.
+    }
     data::MemorySource src{src_bytes};
     return write(src, src_bytes.size);
 }
@@ -583,6 +586,9 @@ result_t<size_t> Accessor::write(const uint8_t* src, size_t len)
 
 result_t<size_t> Accessor::read(data::DataSpan dst_bytes)
 {
+    if (dst_bytes.size != 0 && dst_bytes.data == nullptr) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     data::MemorySink dst{dst_bytes};
     return read(dst, dst_bytes.size);
 }
@@ -713,6 +719,9 @@ result_t<bus::TransferTotals> Accessor::transfer(data::Source& src, size_t tx_le
 
 result_t<bus::TransferTotals> Accessor::transfer(data::ConstDataSpan src_bytes, data::DataSpan dst_bytes)
 {
+    if ((src_bytes.size != 0 && src_bytes.data == nullptr) || (dst_bytes.size != 0 && dst_bytes.data == nullptr)) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     data::MemorySource src{src_bytes};
     data::MemorySink dst{dst_bytes};
     return transfer(src, src_bytes.size, dst, dst_bytes.size);

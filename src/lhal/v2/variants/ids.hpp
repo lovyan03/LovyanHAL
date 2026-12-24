@@ -24,9 +24,9 @@
 //   250-65535 reserved
 //
 // Registry rules (spec/design/variants.md §選択 variant の診断):
-//   - Values released in a 1.x publication are FROZEN forever (no
+//   - Values released in a 1.x publication are FIXED forever (no
 //     renumbering; v0's LHAL_PLATFORM_NUMBER_* values are a separate
-//     frozen list and are intentionally NOT carried over).
+//     fixed list and are intentionally NOT carried over).
 //   - New entries append at the end of their range (+1) — never
 //     reordered, never reusing a retired number (retire = leave a gap
 //     with a one-line comment).

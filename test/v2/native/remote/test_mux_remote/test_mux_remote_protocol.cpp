@@ -405,6 +405,12 @@ TEST(MuxRemoteCreditFlow, Full32BlockStreamLetsOtherStreamWaitAndControlResponse
     g_credit_exhaust_fallback_allocs = 0;
     g_credit_exhaust_fallback_frees  = 0;
 
+    struct CheckReleased {
+        ~CheckReleased()
+        {
+            EXPECT_EQ(g_credit_exhaust_fallback_allocs, g_credit_exhaust_fallback_frees);
+        }
+    } check_released;
     mem::Allocator alloc_a;
     mem::Allocator alloc_b{mem::FallbackOps{creditExhaustFallbackMalloc, creditExhaustFallbackFree}};
     ASSERT_EQ(data::BlockSource::kMaxBlocks, 32u);
@@ -514,10 +520,16 @@ TEST(MuxRemoteCreditFlow, Full32BlockStreamLetsOtherStreamWaitAndControlResponse
     ASSERT_TRUE(req_res.has_value()) << "err=" << error::toString(req_res.error());
     auto chk_res = session.checkResponse();
     ASSERT_TRUE(chk_res.has_value()) << "err=" << error::toString(chk_res.error());
+    // One fallback allocation stays cached until the runner is destroyed.
+    server.runner().clearStored();
+    const auto before_reuse = g_credit_exhaust_fallback_allocs;
+    auto rerun              = server.runner().run(data::ConstDataSpan{script_buf, script_sink.written()});
+    ASSERT_TRUE(rerun.has_value()) << error::toString(rerun.error());
+    EXPECT_EQ(g_credit_exhaust_fallback_allocs, before_reuse);
     server.runner().clearStored();
 
     EXPECT_GT(g_credit_exhaust_fallback_allocs, fallback_before_rpc);
-    EXPECT_EQ(g_credit_exhaust_fallback_allocs, g_credit_exhaust_fallback_frees);
+    EXPECT_EQ(g_credit_exhaust_fallback_allocs, g_credit_exhaust_fallback_frees + 1u);
     EXPECT_EQ(rx_blocks_0->blockCount(), queued_runs);
     EXPECT_EQ(alloc_b.freeTempBlocks(), 0u);
     EXPECT_EQ(rx_blocks_1->blockCount(), 0u);
@@ -546,14 +558,14 @@ TEST(MuxRemoteCreditFlow, Full32BlockStreamLetsOtherStreamWaitAndControlResponse
         (raw_1.size() + mem::Allocator::tempBlockSize() - 1) / mem::Allocator::tempBlockSize();
     EXPECT_EQ(alloc_b.usedBlocks(), 32u - freed_blocks + stream1_blocks);
     EXPECT_EQ(alloc_b.freeTempBlocks(), freed_blocks - stream1_blocks);
-    EXPECT_EQ(g_credit_exhaust_fallback_allocs, g_credit_exhaust_fallback_frees);
+    EXPECT_EQ(g_credit_exhaust_fallback_allocs, g_credit_exhaust_fallback_frees + 1u);
 
     enc_a.releaseAll();
     enc_b.releaseAll();
     dec_a.releaseAll();
     dec_b.releaseAll();
     EXPECT_EQ(alloc_b.usedBlocks(), 0u);
-    EXPECT_EQ(g_credit_exhaust_fallback_allocs, g_credit_exhaust_fallback_frees);
+    EXPECT_EQ(g_credit_exhaust_fallback_allocs, g_credit_exhaust_fallback_frees + 1u);
 }
 
 // ============================================================================
@@ -1099,7 +1111,7 @@ TEST(RemoteI2cProxy, TransferRejectsOverlongPrefix)
 // HelloResp must serialize the server's statically registered bus capabilities
 // as [proto_ver][flags][n]([bus_kind][bus_id])*n, and the host decoder must see
 // them (spec/design/remote.md §hello).
-static result_t<remote::Capabilities> decodeFrozenV1Hello(data::ConstDataSpan body)
+static result_t<remote::Capabilities> decodeBaselineV1Hello(data::ConstDataSpan body)
 {
     remote::Capabilities caps;
     if (body.size == 0) {
@@ -1131,28 +1143,28 @@ static result_t<remote::Capabilities> decodeFrozenV1Hello(data::ConstDataSpan bo
         caps.gpio_pin_count  = static_cast<uint16_t>(static_cast<uint16_t>(body.data[prefix_size + 1]) |
                                                      (static_cast<uint16_t>(body.data[prefix_size + 2]) << 8));
     }
-    // The frozen decoder intentionally ignores every byte after its v1 prefix.
+    // The baseline decoder intentionally ignores every byte after its v1 prefix.
     return caps;
 }
 
-TEST(RemoteHelloCompatibility, FrozenV1DecoderPreservesEmptyAndVersionMismatchBehavior)
+TEST(RemoteHelloCompatibility, BaselineV1DecoderPreservesEmptyAndVersionMismatchBehavior)
 {
-    auto empty = decodeFrozenV1Hello({});
+    auto empty = decodeBaselineV1Hello({});
     ASSERT_TRUE(empty.has_value()) << "err=" << error::toString(empty.error());
     EXPECT_EQ(empty->proto_ver, 1);
     EXPECT_TRUE(empty->supports_bus_create);
     EXPECT_EQ(empty->bus_count, 0u);
 
     const uint8_t future_body[] = {static_cast<uint8_t>(remote::kProtocolVersion + 1), 0, 0};
-    auto future                 = decodeFrozenV1Hello({future_body, sizeof(future_body)});
+    auto future                 = decodeBaselineV1Hello({future_body, sizeof(future_body)});
     ASSERT_FALSE(future.has_value());
     EXPECT_EQ(future.error(), error::error_t::UNSUPPORTED);
 }
 
-TEST(RemoteHelloCompatibility, FrozenV1DecoderSilentlyDefaultsATruncatedOptionalGpioTail)
+TEST(RemoteHelloCompatibility, BaselineV1DecoderSilentlyDefaultsATruncatedOptionalGpioTail)
 {
-    const uint8_t frozen_body[] = {1, 0x03, 0};
-    auto decoded                = decodeFrozenV1Hello({frozen_body, sizeof(frozen_body)});
+    const uint8_t baseline_body[] = {1, 0x03, 0};
+    auto decoded                  = decodeBaselineV1Hello({baseline_body, sizeof(baseline_body)});
     ASSERT_TRUE(decoded.has_value()) << "err=" << error::toString(decoded.error());
     EXPECT_TRUE(decoded->has_gpio);
     EXPECT_TRUE(decoded->supports_bus_create);
@@ -1160,7 +1172,7 @@ TEST(RemoteHelloCompatibility, FrozenV1DecoderSilentlyDefaultsATruncatedOptional
     EXPECT_EQ(decoded->gpio_pin_count, 0u);
 }
 
-TEST(RemoteServerHandler, HelloRespReportsCapabilitiesAndRejectsFrozenV1Host)
+TEST(RemoteServerHandler, HelloRespReportsCapabilitiesAndRejectsBaselineV1Host)
 {
     SessionPair pair;
     MuxFrameCapture capture;
@@ -1190,7 +1202,7 @@ TEST(RemoteServerHandler, HelloRespReportsCapabilitiesAndRejectsFrozenV1Host)
     ASSERT_EQ(capture.frames[0].kind, frame::Kind::HelloResp);
 
     const auto& body = capture.frames[0].payload;
-    // Frozen v1 hosts consume only this prefix and ignore the tail.
+    // Baseline v1 hosts consume only this prefix and ignore the tail.
     ASSERT_GE(body.size(), 3u + 2u * 2u);
     EXPECT_EQ(body[0], remote::kProtocolVersion);
     EXPECT_EQ(body[2], 2u);
@@ -1199,9 +1211,9 @@ TEST(RemoteServerHandler, HelloRespReportsCapabilitiesAndRejectsFrozenV1Host)
     EXPECT_EQ(body[5], static_cast<uint8_t>(types::bus_kind_t::UART));
     EXPECT_EQ(body[6], 2u);
     EXPECT_GT(body.size(), 7u);
-    auto frozen = decodeFrozenV1Hello(data::ConstDataSpan{body.data(), body.size()});
-    ASSERT_FALSE(frozen.has_value());
-    EXPECT_EQ(frozen.error(), error::error_t::UNSUPPORTED);
+    auto baseline = decodeBaselineV1Hello(data::ConstDataSpan{body.data(), body.size()});
+    ASSERT_FALSE(baseline.has_value());
+    EXPECT_EQ(baseline.error(), error::error_t::UNSUPPORTED);
 
     auto caps = remote::detail::decodeHelloCaps(data::ConstDataSpan{body.data(), body.size()});
     ASSERT_TRUE(caps.has_value()) << "err=" << error::toString(caps.error());
@@ -1409,6 +1421,8 @@ class RecordingNonStreamI2CBus : public i2c::IBus {
 public:
     size_t transfer_calls         = 0;
     uint32_t last_lock_timeout_ms = UINT32_MAX;
+    // Runs once, from inside the next transfer.
+    std::function<void()> on_transfer;
     std::vector<uint8_t> last_prefix;
     std::vector<uint8_t> last_tx;
     std::optional<uint32_t> max_atomic_tx;
@@ -1440,6 +1454,11 @@ protected:
         (void)dst;
         (void)rx_len;
         ++transfer_calls;
+        if (on_transfer) {
+            auto hook   = std::move(on_transfer);
+            on_transfer = nullptr;
+            hook();
+        }
         last_prefix.assign(desc.prefix, desc.prefix + desc.prefix_len);
         last_tx.clear();
         if (next_error != error::error_t::OK) {
@@ -2349,4 +2368,747 @@ TEST(RemoteI2CStream, AliasBusIdOnSamePhysicalBusReturnsBusyWhileStreamPending)
     EXPECT_EQ(vgpio.wire.start_count, 1u);
     EXPECT_EQ(vgpio.wire.stop_count, 1u);
     ASSERT_EQ(vgpio.wire.captured_bytes.size(), 1u + payload.size());
+}
+
+namespace {
+
+// A wire TX that accepts nothing while closed, so the server's output
+// queue stays full across RemoteServerAdapter::service().
+class GatedWireSink : public data::Sink {
+public:
+    explicit GatedWireSink(data::Sink& inner) : _inner{inner}
+    {
+    }
+
+    bool open = false;
+
+    result_t<data::DataSpan> reserve(size_t max_len) override
+    {
+        if (!open) return data::DataSpan{};
+        return _inner.reserve(max_len);
+    }
+
+    result_t<void> commit(size_t n) override
+    {
+        return _inner.commit(n);
+    }
+
+    bool closed() const override
+    {
+        return _inner.closed();
+    }
+
+private:
+    data::Sink& _inner;
+};
+
+// Real Server + RemoteServerHandler in front of a bus whose transfer count
+// stands for a side effect that must not happen twice (or zero times).
+struct HeldRequestRig {
+    SessionPair pair;
+    MuxFrameCapture host_frames;
+    RecordingNonStreamI2CBus bus;
+    i2c::MasterAccessor accessor{bus, i2c::MasterAccessConfig{}};
+    uint8_t scratch[remote::kMaxScriptSize]{};
+    remote::Server server;
+    remote::RemoteServerHandler handler;
+    std::vector<uint8_t> script;
+
+    explicit HeldRequestRig(remote::Server::Config config = {})
+        : server{data::DataSpan{scratch, sizeof(scratch)}, config}
+    {
+        handler.server = &server;
+        pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &host_frames);
+        auto registered = server.registerI2C(0, accessor);
+        EXPECT_TRUE(registered.has_value()) << error::toString(registered.error());
+        uint8_t buf[64]{};
+        data::MemorySink sink{buf, sizeof(buf)};
+        bytecode::BytecodeEncoder encoder{sink};
+        auto encoded = encoder.transfer(0, i2c::TransferDesc{}, {}, 0);
+        if (encoded.has_value()) encoded = encoder.end();
+        EXPECT_TRUE(encoded.has_value()) << error::toString(encoded.error());
+        script.assign(buf, buf + sink.written());
+    }
+
+    // Only the block count matters to the handler; delimiters fill the
+    // queue without putting frames in front of the host.
+    void fillOutput(size_t blocks)
+    {
+        while (pair.enc_b.output().blockCount() < blocks) {
+            auto queued = pair.enc_b.writeDelimiter();
+            ASSERT_TRUE(queued.has_value()) << error::toString(queued.error());
+        }
+    }
+
+    size_t outputBlocks()
+    {
+        return pair.enc_b.output().blockCount();
+    }
+
+    result_t<void> request(uint8_t seq, std::optional<uint32_t> wait_us = {})
+    {
+        return handleScript(handler, seq, {script.data(), script.size()}, pair.enc_b, pair.dec_b, wait_us);
+    }
+
+    result_t<void> frame(frame::Kind kind, uint8_t seq)
+    {
+        return remote::RemoteServerHandler::handler(&handler, kind, seq, {}, pair.enc_b, pair.dec_b);
+    }
+
+    result_t<void> poll()
+    {
+        return remote::RemoteServerHandler::poll(&handler, pair.enc_b);
+    }
+
+    void drainToHost()
+    {
+        for (int i = 0; i < 100 && pair.enc_b.output().blockCount() != 0; ++i) {
+            pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
+        }
+        ASSERT_EQ(pair.enc_b.output().blockCount(), 0u);
+    }
+
+    size_t hostCount(frame::Kind kind, uint8_t seq) const
+    {
+        size_t n = 0;
+        for (const auto& f : host_frames.frames) {
+            n += (f.kind == kind && f.seq == seq) ? 1u : 0u;
+        }
+        return n;
+    }
+
+    std::vector<uint8_t> activeSeqs() const
+    {
+        uint8_t seqs[128]{};
+        const size_t n = handler.encodeActiveSeqs(seqs, sizeof(seqs));
+        return {seqs, seqs + n};
+    }
+
+    // Seqs of the Response frames the host received, in arrival order.
+    std::vector<uint8_t> responseOrder() const
+    {
+        std::vector<uint8_t> order;
+        for (const auto& f : host_frames.frames) {
+            if (f.kind == frame::Kind::Response) order.push_back(f.seq);
+        }
+        return order;
+    }
+};
+
+std::vector<uint8_t> requestPayload(const std::vector<uint8_t>& script)
+{
+    std::vector<uint8_t> payload{0x00};
+    payload.insert(payload.end(), script.begin(), script.end());
+    return payload;
+}
+
+}  // namespace
+
+// A Request that meets a full output queue used to run and then fail to
+// write its Response, which dropped the connection after the side effect.
+// It must wait instead, and run exactly once when a block frees up.
+TEST(RemotePendingIncoming, FullOutputHoldsSyncRequestUntilServiceDrains)
+{
+    HeldRequestRig rig;
+    GatedWireSink wire_tx{rig.pair.wire_ba.sink()};
+    remote::RemoteServerAdapter adapter{rig.pair.enc_b, rig.pair.dec_b, rig.pair.wire_ab.source(), wire_tx};
+    adapter.setHandler(&remote::RemoteServerHandler::handler, &rig.handler);
+    adapter.setPollHandler(&remote::RemoteServerHandler::poll, &rig.handler);
+
+    rig.fillOutput(data::BlockSource::kMaxBlocks);
+    const auto payload = requestPayload(rig.script);
+    ASSERT_TRUE(rig.pair.enc_a.writeFrame(frame::Kind::Request, 5, {payload.data(), payload.size()}).has_value());
+    pumpValue(rig.pair.enc_a);
+    SessionPair::transfer(rig.pair.enc_a.output(), rig.pair.wire_ab.sink());
+
+    for (int i = 0; i < 3; ++i) {
+        auto serviced = adapter.service();
+        ASSERT_TRUE(serviced.has_value()) << "i=" << i << " err=" << error::toString(serviced.error());
+        EXPECT_EQ(rig.bus.transfer_calls, 0u) << "ran without an output block for its reply";
+        EXPECT_EQ(rig.handler.pendingIncomingCount(), 1u);
+        EXPECT_EQ(rig.outputBlocks(), data::BlockSource::kMaxBlocks);
+    }
+
+    wire_tx.open = true;
+    for (int i = 0; i < 100 && rig.hostCount(frame::Kind::Response, 5) == 0; ++i) {
+        auto serviced = adapter.service();
+        ASSERT_TRUE(serviced.has_value()) << "i=" << i << " err=" << error::toString(serviced.error());
+        pumpValue(rig.pair.dec_a, rig.pair.wire_ba.source());
+    }
+    EXPECT_EQ(rig.hostCount(frame::Kind::Response, 5), 1u);
+    EXPECT_EQ(rig.bus.transfer_calls, 1u);
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+    EXPECT_TRUE(rig.activeSeqs().empty());
+}
+
+// HelloReq also needs a block for HelloResp. It ends the old session at
+// once, so a Request still held for that session is dropped, not run.
+TEST(RemotePendingIncoming, FullOutputHoldsHelloAndDropsOldHeldRequest)
+{
+    HeldRequestRig rig;
+    rig.fillOutput(data::BlockSource::kMaxBlocks);
+    const uint32_t old_epoch = rig.handler.epoch();
+
+    auto held = rig.request(1);
+    ASSERT_TRUE(held.has_value()) << error::toString(held.error());
+    ASSERT_EQ(rig.handler.pendingIncomingCount(), 1u);
+
+    auto hello = rig.frame(frame::Kind::HelloReq, 2);
+    ASSERT_TRUE(hello.has_value()) << error::toString(hello.error());
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 1u) << "only the HelloReq stays held";
+    EXPECT_NE(rig.handler.epoch(), old_epoch);
+    EXPECT_TRUE(rig.activeSeqs().empty());
+
+    auto polled = rig.poll();
+    ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 1u);
+
+    rig.drainToHost();
+    EXPECT_EQ(rig.hostCount(frame::Kind::HelloResp, 2), 0u);
+    polled = rig.poll();
+    ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+    rig.drainToHost();
+
+    EXPECT_EQ(rig.hostCount(frame::Kind::HelloResp, 2), 1u);
+    EXPECT_EQ(rig.hostCount(frame::Kind::Response, 1), 0u);
+    EXPECT_EQ(rig.hostCount(frame::Kind::Control, 1), 0u);
+    EXPECT_EQ(rig.bus.transfer_calls, 0u) << "a request of the ended session ran";
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+}
+
+// Data stops at 30 blocks and Credit at 31, so a queue can sit at 31 for
+// as long as the wire is slow. The last block belongs to replies: neither
+// a Request nor a HelloReq may wait for the Data ceiling to clear.
+TEST(RemotePendingIncoming, LastOutputBlockServesRequestAndHelloAtDataCeiling)
+{
+    const auto fill_to_ceiling = [](HeldRequestRig& rig) {
+        const uint8_t byte = 0x5A;
+        for (size_t i = 0; i < data::BlockSource::kMaxBlocks - data::detail::kReservedControlBlocks; ++i) {
+            ASSERT_TRUE(rig.pair.enc_b.writeFrame(frame::Kind::Data, 9, {&byte, 1}).has_value());
+        }
+        ASSERT_FALSE(data::detail::hasMuxOutputRoom(rig.pair.enc_b.output()));
+        ASSERT_TRUE(rig.pair.enc_b.writeFrame(frame::Kind::Credit, 4, {}).has_value());
+        ASSERT_EQ(rig.outputBlocks(), data::BlockSource::kMaxBlocks - 1);
+    };
+
+    {
+        HeldRequestRig rig;
+        fill_to_ceiling(rig);
+        auto handled = rig.request(3);
+        ASSERT_TRUE(handled.has_value()) << error::toString(handled.error());
+        EXPECT_EQ(rig.bus.transfer_calls, 1u);
+        EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+        EXPECT_EQ(rig.outputBlocks(), data::BlockSource::kMaxBlocks);
+        rig.drainToHost();
+        EXPECT_EQ(rig.hostCount(frame::Kind::Response, 3), 1u);
+    }
+    {
+        HeldRequestRig rig;
+        fill_to_ceiling(rig);
+        auto handled = rig.frame(frame::Kind::HelloReq, 4);
+        ASSERT_TRUE(handled.has_value()) << error::toString(handled.error());
+        EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+        EXPECT_EQ(rig.outputBlocks(), data::BlockSource::kMaxBlocks);
+        rig.drainToHost();
+        EXPECT_EQ(rig.hostCount(frame::Kind::HelloResp, 4), 1u);
+    }
+    {
+        // Held first, then released by a single freed block while the
+        // queue is back at the Data/Credit ceiling.
+        HeldRequestRig rig;
+        rig.fillOutput(data::BlockSource::kMaxBlocks);
+        ASSERT_TRUE(rig.request(6).has_value());
+        ASSERT_EQ(rig.handler.pendingIncomingCount(), 1u);
+        rig.drainToHost();
+        fill_to_ceiling(rig);
+        auto polled = rig.poll();
+        ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+        EXPECT_EQ(rig.bus.transfer_calls, 1u);
+        EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+        rig.drainToHost();
+        EXPECT_EQ(rig.hostCount(frame::Kind::Response, 6), 1u);
+    }
+}
+
+// Holding a Request must not hold the decoder: Credit is what lets the
+// wire drain again, and stream Data and Ping belong to other work.
+TEST(RemotePendingIncoming, HeldRequestDoesNotStopCreditDataOrPingDecode)
+{
+    HeldRequestRig rig;
+    GatedWireSink wire_tx{rig.pair.wire_ba.sink()};
+    remote::RemoteServerAdapter adapter{rig.pair.enc_b, rig.pair.dec_b, rig.pair.wire_ab.source(), wire_tx};
+    adapter.setHandler(&remote::RemoteServerHandler::handler, &rig.handler);
+    adapter.setPollHandler(&remote::RemoteServerHandler::poll, &rig.handler);
+    // A direct Sink, not a block stream: the full output queue holds the
+    // shared block pool, and this test is about the decoder, not memory.
+    constexpr uint8_t kStream = 7;
+    uint8_t rx_buf[8]{};
+    data::MemorySink rx_sink{rx_buf, sizeof(rx_buf)};
+    ASSERT_TRUE(rig.pair.dec_b.setSink(kStream, rx_sink));
+
+    rig.fillOutput(data::BlockSource::kMaxBlocks);
+    const auto payload = requestPayload(rig.script);
+    ASSERT_TRUE(rig.pair.enc_a.writeFrame(frame::Kind::Request, 5, {payload.data(), payload.size()}).has_value());
+    pumpValue(rig.pair.enc_a);
+    SessionPair::transfer(rig.pair.enc_a.output(), rig.pair.wire_ab.sink());
+    auto serviced = adapter.service();
+    ASSERT_TRUE(serviced.has_value()) << error::toString(serviced.error());
+    ASSERT_EQ(rig.handler.pendingIncomingCount(), 1u);
+
+    const uint8_t data_bytes[] = {0x11, 0x22, 0x33};
+    ASSERT_TRUE(rig.pair.enc_a.writeFrame(frame::Kind::Ping, 0x21, {}).has_value());
+    ASSERT_TRUE(rig.pair.enc_a.writeFrame(frame::Kind::Credit, 5, {}).has_value());
+    ASSERT_TRUE(rig.pair.enc_a.writeFrame(frame::Kind::Data, kStream, {data_bytes, sizeof(data_bytes)}).has_value());
+    pumpValue(rig.pair.enc_a);
+    SessionPair::transfer(rig.pair.enc_a.output(), rig.pair.wire_ab.sink());
+
+    serviced = adapter.service();
+    ASSERT_TRUE(serviced.has_value()) << error::toString(serviced.error());
+    EXPECT_EQ(rig.pair.enc_b.remoteCredit(), 5u) << "Credit behind a held Request was not applied";
+    ASSERT_EQ(rx_sink.written(), sizeof(data_bytes)) << "Data behind a held Request was not delivered";
+    EXPECT_EQ(std::memcmp(rx_buf, data_bytes, sizeof(data_bytes)), 0);
+    auto unread = rig.pair.wire_ab.source().peek(1);
+    EXPECT_TRUE(unread.has_value() && unread.value().size == 0) << "decoder stopped behind a held Request";
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 1u);
+    EXPECT_EQ(rig.bus.transfer_calls, 0u);
+
+    wire_tx.open = true;
+    for (int i = 0; i < 100 && rig.hostCount(frame::Kind::Response, 5) == 0; ++i) {
+        serviced = adapter.service();
+        ASSERT_TRUE(serviced.has_value()) << "i=" << i << " err=" << error::toString(serviced.error());
+        pumpValue(rig.pair.dec_a, rig.pair.wire_ba.source());
+    }
+    EXPECT_EQ(rig.hostCount(frame::Kind::Response, 5), 1u);
+    EXPECT_EQ(rig.bus.transfer_calls, 1u);
+}
+
+// A held Request is delayed, not lost: Pong has to keep listing its seq
+// or the host reads the silence as a dropped request and gives up.
+TEST(RemotePendingIncoming, PongListsHeldRequestSeq)
+{
+    HeldRequestRig rig;
+    rig.fillOutput(data::BlockSource::kMaxBlocks);
+    ASSERT_TRUE(rig.request(9).has_value());
+    ASSERT_EQ(rig.handler.pendingIncomingCount(), 1u);
+    EXPECT_EQ(rig.activeSeqs(), std::vector<uint8_t>{9});
+
+    // Free the queue without polling, so the request is still held when
+    // the Ping arrives.
+    rig.drainToHost();
+    ASSERT_TRUE(rig.frame(frame::Kind::Ping, 0x31).has_value());
+    ASSERT_EQ(rig.handler.pendingIncomingCount(), 1u);
+    rig.drainToHost();
+    const CapturedMuxFrame* pong = nullptr;
+    for (const auto& f : rig.host_frames.frames) {
+        if (f.kind == frame::Kind::Pong && f.seq == 0x31) pong = &f;
+    }
+    ASSERT_NE(pong, nullptr);
+    EXPECT_EQ(pong->payload, std::vector<uint8_t>{9});
+
+    ASSERT_TRUE(rig.poll().has_value());
+    rig.drainToHost();
+    EXPECT_EQ(rig.hostCount(frame::Kind::Response, 9), 1u);
+    EXPECT_TRUE(rig.activeSeqs().empty());
+}
+
+// The wait budget of a held Request runs from its arrival, like one
+// queued for a worker: the host's deadline does not stretch by however
+// long the server's output stayed full. Held past the whole budget, the
+// request must come back expired instead of starting a fresh wait.
+TEST(RemotePendingIncoming, HeldRequestWaitBudgetCountsFromArrival)
+{
+    remote::Server::Config config;
+    config.max_bus_timeout_ms  = 1000;
+    constexpr uint32_t kWaitMs = 100;
+    constexpr uint32_t kHeldMs = 150;
+
+    const auto reply_status = [](const HeldRequestRig& rig, uint8_t seq) -> result_t<void> {
+        for (const auto& f : rig.host_frames.frames) {
+            if (f.kind == frame::Kind::Response && f.seq == seq) {
+                return remote::detail::decodeResponseStatus({f.payload.data(), f.payload.size()});
+            }
+        }
+        return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
+    };
+
+    {
+        HeldRequestRig rig{config};
+        rig.fillOutput(data::BlockSource::kMaxBlocks);
+        ASSERT_TRUE(rig.request(1, kWaitMs * 1000u).has_value());
+        ASSERT_EQ(rig.handler.pendingIncomingCount(), 1u);
+        // Sleeping longer only makes the budget more expired, so load
+        // cannot fail this.
+        std::this_thread::sleep_for(std::chrono::milliseconds(kHeldMs));
+        rig.drainToHost();
+        ASSERT_TRUE(rig.poll().has_value());
+        rig.drainToHost();
+
+        ASSERT_EQ(rig.hostCount(frame::Kind::Response, 1), 1u);
+        auto status = reply_status(rig, 1);
+        ASSERT_FALSE(status.has_value()) << "a request held past its budget still ran";
+        EXPECT_EQ(status.error(), error::error_t::TIMEOUT_ERROR) << error::toString(status.error());
+        EXPECT_EQ(rig.bus.transfer_calls, 0u);
+        EXPECT_TRUE(rig.activeSeqs().empty());
+    }
+    {
+        // Control: the same request without a hold runs within its budget.
+        HeldRequestRig rig{config};
+        ASSERT_TRUE(rig.request(1, kWaitMs * 1000u).has_value());
+        rig.drainToHost();
+        auto status = reply_status(rig, 1);
+        EXPECT_TRUE(status.has_value()) << error::toString(status.error());
+        EXPECT_EQ(rig.bus.transfer_calls, 1u);
+        EXPECT_GT(rig.bus.last_lock_timeout_ms, 0u);
+        EXPECT_LE(rig.bus.last_lock_timeout_ms, kWaitMs);
+    }
+}
+
+// Once anything is held, later requests queue behind it even when they
+// could run without an output block (no-response requests).
+TEST(RemotePendingIncoming, LaterRequestsDoNotOvertakeHeldRequest)
+{
+    HeldRequestRig rig;
+    rig.fillOutput(data::BlockSource::kMaxBlocks);
+    ASSERT_TRUE(rig.request(1).has_value());
+    ASSERT_EQ(rig.handler.pendingIncomingCount(), 1u);
+
+    // A no-response request alone would run right away at a full queue.
+    ASSERT_TRUE(rig.request(0x82).has_value());
+    EXPECT_EQ(rig.bus.transfer_calls, 0u) << "no-response request overtook the held one";
+    ASSERT_TRUE(rig.request(3).has_value());
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 3u);
+    EXPECT_EQ(rig.activeSeqs(), (std::vector<uint8_t>{1, 3}));
+
+    // One free block: seq 1 runs and takes it, the no-response request
+    // needs none, and seq 3 waits again without being skipped.
+    rig.drainToHost();
+    rig.fillOutput(data::BlockSource::kMaxBlocks - 1);
+    ASSERT_TRUE(rig.poll().has_value());
+    EXPECT_EQ(rig.bus.transfer_calls, 2u);
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 1u);
+    EXPECT_EQ(rig.activeSeqs(), std::vector<uint8_t>{3});
+
+    rig.drainToHost();
+    EXPECT_EQ(rig.responseOrder(), std::vector<uint8_t>{1});
+    ASSERT_TRUE(rig.poll().has_value());
+    rig.drainToHost();
+    EXPECT_EQ(rig.bus.transfer_calls, 3u);
+    EXPECT_EQ(rig.responseOrder(), (std::vector<uint8_t>{1, 3}));
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+}
+
+// The hold queue is fixed-size. A request past its end is refused, and
+// must not stay listed in Pong as if a reply were still coming.
+TEST(RemotePendingIncoming, OverflowIsRefusedWithoutLeakingActiveSeq)
+{
+    HeldRequestRig rig;
+    rig.fillOutput(data::BlockSource::kMaxBlocks);
+    std::vector<uint8_t> expected;
+    for (uint8_t seq = 1; seq <= remote::RemoteServerHandler::kMaxPendingIncoming; ++seq) {
+        auto held = rig.request(seq);
+        ASSERT_TRUE(held.has_value()) << "seq=" << static_cast<int>(seq) << " " << error::toString(held.error());
+        expected.push_back(seq);
+    }
+    ASSERT_EQ(rig.handler.pendingIncomingCount(), remote::RemoteServerHandler::kMaxPendingIncoming);
+
+    auto refused = rig.request(40);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), error::error_t::OUT_OF_RESOURCE);
+    EXPECT_EQ(rig.activeSeqs(), expected);
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), remote::RemoteServerHandler::kMaxPendingIncoming);
+    EXPECT_EQ(rig.bus.transfer_calls, 0u);
+
+    // The held ones are intact and still run in order.
+    rig.drainToHost();
+    ASSERT_TRUE(rig.poll().has_value());
+    rig.drainToHost();
+    EXPECT_EQ(rig.responseOrder(), expected);
+    EXPECT_EQ(rig.bus.transfer_calls, expected.size());
+    EXPECT_TRUE(rig.activeSeqs().empty());
+
+    // resetConnection() empties the queue along with the active seqs.
+    rig.fillOutput(data::BlockSource::kMaxBlocks);
+    ASSERT_TRUE(rig.request(50).has_value());
+    ASSERT_EQ(rig.handler.pendingIncomingCount(), 1u);
+    ASSERT_TRUE(rig.handler.resetConnection().has_value());
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+    EXPECT_TRUE(rig.activeSeqs().empty());
+}
+
+// A stream request is followed on the wire by the Data it consumes. Held,
+// it has not created its stream yet, and the decoder used to drop that
+// Data as stale: the transfer then waited for bytes that were gone. The
+// Data has to stay on the wire until the request has run.
+TEST(RemotePendingIncoming, HeldStreamRequestKeepsItsDataOnTheWire)
+{
+    enum class Prior { None, Request, Hello };
+    for (const auto prior_kind : {Prior::None, Prior::Request, Prior::Hello}) {
+        SCOPED_TRACE(static_cast<int>(prior_kind));
+        HeldRequestRig rig;
+        RecordingI2SBus i2s_bus{64};
+        i2s::AccessConfig i2s_config{};
+        i2s_config.sample_rate_hz  = 16000;
+        i2s_config.bits_per_sample = 16;
+        i2s_config.channels        = 1;
+        i2s::TxAccessor i2s_accessor{i2s_bus, i2s_config};
+        auto registered = rig.server.registerI2S(0, i2s_accessor);
+        ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
+
+        GatedWireSink wire_tx{rig.pair.wire_ba.sink()};
+        remote::RemoteServerAdapter adapter{rig.pair.enc_b, rig.pair.dec_b, rig.pair.wire_ab.source(), wire_tx};
+        adapter.setHandler(&remote::RemoteServerHandler::handler, &rig.handler);
+        adapter.setPollHandler(&remote::RemoteServerHandler::poll, &rig.handler);
+
+        constexpr uint8_t kStream = 3;
+        const uint8_t tx[]        = {0x10, 0x21, 0x32, 0x43, 0x54, 0x65};
+        std::vector<uint8_t> stream_payload{0x00};
+        {
+            uint8_t buf[64]{};
+            data::MemorySink sink{buf, sizeof(buf)};
+            bytecode::BytecodeEncoder encoder{sink};
+            auto encoded = encoder.streamTransfer(types::bus_kind_t::I2S, 0, kStream, sizeof(tx), 0, {});
+            if (encoded.has_value()) encoded = encoder.end();
+            ASSERT_TRUE(encoded.has_value()) << error::toString(encoded.error());
+            stream_payload.insert(stream_payload.end(), buf, buf + sink.written());
+        }
+
+        if (prior_kind == Prior::Hello) {
+            // Start the same transfer in the old session and leave it waiting for Data.
+            auto old = handleScript(rig.handler, 5, {stream_payload.data() + 1, stream_payload.size() - 1},
+                                    rig.pair.enc_b, rig.pair.dec_b, 500000);
+            ASSERT_TRUE(old.has_value()) << error::toString(old.error());
+            ASSERT_TRUE(rig.server.hasPendingStreams());
+        }
+        rig.fillOutput(data::BlockSource::kMaxBlocks);
+        auto& host = rig.pair.enc_a;
+        if (prior_kind == Prior::Hello) {
+            auto hello = host.writeFrame(frame::Kind::HelloReq, 6, {});
+            ASSERT_TRUE(hello.has_value()) << error::toString(hello.error());
+        } else if (prior_kind == Prior::Request) {
+            const auto prior = requestPayload(rig.script);
+            ASSERT_TRUE(host.writeFrame(frame::Kind::Request, 6, {prior.data(), prior.size()}).has_value());
+        }
+        ASSERT_TRUE(
+            host.writeFrame(frame::Kind::Request, 7, {stream_payload.data(), stream_payload.size()}).has_value());
+        ASSERT_TRUE(host.writeFrame(frame::Kind::Data, kStream, {tx, 4}).has_value());
+        ASSERT_TRUE(host.writeFrame(frame::Kind::Data, kStream, {tx + 4, sizeof(tx) - 4}).has_value());
+        pumpValue(host);
+        SessionPair::transfer(host.output(), rig.pair.wire_ab.sink());
+
+        for (int i = 0; i < 3; ++i) {
+            auto serviced = adapter.service();
+            ASSERT_TRUE(serviced.has_value()) << "i=" << i << " err=" << error::toString(serviced.error());
+        }
+        ASSERT_EQ(rig.handler.pendingIncomingCount(), prior_kind == Prior::None ? 1u : 2u);
+        EXPECT_TRUE(i2s_bus.bytes.empty());
+        auto unread = rig.pair.wire_ab.source().peek(1);
+        ASSERT_TRUE(unread.has_value());
+        EXPECT_NE(unread.value().size, 0u) << "Data for the stream of a held request was taken off the wire";
+
+        wire_tx.open = true;
+        for (int i = 0; i < 500 && rig.hostCount(frame::Kind::Response, 7) == 0; ++i) {
+            auto serviced = adapter.service();
+            ASSERT_TRUE(serviced.has_value()) << "i=" << i << " err=" << error::toString(serviced.error());
+            pumpValue(rig.pair.dec_a, rig.pair.wire_ba.source());
+        }
+        ASSERT_EQ(rig.hostCount(frame::Kind::Response, 7), 1u) << "stream transfer never completed";
+        EXPECT_EQ(i2s_bus.bytes, std::vector<uint8_t>(tx, tx + sizeof(tx)));
+        for (const auto& f : rig.host_frames.frames) {
+            if (f.kind == frame::Kind::Response && f.seq == 7) {
+                auto status = remote::detail::decodeResponseStatus({f.payload.data(), f.payload.size()});
+                EXPECT_TRUE(status.has_value()) << error::toString(status.error());
+            }
+        }
+        if (prior_kind == Prior::Hello) {
+            EXPECT_EQ(rig.hostCount(frame::Kind::HelloResp, 6), 1u);
+            EXPECT_EQ(rig.responseOrder(), std::vector<uint8_t>{7});
+        } else if (prior_kind == Prior::Request) {
+            EXPECT_EQ(rig.responseOrder(), (std::vector<uint8_t>{6, 7}));
+            EXPECT_EQ(rig.bus.transfer_calls, 1u);
+        }
+        EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+        // Nothing is held any more, so Data for an unknown stream is
+        // dropped again instead of stalling the decoder.
+        ASSERT_TRUE(host.writeFrame(frame::Kind::Data, kStream, {tx, 2}).has_value());
+        ASSERT_TRUE(host.writeFrame(frame::Kind::Ping, 0x44, {}).has_value());
+        pumpValue(host);
+        SessionPair::transfer(host.output(), rig.pair.wire_ab.sink());
+        for (int i = 0; i < 100 && rig.hostCount(frame::Kind::Pong, 0x44) == 0; ++i) {
+            ASSERT_TRUE(adapter.service().has_value());
+            pumpValue(rig.pair.dec_a, rig.pair.wire_ba.source());
+        }
+        EXPECT_EQ(rig.hostCount(frame::Kind::Pong, 0x44), 1u) << "decoder still stalls on the stream";
+    }
+}
+
+TEST(RemotePendingIncoming, DirectScriptDefersNestedRequestsAndPoll)
+{
+    HeldRequestRig rig;
+    rig.bus.on_transfer = [&] {
+        auto nested = rig.request(2);
+        ASSERT_TRUE(nested.has_value()) << error::toString(nested.error());
+        auto silent = rig.request(0x83);
+        ASSERT_TRUE(silent.has_value()) << error::toString(silent.error());
+        auto polled = rig.poll();
+        ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+        EXPECT_EQ(rig.handler.pendingIncomingCount(), 2u);
+        EXPECT_EQ(rig.bus.transfer_calls, 1u);
+        EXPECT_EQ(rig.outputBlocks(), 0u);
+    };
+    auto outer = rig.request(1);
+    ASSERT_TRUE(outer.has_value()) << error::toString(outer.error());
+    ASSERT_EQ(rig.bus.transfer_calls, 1u);
+    auto polled = rig.poll();
+    ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+    EXPECT_EQ(rig.bus.transfer_calls, 3u);
+    rig.drainToHost();
+    EXPECT_EQ(rig.responseOrder(), (std::vector<uint8_t>{1, 2}));
+}
+
+TEST(RemotePendingIncoming, NestedPingLeavesLastBlockForDirectScript)
+{
+    HeldRequestRig rig;
+    rig.fillOutput(data::BlockSource::kMaxBlocks - 1);
+    rig.bus.on_transfer = [&] {
+        auto ping = rig.frame(frame::Kind::Ping, 2);
+        ASSERT_TRUE(ping.has_value()) << error::toString(ping.error());
+        EXPECT_EQ(rig.outputBlocks(), data::BlockSource::kMaxBlocks - 1);
+    };
+    auto outer = rig.request(1);
+    ASSERT_TRUE(outer.has_value()) << error::toString(outer.error());
+    ASSERT_EQ(rig.bus.transfer_calls, 1u);
+    rig.drainToHost();
+    EXPECT_EQ(rig.hostCount(frame::Kind::Pong, 2), 0u);
+    ASSERT_EQ(rig.hostCount(frame::Kind::Response, 1), 1u);
+    for (const auto& f : rig.host_frames.frames) {
+        if (f.kind != frame::Kind::Response || f.seq != 1) continue;
+        auto status = remote::detail::decodeResponseStatus({f.payload.data(), f.payload.size()});
+        EXPECT_TRUE(status.has_value()) << error::toString(status.error());
+    }
+}
+
+// A wire service pumped from inside a bus transfer can deliver frames, and
+// call poll(), while a script is running. A HelloReq arriving that way
+// ends the session but must not reset it under the running script, and
+// poll() must not run queue entries a second time.
+TEST(RemotePendingIncoming, HelloAndPollFromInsideRunningScriptAreDeferred)
+{
+    HeldRequestRig rig;
+    size_t held_inside  = SIZE_MAX;
+    bool hello_ok       = false;
+    bool poll_ok        = false;
+    rig.bus.on_transfer = [&] {
+        hello_ok    = rig.frame(frame::Kind::HelloReq, 9).has_value();
+        poll_ok     = rig.poll().has_value();
+        held_inside = rig.handler.pendingIncomingCount();
+    };
+    // The output has room: only the running script keeps the Hello back.
+    ASSERT_TRUE(rig.request(1).has_value());
+    EXPECT_TRUE(hello_ok);
+    EXPECT_TRUE(poll_ok);
+    EXPECT_EQ(held_inside, 1u) << "Hello ran (or was run by poll) under the script";
+    EXPECT_EQ(rig.bus.transfer_calls, 1u);
+    EXPECT_TRUE(rig.activeSeqs().empty());
+    rig.drainToHost();
+    EXPECT_EQ(rig.hostCount(frame::Kind::Response, 1), 0u) << "reply of the ended session leaked";
+    EXPECT_EQ(rig.hostCount(frame::Kind::Control, 1), 0u);
+    EXPECT_EQ(rig.hostCount(frame::Kind::HelloResp, 9), 0u);
+
+    ASSERT_TRUE(rig.poll().has_value());
+    rig.drainToHost();
+    EXPECT_EQ(rig.hostCount(frame::Kind::HelloResp, 9), 1u);
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+}
+
+// The same from the queue: the entry being run survives the Hello that
+// ends its session, the entries behind it do not, and a request of the new
+// session that reuses the running seq keeps its place in Pong.
+TEST(RemotePendingIncoming, HelloDuringHeldRequestRunKeepsNewSessionSeq)
+{
+    HeldRequestRig rig;
+    rig.fillOutput(data::BlockSource::kMaxBlocks);
+    ASSERT_TRUE(rig.request(1).has_value());
+    ASSERT_TRUE(rig.request(2).has_value());
+    ASSERT_EQ(rig.handler.pendingIncomingCount(), 2u);
+    rig.drainToHost();
+
+    bool inside_ok = false;
+    std::vector<uint8_t> active_inside;
+    rig.bus.on_transfer = [&] {
+        inside_ok = rig.frame(frame::Kind::HelloReq, 9).has_value();
+        // New session, same seq as the request that is still running.
+        inside_ok     = rig.request(1).has_value() && inside_ok;
+        inside_ok     = rig.poll().has_value() && inside_ok;
+        active_inside = rig.activeSeqs();
+        // Keep the Hello held when the script returns, so the state in
+        // between can be observed.
+        rig.fillOutput(data::BlockSource::kMaxBlocks);
+    };
+    ASSERT_TRUE(rig.poll().has_value());
+    EXPECT_TRUE(inside_ok);
+    EXPECT_EQ(active_inside, std::vector<uint8_t>{1});
+    EXPECT_EQ(rig.bus.transfer_calls, 1u) << "the old held request behind the running one ran";
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 2u) << "expected the Hello and the new request";
+    EXPECT_EQ(rig.activeSeqs(), std::vector<uint8_t>{1}) << "the finished old request retired the new seq";
+
+    rig.drainToHost();
+    EXPECT_EQ(rig.hostCount(frame::Kind::Response, 1), 0u) << "reply of the ended session leaked";
+    EXPECT_EQ(rig.hostCount(frame::Kind::HelloResp, 9), 0u);
+    ASSERT_TRUE(rig.poll().has_value());
+    rig.drainToHost();
+
+    EXPECT_EQ(rig.hostCount(frame::Kind::HelloResp, 9), 1u);
+    EXPECT_EQ(rig.hostCount(frame::Kind::Response, 1), 1u);
+    EXPECT_EQ(rig.hostCount(frame::Kind::Response, 2), 0u);
+    EXPECT_EQ(rig.bus.transfer_calls, 2u);
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+    EXPECT_TRUE(rig.activeSeqs().empty());
+    size_t hello_at = 0, reply_at = 0;
+    for (size_t i = 0; i < rig.host_frames.frames.size(); ++i) {
+        const auto& f = rig.host_frames.frames[i];
+        if (f.kind == frame::Kind::HelloResp && f.seq == 9) hello_at = i;
+        if (f.kind == frame::Kind::Response && f.seq == 1) reply_at = i;
+    }
+    EXPECT_LT(hello_at, reply_at);
+}
+
+// A handler with no server answers INVALID_STATE. Held, that request is
+// registered as active like any other, and its reply has to retire it; a
+// no-response request gets no reply at all.
+TEST(RemotePendingIncoming, MissingServerReplyRetiresHeldSeq)
+{
+    HeldRequestRig rig;
+    rig.handler.server = nullptr;
+    rig.fillOutput(data::BlockSource::kMaxBlocks);
+    ASSERT_TRUE(rig.request(4).has_value());
+    ASSERT_EQ(rig.handler.pendingIncomingCount(), 1u);
+    EXPECT_EQ(rig.activeSeqs(), std::vector<uint8_t>{4});
+
+    rig.drainToHost();
+    ASSERT_TRUE(rig.poll().has_value());
+    rig.drainToHost();
+    EXPECT_EQ(rig.hostCount(frame::Kind::Control, 4), 1u);
+    EXPECT_TRUE(rig.activeSeqs().empty()) << "seq of an answered request is still listed";
+
+    ASSERT_TRUE(rig.request(0x85).has_value());
+    rig.drainToHost();
+    EXPECT_EQ(rig.hostCount(frame::Kind::Control, 0x85), 0u);
+    EXPECT_EQ(rig.handler.pendingIncomingCount(), 0u);
+}
+
+// A request refused because the hold queue is full shares its seq with
+// one that is running or held. Refusing it must not retire that one.
+TEST(RemotePendingIncoming, RefusedDuplicateSeqKeepsTheHeldOneActive)
+{
+    HeldRequestRig rig;
+    rig.fillOutput(data::BlockSource::kMaxBlocks);
+    for (uint8_t seq = 1; seq <= remote::RemoteServerHandler::kMaxPendingIncoming; ++seq) {
+        ASSERT_TRUE(rig.request(seq).has_value());
+    }
+    const auto before = rig.activeSeqs();
+    auto refused      = rig.request(2);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), error::error_t::OUT_OF_RESOURCE);
+    EXPECT_EQ(rig.activeSeqs(), before);
 }

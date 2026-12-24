@@ -125,7 +125,7 @@ public:
             .enable(bus::BusFeature::MasterProbe);
 #if !LHAL_ESPIDF_I2C_HAS_MASTER_GEN5
         builder.enable(bus::BusFeature::MasterStallLimitConfigurable, maxStallLimit().has_value());
-#elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 2)
+#elif LHAL_DETAIL_ESPIDF_VERSION_HAS_I2C_DEVICE_SCL_WAIT_(ESP_IDF_VERSION)
         builder.enable(bus::BusFeature::MasterStallLimitConfigurable, _stall_source_hz != 0);
 #endif
 #if LHAL_ESPIDF_I2C_LP_POOL

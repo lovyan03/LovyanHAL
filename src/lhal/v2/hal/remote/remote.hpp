@@ -81,9 +81,14 @@ constexpr uint32_t clampBelowForever(uint32_t v)
     return v == types::TIMEOUT_FOREVER ? types::TIMEOUT_FOREVER - 1 : v;
 }
 
+constexpr uint32_t clampSizeToU32(size_t v)
+{
+    return static_cast<uint32_t>(v > UINT32_MAX ? UINT32_MAX : v);
+}
+
 constexpr uint32_t remoteUartWriteResponseTimeoutMs(uint32_t write_timeout_ms, size_t tx_len)
 {
-    const auto bytes       = static_cast<uint32_t>(tx_len > UINT32_MAX ? UINT32_MAX : tx_len);
+    const auto bytes       = clampSizeToU32(tx_len);
     const uint32_t nominal = saturatingMulU32(bytes, write_timeout_ms);
     return clampBelowForever(saturatingAddU32(nominal, kRemoteTimeoutMarginMs));
 }
@@ -91,7 +96,7 @@ constexpr uint32_t remoteUartWriteResponseTimeoutMs(uint32_t write_timeout_ms, s
 constexpr uint32_t remoteUartReadResponseTimeoutMs(uint32_t first_byte_timeout_ms, uint32_t inter_byte_timeout_ms,
                                                    size_t rx_len)
 {
-    const uint32_t gaps = rx_len != 0 ? saturatingMulU32(static_cast<uint32_t>(rx_len - 1), inter_byte_timeout_ms) : 0;
+    const uint32_t gaps = rx_len != 0 ? saturatingMulU32(clampSizeToU32(rx_len - 1), inter_byte_timeout_ms) : 0;
     return clampBelowForever(saturatingAddU32(saturatingAddU32(first_byte_timeout_ms, gaps), kRemoteTimeoutMarginMs));
 }
 
@@ -100,10 +105,10 @@ constexpr uint32_t remoteUartTransferResponseTimeoutMs(uint32_t write_timeout_ms
 {
     uint32_t nominal = 0;
     if (tx_len != 0) {
-        nominal = saturatingAddU32(nominal, saturatingMulU32(static_cast<uint32_t>(tx_len), write_timeout_ms));
+        nominal = saturatingAddU32(nominal, saturatingMulU32(clampSizeToU32(tx_len), write_timeout_ms));
     }
     if (rx_len != 0) {
-        const uint32_t gaps = saturatingMulU32(static_cast<uint32_t>(rx_len - 1), inter_byte_timeout_ms);
+        const uint32_t gaps = saturatingMulU32(clampSizeToU32(rx_len - 1), inter_byte_timeout_ms);
         nominal             = saturatingAddU32(nominal, saturatingAddU32(first_byte_timeout_ms, gaps));
     }
     return clampBelowForever(saturatingAddU32(nominal, kRemoteTimeoutMarginMs));
@@ -180,9 +185,8 @@ constexpr uint32_t remotePcmDurationMs(uint32_t sample_rate_hz, uint32_t bits_pe
   @brief I2S/PDM proxy response timeout: real-time duration of the PCM data
   plus the configured DMA wait budget, plus the round-trip margin.
 
-  Assumes the PCM payload rate stays below the session transport rate
-  (true for the supported 16-bit shapes up to 48 kHz stereo over the 3 Mbaud
-  default); revisit if faster shapes are added.
+  On capture, each receive commit restarts the response budget so a
+  slower transport can keep delivering PCM without timing out.
  */
 constexpr uint32_t remotePcmResponseTimeoutMs(uint32_t sample_rate_hz, uint32_t bits_per_sample, uint32_t channels,
                                               uint32_t dma_timeout_ms, size_t bytes)
@@ -218,7 +222,7 @@ struct Capabilities {
         bus::BusCapabilities capabilities{};
         std::optional<bus::WaitFor> i2c_stall_limit;
     };
-    static constexpr size_t kMaxEntries = 4 * bytecode::kMaxBusBindings;
+    static constexpr size_t kMaxEntries = 5 * bytecode::kMaxBusBindings;
 
     uint8_t proto_ver               = 0;
     bool has_gpio                   = false;

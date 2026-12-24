@@ -42,6 +42,10 @@ struct CreditNotifier {
 
     void pump(data::MuxFrameEncoder& enc, data::MuxFrameDecoder& dec)
     {
+        // Leave the last slot free, but allow Credit into the other control
+        // slot. If Data keeps 30 slots occupied, waiting for a third free
+        // slot would prevent the peer from resuming transmission.
+        if (enc.output().blockCount() + 1 >= data::BlockSource::kMaxBlocks) return;
         auto* alloc = dec.allocator();
         if (alloc == nullptr) {
             return;

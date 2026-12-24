@@ -15,10 +15,11 @@ constexpr uint32_t poolLowMask(size_t bits)
 template <size_t BlockSize, size_t BlockCount>
 void* FixedBlockPool<BlockSize, BlockCount>::allocate(size_t size)
 {
-    if (!hasStorage() || size == 0 || size > kPoolSize) {
+    if (size == 0 || size > kPoolSize) {
         return nullptr;
     }
     const size_t needed = (size + BlockSize - 1) / BlockSize;
+    if (!hasStorage()) return nullptr;
     lockPool();
     void* result = search(needed);
     unlockPool();
@@ -150,7 +151,11 @@ size_t FixedBlockPool<BlockSize, BlockCount>::allocationSize(const void* ptr) co
 template <size_t BlockSize, size_t BlockCount>
 bool FixedBlockPool<BlockSize, BlockCount>::containsPointer(const void* ptr) const
 {
+#if defined(ESP_PLATFORM)
+    const auto base = reinterpret_cast<uintptr_t>(storage_.load(std::memory_order_acquire));
+#else
     const auto base = reinterpret_cast<uintptr_t>(storage_);
+#endif
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
     return base != 0 && addr >= base && addr - base < kPoolSize;
 }
