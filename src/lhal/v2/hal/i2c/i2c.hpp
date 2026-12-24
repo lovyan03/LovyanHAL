@@ -946,6 +946,33 @@ public:
         return readRegisterValue<uint8_t, false>(reg);
     }
 
+    /// Write (old & ~clear_mask) | set_bits under one Access, borrowing
+    /// an active Access. This excludes peers on the same bus instance but
+    /// does not guarantee wire-level atomicity against other masters.
+    /// A borrowed Access remains open even on error. The register may already
+    /// have changed if the write or endAccess() reports a failure.
+    [[nodiscard]] result_t<void> modifyRegister8(uint32_t reg, uint8_t clear_mask, uint8_t set_bits)
+    {
+        const bool borrowed = _inOperationAccess();
+        if (!borrowed) {
+            auto begun = _beginOneShot(_context, [&] { return beginAccess(); });
+            if (!begun.has_value()) return begun;
+        }
+        auto old = readRegister8(reg);
+        result_t<void> result{};
+        if (old.has_value()) {
+            auto written = writeRegister8(reg, static_cast<uint8_t>((*old & ~clear_mask) | set_bits));
+            if (!written.has_value()) result = lhal::v2::make_unexpected(written.error());
+        } else {
+            result = lhal::v2::make_unexpected(old.error());
+        }
+        if (!borrowed) {
+            auto ended = endAccess();
+            if (result.has_value()) return ended;
+        }
+        return result;
+    }
+
     /*! @brief Write a register value as two bytes, most significant byte first. */
     template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
     result_t<size_t> writeRegister16BE(uint32_t reg, Value value)

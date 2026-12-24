@@ -179,6 +179,17 @@ void* Allocator::allocate(size_t size, usage_t usage)
         if (p != nullptr) {
             return p;
         }
+        void* fallback_ptr = _state->mallocFallback(size, usage);
+#if LHAL_DEBUG_MEMORY_TEMP_STATS
+        if (size > 0) {
+            if (fallback_ptr != nullptr) {
+                _state->temp_fallback_ok_count.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                _state->temp_fallback_fail_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+#endif
+        return fallback_ptr;
     }
 
     return _state->mallocFallback(size, usage);
@@ -275,6 +286,23 @@ size_t Allocator::tempReleaseCount() const
 {
     return _state != nullptr ? _state->temp_release_count.load(std::memory_order_relaxed) : 0;
 }
+
+#if LHAL_DEBUG_MEMORY_TEMP_STATS
+size_t Allocator::debugTempFallbackOkCount() const
+{
+    return _state != nullptr ? _state->temp_fallback_ok_count.load(std::memory_order_relaxed) : 0;
+}
+
+size_t Allocator::debugTempFallbackFailCount() const
+{
+    return _state != nullptr ? _state->temp_fallback_fail_count.load(std::memory_order_relaxed) : 0;
+}
+
+size_t Allocator::debugTempPoolSearchMissCount() const
+{
+    return _state != nullptr ? _state->temp_pool.searchMissCount() : 0;
+}
+#endif
 
 bool Allocator::isTempPoolAllocation(const void* ptr) const
 {

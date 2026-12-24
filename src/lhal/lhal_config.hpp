@@ -59,6 +59,11 @@
 #define LHAL_CONFIG_MEMORY_TEMP_BLOCK_COUNT 32
 #endif
 
+// Diagnostic counters for temp-pool fallback and search misses (unsupported).
+#ifndef LHAL_DEBUG_MEMORY_TEMP_STATS
+#define LHAL_DEBUG_MEMORY_TEMP_STATS 0
+#endif
+
 // Per-kind variant selection. NONE means "no override": retain the ordered
 // first-hit default. The selected provider remains available through the
 // read-only LHAL_V2_SELECTED_VARIANT_<KIND> output macros.

@@ -141,6 +141,27 @@ TEST(StripSessionTest, DirectFbTwoThreadParallel)
     }
 }
 
+TEST(StripSessionTest, DirectFramebufferTakesPriorityOverDeferredStream)
+{
+    uint16_t pixels[4]{};
+    FramebufferDisplay fb;
+    ASSERT_EQ(fb.begin(pixels, 2u, 2u, lhal_if_v2_pixel_format_rgb565_be()), LHAL_IF_V2_OK);
+    NoDirectFbProxy proxy{fb.handle()};
+    auto ops      = proxy.kOps;
+    ops.query_ext = [](void* ctx, uint64_t, uint32_t id) -> const void* {
+        // Only capability selection is exercised. No streaming operation should run.
+        static constexpr v2::display::detail::DeferredStreamExt stream{};
+        if (id == v2::display::detail::kPrivateDeferredStreamExtId) return &stream;
+        return static_cast<NoDirectFbProxy*>(ctx)->inner.queryExt(id);
+    };
+    auto handle    = proxy.handle();
+    handle.raw.ops = &ops;
+    ASSERT_NE(handle.queryExt(v2::display::detail::kPrivateDeferredStreamExtId), nullptr);
+    StripSession session{handle, v2::display::StripSessionConfig{}};
+    ASSERT_TRUE(session.valid());
+    EXPECT_EQ(session.mode(), StripSession::Mode::DirectFb);
+}
+
 TEST(StripSessionTest, GenericWriteRectFallback)
 {
     constexpr uint16_t kW = 16u;
@@ -150,8 +171,13 @@ TEST(StripSessionTest, GenericWriteRectFallback)
     FramebufferDisplay inner;
     ASSERT_EQ(inner.begin(fb.data(), kW, kH, lhal_if_v2_pixel_format_rgb565_be()), LHAL_IF_V2_OK);
 
+    StripSession converted{inner.handle(),
+                           v2::display::StripSessionConfig{4u, 2u, lhal_if_v2_pixel_format_rgb565_le()}};
+    ASSERT_TRUE(converted.valid());
+    EXPECT_EQ(converted.mode(), StripSession::Mode::GenericWriteRect);
     NoDirectFbProxy proxy{inner.handle()};
-    StripSession session{proxy.handle(), /*strip_rows=*/4u, /*pool_blocks=*/2u};
+    StripSession session{proxy.handle(), v2::display::StripSessionConfig{4u, 2u}};
+    EXPECT_EQ(session.mode(), StripSession::Mode::GenericWriteRect);
     ASSERT_TRUE(session.valid());
 
     ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);

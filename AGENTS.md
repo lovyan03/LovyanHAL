@@ -1,0 +1,87 @@
+# LovyanHAL for coding agents
+
+This file is for an agent **building an application or driver on top of LovyanHAL v2**.
+For build requirements, packaging rules, C-ABI guarantees, and platform-specific pitfalls,
+read [README.md](README.md) first (it is the source of truth for those rules).
+
+LovyanHAL is a zero-dependency C++17 Hardware Abstraction Layer (GPIO / I2C / SPI / UART /
+I2S / PDM / Display / Touch / Remote) with a fixed C-ABI (`src/lhal_if/v2/`) for safe
+cross-library bus and device sharing.
+
+## What LovyanHAL does NOT do
+
+Do not look for these in this repository; handle them in your application or another library.
+
+- **No 2D/3D software renderer, font engine, image decoder, or UI framework.**
+  LovyanHAL provides display transport (`DisplayHandle`, `StripSession`, `writeRect(Source)`),
+  hardware 2D blitters (`BlitterHandle`), and touch input (`TouchHandle`). Drawing pixels,
+  fonts, and layout belong to your renderer or application.
+- **No application frame loop, networking stack, or filesystem.**
+  Wi-Fi, HTTP, SNTP, NVS, and FAT/LittleFS come from the target SDK.
+- **No automatic global initialization.**
+  Call `lhal::v2::Lovyan_Hal.begin()` (or `AutoBoard::begin(Lovyan_Hal)`) before acquiring
+  buses or pins; acquisitions before `begin()` fail.
+- **No standalone non-IDF host CMake build.**
+  Supported build systems and C++17 requirements are in [README.md](README.md#supported-build-systems--packaging-notes).
+
+## Start from an example
+
+Look at `examples/v2/` before writing boilerplate from scratch:
+
+- `examples/v2/HowToUse/` — minimal single-peripheral starters (`.ino`, Arduino and ESP-IDF compatible).
+- `examples/v2/Advanced/` — `ScopedAccess`, backend selection, bus registry, framed SPI, dynamic bytecode.
+- `examples/v2/Remote/` — POSIX host clients and ESP32 device servers.
+
+> **Packaging note**: `idf_component.yml` excludes `examples/**` from ESP-IDF Component Registry
+> packages. If you are working from an installed IDF component without `examples/`, refer to
+> the matching version/branch of `https://github.com/lovyan03/LovyanHAL`.
+
+## Where to read
+
+| To do this | Read |
+|---|---|
+| Acquire GPIO / I2C / SPI / UART / I2S / PDM | `src/LovyanHAL.hpp`, `examples/v2/HowToUse/` |
+| Auto-detect a supported board (display + touch) | `src/lhal/v2/boards/auto_detect.hpp`, `src/lhal/v2/boards/m5stack/candidates.hpp`, `examples/v2/HowToUse/BoardAutoDetect/` |
+| Drive an SPI or `esp_lcd` display | `src/lhal_if/v2/image/display.hpp`, `examples/v2/HowToUse/Display/` |
+| Stream strips or draw without a full framebuffer | [README.md](README.md#drawing-without-a-full-size-buffer), `src/lhal/v2/hal/display/strip_session.hpp`, `src/lhal/v2/hal/data/waiting_fifo.hpp` |
+| Use a hardware 2D blitter (e.g. ESP32-P4 PPA) | `src/lhal_if/v2/image/blitter.h`, `src/lhal_if/v2/image/blitter.hpp` |
+| Read touch input and apply axis transforms | `src/lhal_if/v2/input/touch.h`, `src/lhal_if/v2/input/touch.hpp`, `src/lhal_if/v2/input/touch_transform.h` |
+| Share buses/displays/touch across libraries via C-ABI | `src/lhal_if/v2/common.h`, `src/lhal_if/v2/bus/i2c.h`, `src/lhal_if/v2/image/display.h`, `src/lhal_if/v2/input/touch.h` |
+| Control remote devices over serial or TCP | `src/LovyanHAL_remote.hpp`, `examples/v2/Remote/` |
+| Inspect or configure the temporary DMA memory pool | `src/lhal/v2/hal/memory/allocator.hpp`, `src/lhal/lhal_config.hpp` |
+| Override compile-time behavior knobs (`LHAL_CONFIG_*`) | `src/lhal/lhal_config.hpp` |
+
+## Key rules and pitfalls
+
+- **Read the platform pitfalls in [README.md](README.md#supported-build-systems--packaging-notes) before writing ESP-IDF code**,
+  especially the `i2c_master` stack requirement (~4.4 KB on NACK paths; default `app_main`
+  stack of 3584 B overflows) and the C-ABI borrowed-handle ownership model.
+- **Read [README.md](README.md#drawing-without-a-full-size-buffer) before combining SPI LCD streaming with other SPI devices**:
+  `PortableSpiDisplay::writeRect(Source)` holds the SPI bus while waiting for pixels, so the
+  producer must not read from an SD card on the same SPI bus.
+- **Public surface only**: depend only on `lhal::v2` (and `lovyan::hal` / `lovyan::variants`
+  aliases), `src/lhal_if/v2/`, and `LHAL_CONFIG_*` macros. Never depend on `detail` namespaces
+  or `_macro/offer_*.inl` internals.
+- **Release what you acquire**: close buses with `close()` when they are only needed for
+  bring-up (see `examples/v2/HowToUse/I2SAudio/`), and scope `ScopedAccess` / accessors tightly
+  so other peripherals on a shared bus are not starved.
+- **Check `AutoBoard::begin()`'s `AutoDetectStatus`**: returns `Ok`, `NotFound`, `Ambiguous`,
+  `Indeterminate`, or `InitFailed` (`NotRun` before `begin()` / after `end()`); on any status
+  other than `Ok`, inspect `lastError()` (see `src/lhal/v2/boards/auto_detect.hpp`).
+- **ESP32-P4 `esp_lcd` component `REQUIRES`**: in ESP-IDF on ESP32-P4, `CMakeLists.txt`
+  automatically adds `esp_lcd` (and PPA/MM helpers when present) to public `REQUIRES`, which
+  makes `SpiDisplay` default to `EspLcdSpiDisplay` unless `LHAL_CONFIG_DISPLAY_ESP_LCD=0`
+  (see `src/lhal/v2/hal/display/display.hpp` and `CMakeLists.txt`).
+
+## Check your work
+
+- **Build first, then distinguish build-only from hardware-verified.**
+  If no target board is attached, stop after verifying the build and explicitly state that the
+  firmware was built and not run on hardware.
+- **Check boot and memory logs on the first hardware run.**
+  Verify that initialization completed cleanly and check internal RAM, internal DMA RAM,
+  PSRAM, and temp-pool status printed at startup (see `Display`, `BoardAutoDetect`, and
+  `I2SAudio` under `examples/v2/HowToUse/`; printed only on `ESP_PLATFORM` after successful
+  initialization when `INFO` logging is enabled).
+- **Do not treat host compilation as hardware proof** for bus timing, DMA placement, stack
+  depth, or peripheral sharing.

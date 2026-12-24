@@ -19,6 +19,7 @@ For API contracts, start at the [specification map](https://github.com/m5stack/M
 | [I2SAudio](HowToUse/I2SAudio/) | M5Stack Core2 V1.1 / CoreS3 speaker (no sound confirmed on CoreS3 yet) | Plays a 440 Hz sine wave |
 | [Bytecode](HowToUse/Bytecode/) | ESP32 / ESP32-S3 (no external wiring) | Runs a `constexpr` ROM script (`cx::makeScript`) with `BytecodeRunner::run()` |
 | [Display](HowToUse/Display/) | ESP32 SPI LCD (SCLK=18, MOSI=23, MISO=19, CS=14, D/C=27, RST=33, BL=32) | Sets up `SpiDisplay` on a shared SPI bus (`esp_lcd` when its headers are available, portable SPI otherwise) and draws via `DisplayHandle` |
+| [BoardAutoDetect](HowToUse/BoardAutoDetect/) | M5Stack Core2 (ESP32), CoreS3 (ESP32-S3), or CoreP4X (ESP32-P4) | Auto-detects the board via `AutoBoard<m5stack::Candidates>`, fills the screen, and logs touch coordinates |
 
 ## Advanced (multi-pattern & advanced APIs)
 

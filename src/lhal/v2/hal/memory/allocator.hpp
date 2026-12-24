@@ -74,6 +74,10 @@ struct AllocatorState {
 
     FixedBlockPool<LHAL_CONFIG_MEMORY_TEMP_BLOCK_SIZE_BYTES, LHAL_CONFIG_MEMORY_TEMP_BLOCK_COUNT> temp_pool;
     std::atomic<size_t> temp_release_count{0};
+#if LHAL_DEBUG_MEMORY_TEMP_STATS
+    std::atomic<size_t> temp_fallback_ok_count{0};
+    std::atomic<size_t> temp_fallback_fail_count{0};
+#endif
     const FallbackOps fallback;
     std::atomic<uint32_t> refs{1};
 };
@@ -195,6 +199,12 @@ public:
     bool hasTempPool() const;
     size_t largestFreeRun() const;
     size_t tempReleaseCount() const;
+#if LHAL_DEBUG_MEMORY_TEMP_STATS
+    /// Diagnostic counters enabled only when LHAL_DEBUG_MEMORY_TEMP_STATS=1.
+    size_t debugTempFallbackOkCount() const;
+    size_t debugTempFallbackFailCount() const;
+    size_t debugTempPoolSearchMissCount() const;
+#endif
 
     /// Returns whether `ptr` is the start of a live temp-pool allocation.
     ///

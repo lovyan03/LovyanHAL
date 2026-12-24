@@ -237,6 +237,11 @@ typedef struct lhal_if_v2_display_handle_s {
  * Optional Extension Contracts (queried via ops->query_ext)
  * ============================================================================ */
 
+/* Reserved for internal extensions shared within a single build.
+ * No stable ABI is implied for IDs in this inclusive range. */
+#define LHAL_IF_V2_DISPLAY_EXT_PRIVATE_BASE 0x4C480000u
+#define LHAL_IF_V2_DISPLAY_EXT_PRIVATE_END  0x4C48FFFFu
+
 /* --- EXT 1: Direct Framebuffer Access (zero-copy CPU read/write) --- */
 #define LHAL_IF_V2_DISPLAY_EXT_DIRECT_FB 0x44535001u
 

@@ -41,6 +41,17 @@ if(COMMAND idf_component_register)
         set(lhal_usb_jtag_req "")
     endif()
 
+    set(lhal_display_req "")
+    # Exposing esp_lcd also changes the default SPI display implementation.
+    idf_build_get_property(lhal_idf_target IDF_TARGET)
+    if(lhal_idf_target STREQUAL "esp32p4")
+        foreach(dep esp_lcd esp_driver_ppa esp_mm esp_hw_support)
+            if("___idf_${dep}" IN_LIST lhal_component_targets)
+                list(APPEND lhal_display_req ${dep})
+            endif()
+        endforeach()
+    endif()
+
     idf_component_register(
         SRCS
             "src/lovyan_hal/v2/core.cpp"
@@ -49,7 +60,7 @@ if(COMMAND idf_component_register)
             "src/lovyan_hal/v2/remote.cpp"
         INCLUDE_DIRS "src"
         PRIV_INCLUDE_DIRS "impl"
-        REQUIRES esp_timer ${lhal_gpio_req} ${lhal_i2c_req} ${lhal_spi_req} ${lhal_uart_req} ${lhal_i2s_req} ${lhal_arduino_req} ${lhal_tinyusb_req} ${lhal_usb_jtag_req}
+        REQUIRES esp_timer ${lhal_gpio_req} ${lhal_i2c_req} ${lhal_spi_req} ${lhal_uart_req} ${lhal_i2s_req} ${lhal_arduino_req} ${lhal_tinyusb_req} ${lhal_usb_jtag_req} ${lhal_display_req}
     )
     target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_17)
 else()

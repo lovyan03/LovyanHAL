@@ -11,6 +11,7 @@
 #define LHAL_V2_HAL_DISPLAY_SPI_DISPLAY_HPP_
 
 #include "detail.hpp"
+#include "deferred_stream.hpp"
 #include "../../../../lhal_if/v2/image/display.hpp"
 #include "../../../../lhal_if/v2/image/display_source.h"
 #if !defined(LHAL_IF_V2_DISPLAY_SOURCE_ABI_ID) || (LHAL_IF_V2_DISPLAY_SOURCE_ABI_ID != 0x02000001u)
@@ -535,7 +536,11 @@ public:
     }
 
 private:
-    friend class StripSession;
+    static PortableSpiDisplay* checkedStream(void* ctx, uint64_t token) noexcept
+    {
+        auto* self = static_cast<PortableSpiDisplay*>(ctx);
+        return self && self->checkToken(token) ? self : nullptr;
+    }
 
     // Precondition: caller (`StripSession`) has validated non-zero w/h within
     // display bounds and `total_bytes == row_bytes(native_format, w) * h`.
@@ -585,11 +590,6 @@ private:
             return recordAccessError(static_cast<lhal_if_v2_status_t>(last->error));
         }
         return stickyAccessError();
-    }
-
-    memory::Allocator* streamAllocator() const noexcept
-    {
-        return _cfg.allocator;
     }
 
     bool streamSupportsDeferred() noexcept
@@ -1388,6 +1388,36 @@ private:
         auto* self = static_cast<PortableSpiDisplay*>(ctx);
         if (self == nullptr || !self->checkToken(token)) {
             return nullptr;
+        }
+        if (ext_id == detail::kPrivateDeferredStreamExtId && self->streamSupportsDeferred()) {
+            static constexpr detail::DeferredStreamExt kDeferredStream{
+                [](void* c, uint64_t t) noexcept {
+                    auto* disp = checkedStream(c, t);
+                    return disp ? disp->_cfg.allocator : nullptr;
+                },
+                [](void* c, uint64_t t, const lhal_if_v2_image_rect_t& r, data::Source& src,
+                   size_t bytes) noexcept -> lhal_if_v2_status_t {
+                    auto* disp = checkedStream(c, t);
+                    if (!disp) return LHAL_IF_V2_CLOSED;
+                    return disp->streamStartWindow(r.x, r.y, r.w, r.h, src, bytes);
+                },
+                [](void* c, uint64_t t) noexcept {
+                    auto* disp = checkedStream(c, t);
+                    return disp && disp->streamPumpBusy();
+                },
+                [](void* c, uint64_t t) noexcept -> result_t<bool> {
+                    auto* disp = checkedStream(c, t);
+                    if (!disp) return lhal::v2::make_unexpected(error::error_t::CLOSED);
+                    return disp->streamWaitStep();
+                },
+                [](void* c, uint64_t t) noexcept -> lhal_if_v2_status_t {
+                    auto* disp = checkedStream(c, t);
+                    if (!disp) return LHAL_IF_V2_CLOSED;
+                    return disp->streamLastError();
+                },
+            };
+
+            return &kDeferredStream;
         }
         if (ext_id == LHAL_IF_V2_DISPLAY_EXT_TRANSFORM) {
             return &kExtTransform;

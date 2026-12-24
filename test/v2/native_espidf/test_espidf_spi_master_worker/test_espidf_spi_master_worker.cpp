@@ -4081,7 +4081,23 @@ TEST(EspidfSpiMaster, StripSessionSpiPipelineOddHeightOutOfOrderAndFinish)
     display::PortableSpiDisplay disp;
     ASSERT_EQ(disp.begin(spi::BusHandle{base.token}, cfg), LHAL_IF_V2_OK);
 
-    display::StripSession session{disp, /*strip_rows=*/1u, /*pool_blocks=*/3u};
+    const auto handle  = disp.handle();
+    const auto* stream = static_cast<const display::detail::DeferredStreamExt*>(
+        handle.queryExt(display::detail::kPrivateDeferredStreamExtId));
+    ASSERT_NE(stream, nullptr);
+    {
+        display::StripSession legacy{handle, 1u, 3u};
+        ASSERT_TRUE(legacy.valid());
+        EXPECT_EQ(legacy.mode(), display::StripSession::Mode::GenericWriteRect);
+    }
+    const display::StripSessionConfig config{1u, 3u, cfg.native_format};
+    {
+        display::StripSession converted{handle,
+                                        display::StripSessionConfig{1u, 3u, lhal_if_v2_pixel_format_rgb565_le()}};
+        ASSERT_TRUE(converted.valid());
+        EXPECT_EQ(converted.mode(), display::StripSession::Mode::GenericWriteRect);
+    }
+    display::StripSession session{handle, config};
     ASSERT_TRUE(session.valid());
     EXPECT_EQ(session.mode(), display::StripSession::Mode::SpiPipeline);
     EXPECT_EQ(session.stripCount(), kH);
@@ -4126,6 +4142,20 @@ TEST(EspidfSpiMaster, StripSessionSpiPipelineOddHeightOutOfOrderAndFinish)
         }
     }
     disp.end();
+    const auto raw = handle.raw;
+    EXPECT_EQ(handle.queryExt(display::detail::kPrivateDeferredStreamExtId), nullptr);
+    EXPECT_EQ(stream->allocator(raw.ctx, raw.token), nullptr);
+    EXPECT_FALSE(stream->pumpBusy(raw.ctx, raw.token));
+    EXPECT_EQ(stream->lastError(raw.ctx, raw.token), LHAL_IF_V2_CLOSED);
+    auto step = stream->waitStep(raw.ctx, raw.token);
+    ASSERT_FALSE(step.has_value());
+    EXPECT_EQ(step.error(), error::error_t::CLOSED);
+    const uint8_t pixel[2]{};
+    data::MemorySource source{data::ConstDataSpan{pixel, sizeof(pixel)}};
+    EXPECT_EQ(stream->startStream(raw.ctx, raw.token, {0, 0, 1, 1}, source, sizeof(pixel)), LHAL_IF_V2_CLOSED);
+    display::StripSession stale{handle, config};
+    EXPECT_FALSE(stale.valid());
+    EXPECT_EQ(stale.lastError(), LHAL_IF_V2_CLOSED);
 }
 
 TEST(EspidfSpiMaster, StripSessionSpiPipelinePartialCommitFinishDoesNotDeadlock)

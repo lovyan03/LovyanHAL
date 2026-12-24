@@ -23,6 +23,11 @@ void* FixedBlockPool<BlockSize, BlockCount>::allocate(size_t size)
     lockPool();
     void* result = search(needed);
     unlockPool();
+#if LHAL_DEBUG_MEMORY_TEMP_STATS
+    if (result == nullptr) {
+        search_miss_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
     return result;
 }
 

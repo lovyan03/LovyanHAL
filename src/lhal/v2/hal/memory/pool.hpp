@@ -2,6 +2,8 @@
 #ifndef LHAL_HAL_V2_MEMORY_POOL_HPP_
 #define LHAL_HAL_V2_MEMORY_POOL_HPP_
 
+#include "../../../lhal_config.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -62,6 +64,12 @@ public:
     size_t usedBlocks() const;
     size_t freeSingleBlocks() const;
     size_t largestFreeRun() const;
+#if LHAL_DEBUG_MEMORY_TEMP_STATS
+    size_t searchMissCount() const
+    {
+        return search_miss_count_.load(std::memory_order_relaxed);
+    }
+#endif
 
     bool hasStorage() const
     {
@@ -131,6 +139,9 @@ private:
 #endif
     uint32_t bitmap_ = 0;
     uint8_t block_counts_[BlockCount]{};
+#if LHAL_DEBUG_MEMORY_TEMP_STATS
+    std::atomic<size_t> search_miss_count_{0};
+#endif
     /*!
       Task-context only. Calling from an ISR on a single-core system will
       deadlock immediately because the ISR preempts the task that holds the
