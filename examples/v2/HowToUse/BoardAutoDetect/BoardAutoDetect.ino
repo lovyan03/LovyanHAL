@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT
+// =============================================================================
+// LovyanHAL — HowToUse / BoardAutoDetect
+//
+// Auto-detects the current M5Stack board at runtime using `AutoBoard` and
+// `m5stack::Candidates`, initializes its display and touch controller, fills
+// the screen with a solid color, and logs touch points in `loop()`.
+//
+// Supported targets (via `m5stack::Candidates`):
+//   - ESP32    : M5Stack Core2
+//   - ESP32-S3 : M5Stack CoreS3
+//   - ESP32-P4 : M5Stack CoreP4X
+// =============================================================================
+
+#if !defined(ARDUINO) && defined(ESP_PLATFORM)
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
+
+#include <LovyanHAL.hpp>
+#include <lhal/v2/boards/auto_detect.hpp>
+#include <lhal/v2/boards/m5stack/candidates.hpp>
+
+#include <cstdint>
+
+namespace {
+
+lhal::v2::boards::AutoBoard<lhal::v2::boards::m5stack::Candidates> g_board;
+lhal::v2::display::DisplayHandle g_display{};
+lhal::v2::input::TouchHandle g_touch{};
+
+inline uint16_t rgb565ForFormat(lhal_if_v2_pixel_format_t fmt, uint8_t r8, uint8_t g8, uint8_t b8)
+{
+    const uint16_t le =
+        static_cast<uint16_t>((static_cast<uint16_t>(r8 & 0xF8u) << 8) | (static_cast<uint16_t>(g8 & 0xFCu) << 3) |
+                              (static_cast<uint16_t>(b8) >> 3));
+    if (lhal_if_v2_pixel_format_equals(fmt, lhal_if_v2_pixel_format_rgb565_be())) {
+        return static_cast<uint16_t>((le >> 8) | (le << 8));
+    }
+    return le;
+}
+
+}  // namespace
+
+void setup()
+{
+    (void)lhal::v2::console::begin();
+
+    const auto status = g_board.begin(lhal::v2::Lovyan_Hal);
+    if (status != lhal::v2::boards::AutoDetectStatus::Ok) {
+        LHAL_LOGE("app", "AutoBoard::begin failed (status=%d): %s", static_cast<int>(status), g_board.lastError());
+        return;
+    }
+
+    LHAL_LOGI("app", "Detected board: %s (displays=%u, touches=%u)", g_board.name(),
+              static_cast<unsigned>(g_board.displayCount()), static_cast<unsigned>(g_board.touchCount()));
+
+    g_display = g_board.display(0);
+    g_touch   = g_board.touchForDisplay(0);
+
+    if (g_display.valid()) {
+        lhal_if_v2_display_info_t info{};
+        if (g_display.getInfo(info) == LHAL_IF_V2_OK) {
+            const uint16_t bg = rgb565ForFormat(info.native_format, 24, 64, 128);
+            (void)g_display.fillRect({0, 0, info.width, info.height}, bg, 0u);
+            (void)g_display.flush();
+            LHAL_LOGI("app", "Display ready: %ux%u", static_cast<unsigned>(info.width),
+                      static_cast<unsigned>(info.height));
+        }
+    }
+}
+
+void loop()
+{
+    if (g_touch.valid()) {
+        lhal_if_v2_touch_point_t points[2]{};
+        lhal_if_v2_touch_frame_t frame{};
+        if (g_touch.read(points, 2, frame) == LHAL_IF_V2_OK && frame.count > 0 &&
+            lhal_if::v2::isTouchContact(points[0])) {
+            LHAL_LOGI("app", "Touch: (%u, %u) count=%u", static_cast<unsigned>(points[0].x),
+                      static_cast<unsigned>(points[0].y), static_cast<unsigned>(frame.count));
+        }
+    }
+    lhal::v2::runtime::delayMs(50);
+}
+
+#if !defined(ARDUINO) && defined(ESP_PLATFORM)
+static void example_task(void*)
+{
+    setup();
+    for (;;) {
+        loop();
+    }
+}
+
+extern "C" void app_main(void)
+{
+#if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
+    xTaskCreate(example_task, "example", 4096, nullptr, 1, nullptr);
+#else
+    xTaskCreatePinnedToCore(example_task, "example", 4096, nullptr, 1, nullptr, 1);
+#endif
+}
+#elif !defined(ARDUINO)
+int main(void)
+{
+    setup();
+    return 0;
+}
+#endif

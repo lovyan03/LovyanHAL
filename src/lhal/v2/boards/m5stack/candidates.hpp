@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "../board.hpp"
+#ifdef ESP_PLATFORM
+#include <sdkconfig.h>
+#endif
+#if defined(CONFIG_IDF_TARGET_ESP32)
+#include "esp32/core2.hpp"
+namespace lhal::v2::boards::m5stack {
+using Candidates = BoardList<Core2>;
+}
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+#include "esp32s3/cores3.hpp"
+namespace lhal::v2::boards::m5stack {
+using Candidates = BoardList<CoreS3>;
+}
+#elif defined(CONFIG_IDF_TARGET_ESP32P4)
+#include "esp32p4/corep4x.hpp"
+namespace lhal::v2::boards::m5stack {
+using Candidates = BoardList<CoreP4X>;
+}
+#else
+namespace lhal::v2::boards::m5stack {
+using Candidates = BoardList<>;
+}
+#endif

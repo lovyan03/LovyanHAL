@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "../i2c_util.hpp"
+
+#include <lhal/v2/hal/display/display.hpp>
+#include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
+#include <lhal/v2/hal/input/touch_cst3530.hpp>
+#include <lhal/v2/variants/frameworks/espidf/hal/display/esp_lcd_display.hpp>
+#include <lhal/v2/variants/frameworks/espidf/hal/display/esp_ppa_blitter.hpp>
+#include <esp_cache.h>
+#include <esp_lcd_mipi_dsi.h>
+#include <esp_lcd_panel_io.h>
+#include <esp_lcd_panel_ops.h>
+#include <esp_ldo_regulator.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include <cstdio>
+#include <cstring>
+#include <optional>
+
+namespace lhal::v2::boards::m5stack {
+
+class CoreP4X final : public BoardDevices {
+public:
+    CoreP4X()                          = default;
+    CoreP4X(const CoreP4X&)            = delete;
+    CoreP4X& operator=(const CoreP4X&) = delete;
+    ~CoreP4X()
+    {
+        end();
+    }
+
+    const char* name() const noexcept
+    {
+        return "M5Stack CoreP4X";
+    }
+
+    static ProbeResult probe(Hal& hal) noexcept
+    {
+        return probeIds(hal, 11, 9, 100000, {{0x6E, 0x00, 0x50}});
+    }
+
+    bool begin(Hal& hal = getDefaultHal())
+    {
+        end();
+        hal_              = &hal;
+        const auto status = hal.begin();
+        if (!status.has_value()) {
+            std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
+            return false;
+        }
+        if (!initCoreP4XPowerAndBacklight(hal)) return false;
+        touch_state_ = initTouch(hal) ? SlotState::Ready : SlotState::Failed;
+        panel_state_ = initDisplay() ? SlotState::Ready : SlotState::Failed;
+        if (panel_state_ == SlotState::Ready) display_ = display_device_.handle();
+        return true;
+    }
+
+    void end() noexcept
+    {
+        touch_handle_ = {};
+        display_      = {};
+        touch_.end();
+        touch_int_ok_ = false;
+        display_device_.end();
+        blitter_.reset();
+        ppa_.end();
+        if (dpi_panel_) esp_lcd_panel_del(dpi_panel_);
+        if (dbi_io_) esp_lcd_panel_io_del(dbi_io_);
+        if (dsi_bus_) esp_lcd_del_dsi_bus(dsi_bus_);
+        if (phy_power_) esp_ldo_release_channel(phy_power_);
+        dpi_panel_   = nullptr;
+        dbi_io_      = nullptr;
+        dsi_bus_     = nullptr;
+        phy_power_   = nullptr;
+        framebuffer_ = nullptr;
+        if (hal_ && i2c_owned_) (void)hal_->I2C.close(i2c_bus_);
+        i2c_owned_   = false;
+        i2c_bus_     = {};
+        hal_         = nullptr;
+        panel_state_ = touch_state_ = SlotState::NotStarted;
+        last_error_[0]              = 0;
+    }
+
+private:
+    Hal* hal_       = nullptr;
+    bool i2c_owned_ = false;
+
+    using EspLcdDisplay       = variants::frameworks::espidf::display::EspLcdDisplay;
+    using EspLcdDisplayConfig = variants::frameworks::espidf::display::EspLcdDisplayConfig;
+    using EspPpaBlitter       = variants::frameworks::espidf::display::EspPpaBlitter;
+    using EspPpaBlitterConfig = variants::frameworks::espidf::display::EspPpaBlitterConfig;
+
+    static constexpr int kScreenW = 480;
+    static constexpr int kScreenH = 480;
+    i2c::BusHandle i2c_bus_{};
+    input::Cst3530Touch touch_{};
+    gpio::Pin touch_int_{};
+    bool touch_int_ok_                  = false;
+    esp_ldo_channel_handle_t phy_power_ = nullptr;
+    esp_lcd_dsi_bus_handle_t dsi_bus_   = nullptr;
+    esp_lcd_panel_io_handle_t dbi_io_   = nullptr;
+    esp_lcd_panel_handle_t dpi_panel_   = nullptr;
+    void* framebuffer_                  = nullptr;
+    EspPpaBlitter ppa_{};
+    display::CpuBlitter cpu_blitter_{};
+    std::optional<display::FallbackBlitter> blitter_{};
+    EspLcdDisplay display_device_{};
+
+    bool i2cWrite16Le(i2c::MasterAccessor& device, uint8_t reg, uint16_t value)
+    {
+        const uint8_t bytes[] = {reg, static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8)};
+        const auto status     = device.write(bytes, sizeof(bytes));
+        if (!status.has_value()) {
+            std::snprintf(last_error_, sizeof(last_error_), "I2C write16 0x%02x=0x%04x err=%d", reg, value,
+                          static_cast<int>(status.error()));
+        }
+        return status.has_value();
+    }
+
+    bool initCoreP4XPowerAndBacklight(Hal& hal)
+    {
+        auto i2c =
+            bus::detail::PoolBusAcquisition::acquire(hal.I2C, i2c::BusConfig{}.setPinSda(11).setPinScl(9), i2c_owned_);
+        if (!i2c.has_value()) {
+            std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
+            return false;
+        }
+        i2c_bus_ = i2c.value();
+
+        i2c::MasterAccessor pm1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x6E).setFreq(100000)};
+        i2c::MasterAccessor ioe1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x4F).setFreq(100000)};
+
+        bool ok = true;
+        ok      = ok && i2cWrite8(last_error_, pm1, 0x09, 0x00);
+        ok      = ok && i2cWrite8(last_error_, pm1, 0x0A, 0x00);
+        ok      = ok && checkUpdate(last_error_, pm1.modifyRegister8(0x06, 0x00, 0x08));
+
+        ok = ok && i2cWrite8(last_error_, ioe1, 0x23, 0x00);
+        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x13, 0x80, 0x00));
+        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x14, 0x07, 0x00));
+        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x14, 0x08, 0x00));
+        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x03, 0x00, 0x80));
+        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x04, 0x00, 0x07));
+        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x04, 0x00, 0x08));
+        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x05, 0x00, 0x80));
+        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x06, 0x00, 0x07));
+        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x06, 0x00, 0x08));
+        ok = ok && i2cWrite16Le(ioe1, 0x25, 1000u);
+        // Backlight brightness = 90/255
+        const uint16_t duty = static_cast<uint16_t>((90u << 4) | (90u >> 4));
+        ok                  = ok && i2cWrite16Le(ioe1, 0x1B, static_cast<uint16_t>(0x8000u | duty));
+        vTaskDelay(pdMS_TO_TICKS(150));
+        return ok;
+    }
+
+    static bool readTouchIntActive(void* ctx) noexcept
+    {
+        return !static_cast<CoreP4X*>(ctx)->touch_int_.read();
+    }
+
+    bool initTouch(Hal& hal)
+    {
+        auto int_pin = hal.Gpio.tryGetPin(1);
+        if (int_pin.has_value()) {
+            touch_int_    = int_pin.value();
+            touch_int_ok_ = touch_int_.setMode(types::gpio_mode_t::Input).has_value();
+        }
+        input::Cst3530Config cfg{};
+        cfg.i2c_addr        = 0x58u;
+        cfg.freq_hz         = 400000u;
+        cfg.lock_wait_us    = 50000u;
+        cfg.min_x           = 0;
+        cfg.max_x           = kScreenW - 1;
+        cfg.min_y           = 0;
+        cfg.max_y           = kScreenH - 1;
+        cfg.max_points      = 5u;
+        cfg.axis            = {false, true, true};  // CoreP4X panel is 180 deg rotated relative to CST3530
+        cfg.read_int_active = touch_int_ok_ ? &readTouchIntActive : nullptr;
+        cfg.gpio_ctx        = this;
+        const auto rc       = touch_.begin(i2c_bus_, cfg);
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "Cst3530Touch.begin err=%d", static_cast<int>(rc));
+            return false;
+        }
+        touch_handle_ = touch_.handle();
+        return true;
+    }
+
+    bool sendSt7102InitList(const uint8_t* params)
+    {
+        size_t len = 0;
+        while (0 != (len = params[0])) {
+            const esp_err_t err = esp_lcd_panel_io_tx_param(dbi_io_, params[1], &params[2], len - 1);
+            if (err != ESP_OK) {
+                std::snprintf(last_error_, sizeof(last_error_), "dsi tx_param 0x%02x err=0x%x", params[1],
+                              static_cast<unsigned>(err));
+                return false;
+            }
+            params += len + 1;
+        }
+        return true;
+    }
+
+    bool initDisplay()
+    {
+        esp_ldo_channel_config_t ldo_cfg{};
+        ldo_cfg.chan_id    = 3;
+        ldo_cfg.voltage_mv = 2500;
+        if (esp_ldo_acquire_channel(&ldo_cfg, &phy_power_) != ESP_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "esp_ldo_acquire_channel failed");
+            return false;
+        }
+
+        esp_lcd_dsi_bus_config_t bus_cfg{};
+        bus_cfg.bus_id             = 0;
+        bus_cfg.num_data_lanes     = 2;
+        bus_cfg.lane_bit_rate_mbps = 600;
+        if (esp_lcd_new_dsi_bus(&bus_cfg, &dsi_bus_) != ESP_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_new_dsi_bus failed");
+            return false;
+        }
+
+        esp_lcd_dbi_io_config_t dbi_cfg{};
+        dbi_cfg.virtual_channel = 0;
+        dbi_cfg.lcd_cmd_bits    = 8;
+        dbi_cfg.lcd_param_bits  = 8;
+        if (esp_lcd_new_panel_io_dbi(dsi_bus_, &dbi_cfg, &dbi_io_) != ESP_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_new_panel_io_dbi failed");
+            return false;
+        }
+
+        esp_lcd_dpi_panel_config_t dpi_cfg{};
+        dpi_cfg.virtual_channel                = 0;
+        dpi_cfg.dpi_clk_src                    = MIPI_DSI_DPI_CLK_SRC_DEFAULT;
+        dpi_cfg.dpi_clock_freq_mhz             = 24;
+        dpi_cfg.pixel_format                   = LCD_COLOR_PIXEL_FORMAT_RGB565;
+        dpi_cfg.num_fbs                        = 1;
+        dpi_cfg.video_timing.h_size            = kScreenW;
+        dpi_cfg.video_timing.v_size            = kScreenH;
+        dpi_cfg.video_timing.hsync_back_porch  = 40;
+        dpi_cfg.video_timing.hsync_pulse_width = 2;
+        dpi_cfg.video_timing.hsync_front_porch = 40;
+        dpi_cfg.video_timing.vsync_back_porch  = 8;
+        dpi_cfg.video_timing.vsync_pulse_width = 4;
+        dpi_cfg.video_timing.vsync_front_porch = 200;
+        dpi_cfg.flags.use_dma2d                = false;
+        if (esp_lcd_new_panel_dpi(dsi_bus_, &dpi_cfg, &dpi_panel_) != ESP_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_new_panel_dpi failed");
+            return false;
+        }
+        if (esp_lcd_panel_init(dpi_panel_) != ESP_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_panel_init failed");
+            return false;
+        }
+
+        // ST7102 panel initialization sequence
+        static constexpr uint8_t list0[] = {
+            4,    0x99, 0x71, 0x02, 0xA2, 4,    0x99, 0x71, 0x02, 0xA3, 4,    0x99, 0x71, 0x02, 0xA4, 2,    0x78, 0x21,
+            2,    0x79, 0xCF, 8,    0xB0, 0x22, 0x43, 0x1E, 0x43, 0x2F, 0x57, 0x57, 3,    0xB7, 0x7D, 0x7D, 3,    0xBF,
+            0x7A, 0x7A, 38,   0xC8, 0x00, 0x00, 0x13, 0x23, 0x3E, 0x00, 0x6A, 0x03, 0xB0, 0x06, 0x11, 0x0F, 0x07, 0x85,
+            0x03, 0x21, 0xD5, 0x01, 0x18, 0x00, 0x22, 0x56, 0x0F, 0x98, 0x0A, 0x32, 0xF8, 0x0D, 0x48, 0x0F, 0xF3, 0x80,
+            0x0F, 0xAC, 0xC1, 0x03, 0xC4, 38,   0xC9, 0x00, 0x00, 0x13, 0x23, 0x3E, 0x00, 0x6A, 0x03, 0xB0, 0x06, 0x11,
+            0x0F, 0x07, 0x85, 0x03, 0x21, 0xD5, 0x01, 0x18, 0x00, 0x22, 0x56, 0x0F, 0x98, 0x0A, 0x32, 0xF8, 0x0D, 0x48,
+            0x0F, 0xF3, 0x80, 0x0F, 0xAC, 0xC1, 0x03, 0xC4, 7,    0xD7, 0x10, 0x0C, 0x02, 0x19, 0x40, 0x40, 33,   0xA3,
+            0x40, 0x03, 0x80, 0xCF, 0x44, 0x00, 0x00, 0x00, 0x02, 0x05, 0x6F, 0x6F, 0x00, 0x1A, 0x00, 0x45, 0x05, 0x00,
+            0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x02, 0x20, 0x52, 0x00, 0x05, 0x00, 0x00, 0xFF, 45,   0xA6, 0x02, 0x00,
+            0x24, 0x55, 0x35, 0x00, 0x38, 0x00, 0x97, 0x97, 0x00, 0x24, 0x55, 0x36, 0x00, 0x37, 0x00, 0x97, 0x97, 0x02,
+            0xAC, 0x51, 0x3A, 0x00, 0x00, 0x00, 0x97, 0x97, 0x00, 0xAC, 0x21, 0x00, 0x0B, 0x00, 0x00, 0x97, 0x97, 0x00,
+            0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 49,   0xA7, 0x19, 0x19, 0x00, 0x64, 0x40, 0x07, 0x16, 0x40, 0x00, 0x04,
+            0x03, 0x97, 0x97, 0x00, 0x64, 0x40, 0x25, 0x34, 0x00, 0x00, 0x02, 0x01, 0x97, 0x97, 0x00, 0x64, 0x40, 0x4B,
+            0x5A, 0x00, 0x00, 0x02, 0x01, 0x97, 0x97, 0x00, 0x24, 0x40, 0x69, 0x78, 0x00, 0x00, 0x00, 0x00, 0x97, 0x97,
+            0x00, 0x44, 38,   0xAC, 0x11, 0x08, 0x13, 0x0A, 0x18, 0x1A, 0x1B, 0x00, 0x06, 0x03, 0x19, 0x1B, 0x1B, 0x1B,
+            0x18, 0x1B, 0x10, 0x09, 0x12, 0x0B, 0x18, 0x1A, 0x1B, 0x02, 0x06, 0x01, 0x19, 0x1B, 0x1B, 0x1B, 0x18, 0x1B,
+            0xFF, 0x67, 0xFF, 0x67, 0x00, 8,    0xAD, 0xCC, 0x40, 0x46, 0x11, 0x04, 0x6F, 0x6F, 15,   0xE8, 0x30, 0x07,
+            0x00, 0xB3, 0xB3, 0x9C, 0x00, 0xE2, 0x04, 0x00, 0x00, 0x00, 0x00, 0xEF, 3,    0x75, 0x03, 0x04, 34,   0xE7,
+            0x8B, 0x3C, 0x00, 0x0C, 0xF0, 0x5D, 0x00, 0x5D, 0x00, 0x5D, 0x00, 0x5D, 0x00, 0xFF, 0x00, 0x08, 0x7B, 0x00,
+            0x00, 0xC8, 0x6A, 0x5A, 0x08, 0x1A, 0x3C, 0x00, 0x71, 0x01, 0x8C, 0x01, 0x7F, 0xF0, 0x22, 10,   0xE9, 0x3C,
+            0x7F, 0x08, 0x07, 0x1A, 0x7A, 0x22, 0x1A, 0x33, 0,
+        };
+        static constexpr uint8_t list1[] = {1, 0x11, 0};
+        static constexpr uint8_t list2[] = {2, 0x36, 0x03, 1, 0x29, 0};
+        static constexpr uint8_t list3[] = {2, 0x35, 0x00, 1, 0x29, 0};
+
+        if (!sendSt7102InitList(list0)) return false;
+        if (!sendSt7102InitList(list1)) return false;
+        vTaskDelay(pdMS_TO_TICKS(20));
+        if (!sendSt7102InitList(list2)) return false;
+        vTaskDelay(pdMS_TO_TICKS(20));
+        if (!sendSt7102InitList(list3)) return false;
+
+        if (esp_lcd_dpi_panel_get_frame_buffer(dpi_panel_, 1, &framebuffer_) != ESP_OK || framebuffer_ == nullptr) {
+            std::snprintf(last_error_, sizeof(last_error_), "get_frame_buffer(1) failed");
+            return false;
+        }
+        constexpr size_t kFbBytes = static_cast<size_t>(kScreenW) * kScreenH * 2u;
+        std::memset(framebuffer_, 0, kFbBytes);
+        (void)esp_cache_msync(framebuffer_, kFbBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+
+        EspPpaBlitterConfig ppa_cfg{};
+        ppa_cfg.addDstRegion(framebuffer_, kFbBytes);
+        const lhal_if_v2_status_t pst = ppa_.begin(ppa_cfg);
+        if (pst != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "EspPpaBlitter::begin err=%d", static_cast<int>(pst));
+            return false;
+        }
+
+        blitter_.emplace(ppa_.handle(), cpu_blitter_.handle(),
+                         &variants::frameworks::espidf::display::espPpaFallbackCacheSync);
+
+        EspLcdDisplayConfig disp_cfg(dpi_panel_, kScreenW, kScreenH, lhal_if_v2_pixel_format_rgb565_le());
+        disp_cfg.setDirectFb(framebuffer_).setBlitter(blitter_->handle());
+        const lhal_if_v2_status_t dst = display_device_.begin(disp_cfg);
+        if (dst != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "EspLcdDisplay::begin err=%d", static_cast<int>(dst));
+            return false;
+        }
+
+        return true;
+    }
+};
+
+}  // namespace lhal::v2::boards::m5stack

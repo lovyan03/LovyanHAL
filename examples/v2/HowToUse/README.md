@@ -12,5 +12,6 @@ For multi-pattern and advanced usage, see [`../Advanced/`](../Advanced/); for re
 | [I2SAudio](I2SAudio/) | M5Stack Core2 V1.1 / CoreS3 speaker (no sound confirmed on CoreS3 yet) | Plays a 440 Hz sine wave |
 | [Bytecode](Bytecode/) | ESP32 / ESP32-S3 (no external wiring) | Runs a `constexpr` ROM script (`cx::makeScript`) directly from flash |
 | [Display](Display/) | ESP32 SPI LCD (SCLK=18, MOSI=23, MISO=19, CS=14, D/C=27, RST=33, BL=32) | Sets up `SpiDisplay` on a shared SPI bus (`esp_lcd` when its headers are available, portable SPI otherwise) and draws color bars + animated tile via `DisplayHandle` |
+| [BoardAutoDetect](BoardAutoDetect/) | M5Stack Core2 (ESP32), CoreS3 (ESP32-S3), or CoreP4X (ESP32-P4) | Auto-detects the board via `AutoBoard<m5stack::Candidates>`, fills the screen, and logs touch coordinates |
 
 For API contracts, start at the [specification map](https://github.com/m5stack/M5HAL/blob/v2/spec/README.md) (written for M5HAL, which ships this same core).
