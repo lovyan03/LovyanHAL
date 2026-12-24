@@ -2,6 +2,9 @@
 #ifndef LHAL_DATA_MUX_HPP_
 #define LHAL_DATA_MUX_HPP_
 
+#include "lhal/lhal_config.hpp"
+#include <memory>
+#include <new>
 #include "../data.hpp"
 #include "../frame/frame.hpp"
 #include "../memory/allocator.hpp"
@@ -13,6 +16,16 @@
 #include <cstring>
 
 namespace lhal::v2::data {
+
+namespace detail {
+// Keep control traffic flowing while the sink is blocked. Stream data
+// and asynchronous responses can retry on the next poll.
+inline constexpr size_t kReservedControlBlocks = 2;
+inline bool hasMuxOutputRoom(const BlockSource& output)
+{
+    return output.blockCount() + kReservedControlBlocks < BlockSource::kMaxBlocks;
+}
+}  // namespace detail
 
 // ---------------------------------------------------------------------------
 // MuxFrameEncoder — Source-pull model encoder using the new frame format.
@@ -26,7 +39,8 @@ namespace lhal::v2::data {
 // ---------------------------------------------------------------------------
 class MuxFrameEncoder {
 public:
-    static constexpr size_t kMaxStreams = 16;
+    static constexpr size_t kMaxStreams = LHAL_CONFIG_MUX_MAX_STREAMS;
+    static_assert(kMaxStreams > 0 && kMaxStreams <= 16);
 
     MuxFrameEncoder();
 
@@ -157,7 +171,8 @@ private:
 // ---------------------------------------------------------------------------
 class MuxFrameDecoder {
 public:
-    static constexpr size_t kMaxStreams = 16;
+    static constexpr size_t kMaxStreams = LHAL_CONFIG_MUX_MAX_STREAMS;
+    static_assert(kMaxStreams > 0 && kMaxStreams <= 16);
 
     // Upper bound of decode iterations per pump() call. Without a bound a
     // peer that keeps the wire busy (e.g. a GPIO event flood arriving faster
@@ -223,8 +238,8 @@ public:
       Returns SIZE_MAX when no block-mode stream is active. The credit
       notifier caps the advertised credit with this value so a peer is
       never granted more frames than a block stream can actually queue
-      (`BlockSource::kMaxBlocks`, 32 blocks matching the default 8 KiB
-      temp pool).
+      (LHAL_CONFIG_MUX_STREAM_MAX_BLOCKS). This limit does not resize
+      the fixed 32-entry BlockSource array.
      */
     size_t blockStreamFreeSlots() const;
     bool blockStreamQueued(uint8_t stream_id, uint8_t& out_blocks) const
@@ -233,7 +248,7 @@ public:
             _streams[stream_id].discarding) {
             return false;
         }
-        const size_t n = _streams[stream_id].blocks.blockCount();
+        const size_t n = _streams[stream_id].blocks->blockCount();
         out_blocks     = n > 255 ? uint8_t{255} : static_cast<uint8_t>(n);
         return true;
     }
@@ -278,9 +293,29 @@ public:
         return _credit_readvertise_epoch;
     }
 
+    /*!
+      @brief Decode the frames that have arrived and return how many.
+
+      Waits (as the Source's own timeout allows) at most for the first frame,
+      and only for its missing bytes. Once it has made progress it returns
+      instead of waiting for more: the caller's other work, such as sending
+      Credit and responses, happens between calls.
+     */
     lhal::v2::result_t<size_t> pump(Source& wire_in);
 
     void releaseAll();
+
+    /*!
+      @brief Hold Data for streams that are about to be created.
+
+      One bit per stream ID. A Data frame for a set bit whose stream has
+      no destination yet stays on the wire, and pump() stops in front of
+      it, instead of being dropped as stale. The owner of a request that
+      will create the stream sets the bit while the request waits and
+      clears it afterwards. Set block_active across a session change to
+      hold Data even if the old session still owns the destination. Cleared by releaseAll().
+     */
+    void setHeldStreamMask(uint16_t mask, bool block_active = false);
 
     ~MuxFrameDecoder();
 
@@ -290,13 +325,11 @@ public:
     MuxFrameDecoder& operator=(MuxFrameDecoder&&)      = delete;
 
 private:
+    static constexpr size_t kStreamBlocks = LHAL_CONFIG_MUX_STREAM_MAX_BLOCKS;
+    static_assert(kStreamBlocks > 0 && kStreamBlocks <= BlockSource::kMaxBlocks);
     struct Stream {
-        Stream() : blocks{BlockSource::DeferredAllocatorBinding{}}
-        {
-        }
-
         RingFIFO ring;
-        BlockSource blocks;
+        std::unique_ptr<BlockSource> blocks;
         Sink* direct_sink  = nullptr;
         uint8_t* owned_buf = nullptr;
         bool active        = false;
@@ -315,8 +348,9 @@ private:
     bool deliverBlockData(Stream& s, ConstDataSpan payload);
 
     lhal::v2::result_t<bool> beginPendingFrame(Source& wire_in, ConstDataSpan bytes);
-    lhal::v2::result_t<bool> fillPendingFrame(Source& wire_in);
+    lhal::v2::result_t<bool> fillPendingFrame(Source& wire_in, bool may_wait);
     void updatePendingFrameNeed();
+    static size_t frameBytesNeeded(ConstDataSpan head);
     void consumePendingFrame(size_t consumed);
     void clearPendingFrame();
     // True when the previous byte was a lone zero (consumed as Padding) and
@@ -343,6 +377,9 @@ private:
     // wait can return the 0x00 of a Delimiter alone; its 0x55, arriving in
     // a later read, must not then start a frame of length 85.
     bool _after_zero = false;
+    static_assert(kMaxStreams <= 16, "_held_stream_mask has one bit per stream ID");
+    uint16_t _held_stream_mask = 0;
+    bool _held_block_active    = false;
 };
 
 }  // namespace lhal::v2::data

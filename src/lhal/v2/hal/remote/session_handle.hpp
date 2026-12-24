@@ -134,7 +134,7 @@ public:
 
         error::error_t error() const
         {
-            return _locked ? error::error_t::CLOSED : _error;
+            return _locked ? error::error_t::OK : _error;
         }
 
         RemoteSession& session() const
@@ -159,6 +159,11 @@ public:
         explicit ConcurrentLease(RemoteSessionHandle& handle, uint32_t timeout_ms = types::TIMEOUT_FOREVER)
             : _handle{&handle}
         {
+            const auto self = runtime::currentTaskId();
+            if (self != nullptr && handle._owner_task.load(std::memory_order_acquire) == self) {
+                _error = error::error_t::TIMEOUT_ERROR;
+                return;
+            }
             if (handle._closing.load(std::memory_order_acquire)) {
                 _error = error::error_t::CLOSED;
                 return;
@@ -245,7 +250,6 @@ public:
         while (_concurrent_leases.load(std::memory_order_acquire) != 0) {
             runtime::delayMs(1);
         }
-        _owner_task.store(runtime::currentTaskId(), std::memory_order_release);
         _session = nullptr;
         _session_atomic.store(nullptr, std::memory_order_release);
         _owner_task.store(nullptr, std::memory_order_release);

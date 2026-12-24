@@ -496,7 +496,7 @@ result_t<void> Server::completePendingStream(PendingStreamTransfer& stream, data
 
 result_t<void> Server::flushPendingStreamResponse(PendingStreamTransfer& stream, data::MuxFrameEncoder& enc)
 {
-    if ((stream.seq & 0x80) == 0 && enc.output().blockCount() >= data::BlockSource::kMaxBlocks) return {};
+    if ((stream.seq & 0x80) == 0 && !data::detail::hasMuxOutputRoom(enc.output())) return {};
     const uint8_t done_seq = stream.seq;
     auto sent              = writeDeferredResponse(enc, stream);
     if (sent.has_value()) {
@@ -722,7 +722,7 @@ result_t<void> Server::pollPendingStreamSlot(PendingStreamTransfer& stream, data
         const size_t want_rx = (stream.kind == types::bus_kind_t::UART && need_tx)
                                    ? 0
                                    : (remaining_rx < sizeof(rx_buf) ? remaining_rx : sizeof(rx_buf));
-        if (want_rx != 0 && enc.output().blockCount() + 1 >= data::BlockSource::kMaxBlocks) {
+        if (want_rx != 0 && !data::detail::hasMuxOutputRoom(enc.output())) {
             return waitForProgress();
         }
         size_t actual_tx   = 0;
@@ -831,7 +831,14 @@ result_t<void> Server::pollPendingStreamSlot(PendingStreamTransfer& stream, data
         }
         // Yield after a bounded batch when multiple streams share the link so
         // concurrent streams interleave fairly without starving realtime sinks.
-        if (multiple_active && ++chunks_this_poll >= 4) {
+        // Received data also yields: the caller sends what is queued so far
+        // while the next bytes are read, instead of reading a full queue first.
+        // A lone stream hands over a larger batch: four frames slowed down
+        // TCP, and filling the whole queue leaves a UART wire idle.
+        constexpr size_t kSharedBatchChunks = 4;
+        constexpr size_t kLoneRxBatchChunks = 6;
+        const size_t batch_chunks           = multiple_active ? kSharedBatchChunks : kLoneRxBatchChunks;
+        if ((multiple_active || want_rx != 0) && ++chunks_this_poll >= batch_chunks) {
             return {};
         }
         // UART TX stays ordered before RX, even across Data frames.
@@ -954,6 +961,57 @@ result_t<void> Server::registerUART(uint8_t bus_id, uart::Accessor& acc)
          bus::detail::waitMilliseconds(acc.rx().getConfig().write_timeout) > _config.max_bus_timeout_ms) ||
         (!bus::detail::waitFitsMilliseconds(cfg.write_timeout) ||
          bus::detail::waitMilliseconds(cfg.write_timeout) > _config.max_bus_timeout_ms)) {
+        return lhal::v2::make_unexpected(remote_error_t::INVALID_ARGUMENT);
+    }
+    auto r = _runner.registerUART(bus_id, acc);
+    if (!r.has_value()) {
+        return r;
+    }
+    RunnerRegistrationRollback rollback{&_runner, types::bus_kind_t::UART, bus_id};
+    auto cap = recordCapability(types::bus_kind_t::UART, bus_id);
+    if (cap.has_value()) {
+        rollback.dismiss();
+    }
+    return cap;
+}
+
+result_t<void> Server::registerUART(uint8_t bus_id, uart::TxAccessor& acc)
+{
+    const auto& cfg = acc.getConfig();
+    if (!cfg.ioWaitsRepresentable()) return lhal::v2::make_unexpected(remote_error_t::UNSUPPORTED);
+
+    if (!cfg.configured()) {
+        return lhal::v2::make_unexpected(remote_error_t::INVALID_STATE);
+    }
+    if (!bus::detail::waitFitsMilliseconds(cfg.write_timeout) ||
+        bus::detail::waitMilliseconds(cfg.write_timeout) > _config.max_bus_timeout_ms) {
+        return lhal::v2::make_unexpected(remote_error_t::INVALID_ARGUMENT);
+    }
+    auto r = _runner.registerUART(bus_id, acc);
+    if (!r.has_value()) {
+        return r;
+    }
+    RunnerRegistrationRollback rollback{&_runner, types::bus_kind_t::UART, bus_id};
+    auto cap = recordCapability(types::bus_kind_t::UART, bus_id);
+    if (cap.has_value()) {
+        rollback.dismiss();
+    }
+    return cap;
+}
+
+result_t<void> Server::registerUART(uint8_t bus_id, uart::RxAccessor& acc)
+{
+    const auto& cfg = acc.getConfig();
+    if (!cfg.ioWaitsRepresentable()) return lhal::v2::make_unexpected(remote_error_t::UNSUPPORTED);
+
+    if (!cfg.configured()) {
+        return lhal::v2::make_unexpected(remote_error_t::INVALID_STATE);
+    }
+    // An RX-only binding never writes, so only the receive waits are bounded.
+    if ((!bus::detail::waitFitsMilliseconds(cfg.first_byte_timeout) ||
+         bus::detail::waitMilliseconds(cfg.first_byte_timeout) > _config.max_bus_timeout_ms) ||
+        (!bus::detail::waitFitsMilliseconds(cfg.inter_byte_timeout) ||
+         bus::detail::waitMilliseconds(cfg.inter_byte_timeout) > _config.max_bus_timeout_ms)) {
         return lhal::v2::make_unexpected(remote_error_t::INVALID_ARGUMENT);
     }
     auto r = _runner.registerUART(bus_id, acc);

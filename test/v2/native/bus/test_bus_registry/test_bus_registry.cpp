@@ -35,7 +35,6 @@ public:
     {
         return v2::bus::IBus::close();
     }
-
 };
 
 class RegistryBoundCloseI2cBus : public FakeI2cBus {
@@ -709,6 +708,68 @@ TEST(BusViewClose, NoMutationFailureRollsBackLiveAndCanRetry)
     EXPECT_EQ(backend.liveCount(), 0u);
 }
 
+TEST(BusViewClose, PeerUnconfirmedNoMutationStillRollsBackLiveForSingleClose)
+{
+    FakeHalBackend backend;
+    v2::i2c::BusView view{&backend};
+    v2::i2c::BusConfig cfg;
+    cfg.pin_scl = 22;
+    cfg.pin_sda = 21;
+    backend.next_bus.reset(new ScriptedCloseI2cBus(std::vector<v2::bus::CloseOutcome>{
+        v2::bus::CloseOutcome::peerUnconfirmed(v2::bus::CloseOutcome::noMutation(v2::error::error_t::TIMEOUT_ERROR)),
+        v2::bus::CloseOutcome::success(),
+    }));
+
+    auto bus = view.acquire(cfg);
+    ASSERT_TRUE(bus.has_value());
+
+    auto first = view.close(bus.value());
+    ASSERT_FALSE(first.has_value());
+    EXPECT_EQ(first.error(), v2::error::error_t::TIMEOUT_ERROR);
+
+    // Single-bus close (unlike closeDomain) restores Live even when the
+    // peer is unconfirmed: the same handle re-acquires the same bus.
+    auto same = view.acquire(cfg);
+    ASSERT_TRUE(same.has_value()) << "err=" << v2::error::toString(same.error());
+    EXPECT_EQ(same.value(), bus.value());
+    EXPECT_EQ(backend.make_calls, 1);
+
+    auto retried = view.close(bus.value());
+    ASSERT_TRUE(retried.has_value());
+    EXPECT_EQ(backend.liveCount(), 0u);
+}
+
+TEST(BusViewQuery, ZeroDomainBackendIsRejectedBeforeQuery)
+{
+    struct ZeroDomainBackend : FakeHalBackend {
+        uint8_t ownerDomainId(void) const override
+        {
+            return 0;
+        }
+    };
+    FakeHalBackend backend;
+    ZeroDomainBackend zero_backend;
+    v2::i2c::BusView view{&backend};
+    v2::i2c::BusView zero_view{&zero_backend};
+    v2::i2c::BusConfig cfg;
+    cfg.pin_scl = 22;
+    cfg.pin_sda = 21;
+
+    auto bus = view.acquire(cfg);
+    ASSERT_TRUE(bus.has_value());
+
+    // Domain id 0 means none was reserved: queries must refuse rather
+    // than fall through to an unrestricted registry query.
+    auto broken = zero_view.isBroken(bus.value());
+    ASSERT_FALSE(broken.has_value());
+    EXPECT_EQ(broken.error(), v2::error::error_t::INVALID_STATE);
+    auto name = zero_view.backendName(bus.value());
+    ASSERT_FALSE(name.has_value());
+    EXPECT_EQ(name.error(), v2::error::error_t::INVALID_STATE);
+
+    ASSERT_TRUE(view.close(bus.value()).has_value());
+}
+
 TEST(BusViewClose, PartialFailureQuarantinesAcquireAndSameHandleCanRetry)
 {
     FakeHalBackend backend;
@@ -922,7 +983,7 @@ TEST(I2cBusViewLogical, LogicalAcquireCreatesSoftwareBusAndInterns)
     auto* bus = lhal_test_support::peekBus(a.value());
     ASSERT_NE(bus, nullptr);
     EXPECT_EQ(bus->getConfig().pin_scl, gpio.scl());
-    EXPECT_EQ(bus->backendKind(), v2::types::backend_kind_t::Software);                   // software before commit
+    EXPECT_EQ(bus->backendKind(), v2::types::backend_kind_t::Software);                // software before commit
     EXPECT_TRUE(a.value().probe(0x42, ::lhal::v2::bus::WaitFor::ms(50)).has_value());  // drives the wire on software
 
     // Identity is the pins alone: a portable acquire of the SAME wiring
@@ -960,10 +1021,10 @@ TEST(I2cFacadeSwap, SwapBackendTracksQueryAndBumpsGeneration)
 
     // Swap to a fake hardware backend: the query API tracks the new backend
     // and the generation counter advances.
-    ASSERT_TRUE(facade
-                    .swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, &closes_a)},
-                                 lhal::v2::bus::WaitForever{})
-                    .has_value());
+    ASSERT_TRUE(
+        facade
+            .swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, &closes_a)}, lhal::v2::bus::WaitForever{})
+            .has_value());
     EXPECT_EQ(facade.backendKind(), v2::types::backend_kind_t::Hardware);
     EXPECT_EQ(facade.controllerId(), 1);
     EXPECT_EQ(facade.maxFrequency(), 400000u);
@@ -980,10 +1041,10 @@ TEST(I2cFacadeSwap, SwapBackendTracksQueryAndBumpsGeneration)
     EXPECT_EQ(closes_a, 0);  // backend A is live, not closed yet
 
     // A second swap tears down backend A and advances the generation again.
-    ASSERT_TRUE(facade
-                    .swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(0, &closes_b)},
-                                 lhal::v2::bus::WaitForever{})
-                    .has_value());
+    ASSERT_TRUE(
+        facade
+            .swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(0, &closes_b)}, lhal::v2::bus::WaitForever{})
+            .has_value());
     EXPECT_EQ(closes_a, 1);  // old backend closed on swap
     EXPECT_EQ(facade.controllerId(), 0);
     EXPECT_EQ(facade.backendGeneration(), 3u);
@@ -1092,8 +1153,8 @@ TEST(I2cFacadeSwap, NoMutationCloseFailureKeepsFacadeLiveAndPropagatesExactError
     auto installed = facade.swapBackend(std::move(scripted), lhal::v2::bus::WaitForever{});
     ASSERT_TRUE(installed.has_value()) << "err=" << v2::error::toString(installed.error());
 
-    auto failed = facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, nullptr)},
-                                     lhal::v2::bus::WaitForever{});
+    auto failed =
+        facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, nullptr)}, lhal::v2::bus::WaitForever{});
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), v2::error::error_t::TIMEOUT_ERROR);
     EXPECT_EQ(observed->close_calls, 1);
@@ -1107,8 +1168,8 @@ TEST(I2cFacadeSwap, NoMutationCloseFailureKeepsFacadeLiveAndPropagatesExactError
     ASSERT_TRUE(lhal_test_support::resultCompleted(ended))
         << "err=" << v2::error::toString(lhal_test_support::resultOperation(ended));
 
-    auto retried = facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(0, nullptr)},
-                                      lhal::v2::bus::WaitForever{});
+    auto retried =
+        facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(0, nullptr)}, lhal::v2::bus::WaitForever{});
     ASSERT_TRUE(retried.has_value()) << "err=" << v2::error::toString(retried.error());
 }
 
@@ -1123,8 +1184,8 @@ TEST(I2cFacadeSwap, PartialCloseFailureQuarantinesFacadeUntilCloseRetry)
     auto installed = facade.swapBackend(std::move(scripted), lhal::v2::bus::WaitForever{});
     ASSERT_TRUE(installed.has_value()) << "err=" << v2::error::toString(installed.error());
 
-    auto failed = facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, nullptr)},
-                                     lhal::v2::bus::WaitForever{});
+    auto failed =
+        facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, nullptr)}, lhal::v2::bus::WaitForever{});
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), v2::error::error_t::IO_ERROR);
     EXPECT_EQ(observed->close_calls, 1);
@@ -1189,8 +1250,8 @@ TEST(I2cFacadeClose, PreservesOwnedBackendNoMutationClassification)
 TEST(I2cFacadeClose, DefaultCloseIsNoopSuccess)
 {
     v2::i2c::Bus facade;
-    ASSERT_TRUE(facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeI2cBus()}, lhal::v2::bus::WaitForever{})
-                    .has_value());
+    ASSERT_TRUE(
+        facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeI2cBus()}, lhal::v2::bus::WaitForever{}).has_value());
 
     EXPECT_TRUE(facade.close().has_value());
     auto repeated = facade.close();

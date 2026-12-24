@@ -5,9 +5,12 @@
 #include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <new>
+#include <utility>
 #include <vector>
 
 // software SPI wire-order invariant: MOSI is valid on BOTH edges of its bit
@@ -33,6 +36,7 @@ namespace v2 = lhal::v2;
 struct PinEvent {
     uint32_t pin = 0;
     bool level   = false;
+    std::chrono::steady_clock::time_point at{};
 };
 
 // Single port serving all recorded pins; writes append to the shared log,
@@ -46,7 +50,7 @@ public:
 protected:
     void _writePinEncoded(uint32_t encoded_num, bool value) override
     {
-        _log.push_back({encoded_num, value});
+        _log.push_back({encoded_num, value, std::chrono::steady_clock::now()});
         if (encoded_num < 32) {
             _levels = value ? (_levels | (1u << encoded_num)) : (_levels & ~(1u << encoded_num));
         }
@@ -401,6 +405,238 @@ TEST(SoftwareSpiWireOrder, ReusedBusAddressStartsWithFreshDcState)
     auto removed = v2::Lovyan_Hal.Gpio.removeGPIO(kSlot);
     ASSERT_TRUE(removed.has_value()) << "err=" << v2::error::toString(removed.error());
 }
+
+// ---- Dummy cycles and the end of a transfer ------------------------------------
+
+// What a device sees on the wire while CS is low. Levels come from the log
+// itself, including what was written before CS fell.
+struct CsWindow {
+    bool clk_at_fall   = false;
+    bool clk_at_rise   = false;
+    bool complete      = false;
+    size_t transitions = 0;
+    std::vector<bool> sampled;  // MOSI at each sample edge
+    std::chrono::steady_clock::time_point last_transition{};
+    std::chrono::steady_clock::time_point last_sample{};
+    std::chrono::steady_clock::time_point rise{};
+};
+
+bool sampleLevel(uint8_t mode)
+{
+    return mode == 0 || mode == 3;  // rising edge for CPOL == CPHA
+}
+
+bool idleLevel(uint8_t mode)
+{
+    return (mode & 0x02) != 0;
+}
+
+CsWindow firstCsWindow(const std::vector<PinEvent>& log, uint8_t mode)
+{
+    CsWindow window;
+    bool clk  = false;
+    bool mosi = false;
+    bool cs   = true;
+    for (const auto& event : log) {
+        if (event.pin == kPinMosi) {
+            mosi = event.level;
+        } else if (event.pin == kPinCs && event.level != cs) {
+            cs = event.level;
+            if (cs) {
+                window.clk_at_rise = clk;
+                window.rise        = event.at;
+                window.complete    = true;
+                break;
+            }
+            window.clk_at_fall = clk;
+        } else if (event.pin == kPinClk && event.level != clk) {
+            clk = event.level;
+            if (cs) continue;
+            ++window.transitions;
+            window.last_transition = event.at;
+            if (clk == sampleLevel(mode)) {
+                window.sampled.push_back(mosi);
+                window.last_sample = event.at;
+            }
+        }
+    }
+    return window;
+}
+
+// A device on MISO: presents bit k of `answer` to the read that follows
+// sample edge `skip + k`, and Low before that.
+class AnsweringPort : public RecordingPort {
+public:
+    explicit AnsweringPort(std::vector<PinEvent>& log) : RecordingPort(log), _events(log)
+    {
+    }
+    void answerAfter(uint8_t mode, size_t skip, std::vector<uint8_t> answer)
+    {
+        _mode   = mode;
+        _skip   = skip;
+        _answer = std::move(answer);
+    }
+
+protected:
+    bool _readPinEncoded(uint32_t encoded_num) override
+    {
+        if (encoded_num != kPinMiso) return RecordingPort::_readPinEncoded(encoded_num);
+        const size_t edges = firstCsWindow(_events, _mode).sampled.size();
+        if (edges <= _skip || edges > _skip + _answer.size() * 8) return false;
+        return bitAt(_answer.data(), edges - 1 - _skip);
+    }
+
+private:
+    std::vector<PinEvent>& _events;
+    std::vector<uint8_t> _answer;
+    size_t _skip  = 0;
+    uint8_t _mode = 0;
+};
+
+class SoftwareSpiClock : public ::testing::TestWithParam<uint8_t> {
+protected:
+    std::vector<PinEvent> log;
+    AnsweringPort port{log};
+    RecordingGPIO gpio{port};
+    v2::spi::Bus_software bus;
+    v2::spi::MasterAccessConfig access;
+
+    void SetUp() override
+    {
+        ASSERT_TRUE(v2::Lovyan_Hal.Gpio.addGPIO(&gpio, kSlot).has_value());
+        v2::spi::BusConfig cfg;
+        cfg.pin_clk      = v2::types::makeGpioNumber(kSlot, kPinClk);
+        cfg.pin_mosi     = v2::types::makeGpioNumber(kSlot, kPinMosi);
+        cfg.pin_miso     = v2::types::makeGpioNumber(kSlot, kPinMiso);
+        auto initialized = bus.init(cfg);
+        ASSERT_TRUE(initialized.has_value()) << v2::error::toString(initialized.error());
+        access.pin_cs   = v2::types::makeGpioNumber(kSlot, kPinCs);
+        access.freq     = 1000000;
+        access.spi_mode = static_cast<v2::spi::Mode>(GetParam());
+        log.clear();
+    }
+    void TearDown() override
+    {
+        EXPECT_TRUE(bus.close().has_value());
+        EXPECT_TRUE(v2::Lovyan_Hal.Gpio.removeGPIO(kSlot).has_value());
+    }
+
+    // Exactly `cycles` clocks, starting and ending at the idle level.
+    CsWindow expectClocks(size_t cycles)
+    {
+        const auto window = firstCsWindow(log, GetParam());
+        EXPECT_TRUE(window.complete);
+        EXPECT_EQ(window.clk_at_fall, idleLevel(GetParam()));
+        EXPECT_EQ(window.clk_at_rise, idleLevel(GetParam()));
+        EXPECT_EQ(window.sampled.size(), cycles);
+        EXPECT_EQ(window.transitions, cycles * 2);
+        return window;
+    }
+    static std::vector<bool> bitsOf(uint8_t byte)
+    {
+        std::vector<bool> bits;
+        for (size_t i = 0; i < 8; ++i) bits.push_back(bitAt(&byte, i));
+        return bits;
+    }
+};
+
+TEST_P(SoftwareSpiClock, EachDummyCycleIsOneSampleEdgeBetweenCommandAndData)
+{
+    for (const uint8_t dummies : {0, 1, 3, 8, 13}) {
+        SCOPED_TRACE(unsigned(dummies));
+        log.clear();
+        v2::spi::TransferDesc desc;
+        desc.command       = 0x9A;
+        desc.command_bytes = 1;
+        desc.dummy_cycles  = dummies;
+        const uint8_t tx   = 0x65;
+        {
+            v2::spi::MasterAccessor dev{bus, access};
+            ASSERT_TRUE(dev.beginAccess().has_value());
+            ASSERT_TRUE(dev.transfer(desc, v2::data::ConstDataSpan{&tx, 1}, v2::data::DataSpan{}).has_value());
+            ASSERT_TRUE(dev.endAccess().has_value());
+        }
+        const auto window = expectClocks(8u + dummies + 8u);
+        ASSERT_GE(window.sampled.size(), 16u);
+        EXPECT_EQ(std::vector<bool>(window.sampled.begin(), window.sampled.begin() + 8), bitsOf(0x9A));
+        EXPECT_EQ(std::vector<bool>(window.sampled.end() - 8, window.sampled.end()), bitsOf(tx));
+    }
+}
+
+TEST_P(SoftwareSpiClock, DummyOnlyTransferHasExactlyTheRequestedClocks)
+{
+    for (const size_t dummies : {size_t{0}, size_t{1}, size_t{7}, size_t{255}}) {
+        SCOPED_TRACE(dummies);
+        log.clear();
+        {
+            v2::spi::MasterAccessor dev{bus, access};
+            auto sent = dev.sendDummyClock(dummies);
+            ASSERT_TRUE(sent.has_value()) << v2::error::toString(sent.error());
+        }
+        expectClocks(dummies);
+    }
+}
+
+TEST_P(SoftwareSpiClock, ReadAfterDummyCyclesStaysBitAligned)
+{
+    access.command_bits      = 8;
+    access.read_dummy_cycles = 5;
+    port.answerAfter(GetParam(), 8 + 5, {0xC5, 0x3A});
+    uint8_t rx[2] = {};
+    {
+        v2::spi::MasterAccessor dev{bus, access};
+        auto read = dev.readCommandData(uint32_t{0x0B}, v2::data::DataSpan{rx, sizeof(rx)});
+        ASSERT_TRUE(read.has_value()) << v2::error::toString(read.error());
+    }
+    EXPECT_EQ(rx[0], 0xC5);
+    EXPECT_EQ(rx[1], 0x3A);
+    expectClocks(8 + 5 + 16);
+}
+
+// Between two transfers of one Access the clock returns to idle without
+// adding or losing a clock.
+TEST_P(SoftwareSpiClock, ConsecutiveTransfersInOneAccessAddNoClock)
+{
+    const uint8_t tx[2] = {0x81, 0x7E};
+    v2::spi::TransferDesc with_dummy;
+    with_dummy.dummy_cycles = 3;
+    {
+        v2::spi::MasterAccessor dev{bus, access};
+        ASSERT_TRUE(dev.beginAccess().has_value());
+        for (const auto& desc : {v2::spi::TransferDesc{}, with_dummy}) {
+            ASSERT_TRUE(dev.transfer(desc, v2::data::ConstDataSpan{tx, 2}, v2::data::DataSpan{}).has_value());
+        }
+        ASSERT_TRUE(dev.endAccess().has_value());
+    }
+    expectClocks(16 + 3 + 16);
+}
+
+// The final sample level keeps its half period, the clock then rests at idle
+// for another one, and only then CS rises. A preempted host thread can
+// distort single runs in either direction, so the median is checked.
+TEST_P(SoftwareSpiClock, IdleClockSettlesForHalfAPeriodBeforeCsRises)
+{
+    using std::chrono::microseconds;
+    access.freq = 10000;  // half period = 50 us
+    std::vector<microseconds> settle, tail;
+    for (int i = 0; i < 9; ++i) {
+        log.clear();
+        {
+            v2::spi::MasterAccessor dev{bus, access};
+            const uint8_t tx = 0xA5;
+            ASSERT_TRUE(dev.write(v2::data::ConstDataSpan{&tx, 1}).has_value());
+        }
+        const auto window = expectClocks(8);
+        settle.push_back(std::chrono::duration_cast<microseconds>(window.rise - window.last_transition));
+        tail.push_back(std::chrono::duration_cast<microseconds>(window.rise - window.last_sample));
+    }
+    std::sort(settle.begin(), settle.end());
+    std::sort(tail.begin(), tail.end());
+    EXPECT_GE(settle[4].count(), 45);
+    EXPECT_GE(tail[4].count(), 90);
+}
+
+INSTANTIATE_TEST_SUITE_P(AllModes, SoftwareSpiClock, ::testing::Values(uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}));
 
 }  // namespace
 

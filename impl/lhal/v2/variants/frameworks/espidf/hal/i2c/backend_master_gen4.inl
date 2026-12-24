@@ -254,16 +254,14 @@ result_t<void> Bus_espidf::recoverBusAfterWireFault()
     return idle;
 }
 
+// This backend does not rely on the legacy driver's own timeout handling to
+// leave the bus idle: every wire fault, a timeout included, is followed by
+// recoverBusAfterWireFault(), both from the transfer path and from here.
 result_t<void> Bus_espidf::recoverAccessBackend(const bus::OperationRuntime&)
 {
     return recoverBusAfterWireFault();
 }
 
-// Unlike the gen5 driver, the legacy `i2c_master_cmd_begin` timeout paths
-// (both the queue-receive timeout branch and the I2C_STATUS_TIMEOUT branch)
-// call `i2c_hw_fsm_reset()` -- which folds in a clear-bus -- synchronously,
-// before returning ESP_ERR_TIMEOUT. So this backend already returns with the
-// bus terminated on a timeout; no additional recovery call is needed here.
 bool Bus_espidf::splitPrefixSupportedBackend(void) const
 {
     // The legacy convenience APIs (i2c_master_write_to_device & co.) take a

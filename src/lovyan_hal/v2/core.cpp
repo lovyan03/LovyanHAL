@@ -42,7 +42,7 @@ uint32_t lhalEspidfHeapCaps(lhal::v2::memory::usage_t usage)
 
 void* lhalEspidfMalloc(size_t size, lhal::v2::memory::usage_t usage)
 {
-    if (usage == lhal::v2::memory::usage_t::Temp) {
+    if (usage == lhal::v2::memory::usage_t::Temp || usage == lhal::v2::memory::usage_t::PersistentDma) {
         return lhal::v2::memory::detail::allocateEspidfTemp(size);
     }
     void* ptr = heap_caps_malloc(size, lhalEspidfHeapCaps(usage));
@@ -54,7 +54,7 @@ void* lhalEspidfMalloc(size_t size, lhal::v2::memory::usage_t usage)
 
 void* lhalEspidfRealloc(void* ptr, size_t preserve_size, size_t new_size, lhal::v2::memory::usage_t usage)
 {
-    if (usage == lhal::v2::memory::usage_t::Temp) {
+    if (usage == lhal::v2::memory::usage_t::Temp || usage == lhal::v2::memory::usage_t::PersistentDma) {
         // Keep the old allocation live if an aligned DMA buffer cannot be obtained.
         void* next = lhalEspidfMalloc(new_size, usage);
         if (next != nullptr) {

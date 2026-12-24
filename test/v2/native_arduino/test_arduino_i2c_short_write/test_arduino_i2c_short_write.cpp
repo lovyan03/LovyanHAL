@@ -106,10 +106,10 @@ struct WireTrace {
     uint8_t address{};
     bool send_stop{};
     std::function<void()> end_hook;
-    bool pending_nonstop                   = false;
-    bool stale_pending                     = false;
-    uint16_t wire_timeout_ms               = 0;
-    uint32_t degradations_at_wire          = 0;
+    bool pending_nonstop                = false;
+    bool stale_pending                  = false;
+    uint16_t wire_timeout_ms            = 0;
+    uint32_t degradations_at_wire       = 0;
     ::lhal::v2::i2c::IBus* observed_bus = nullptr;
     size_t request_calls{};
     uint32_t clock_hz{};
@@ -596,7 +596,7 @@ static_assert(::lhal::v2::bus::detail::HasPortableNativeIdentity<i2c::Bus_arduin
 
 struct PortableWireFixture {
     ::lhal::v2::bus::LocalPortableProvider<i2c::BusTraits> arduino{&i2c::makePortableBackend_arduino,
-                                                                      &defaultWireIdentity};
+                                                                   &defaultWireIdentity};
     ::lhal::v2::ResourceDomain domain;
     lhal_test_support::LocallyBoundDomain bound{domain};
     ::lhal::v2::bus::LocalBackend local{domain};
@@ -625,8 +625,7 @@ TEST(ArduinoI2CNative, DefaultWireBelongsToOneBusWhicheverPathComesFirst)
     PortableWireFixture f;
     auto portable = f.view.acquire(wiring(22, 21));
     ASSERT_TRUE(portable.has_value()) << error::toString(portable.error());
-    EXPECT_EQ(lhal_test_support::peekBus(portable.value())->backendKind(),
-              ::lhal::v2::types::backend_kind_t::Hardware);
+    EXPECT_EQ(lhal_test_support::peekBus(portable.value())->backendKind(), ::lhal::v2::types::backend_kind_t::Hardware);
     EXPECT_EQ(trace.wire_begin_calls, 1u);
 
     // The borrowed path: without pins, with other pins, with the same pins.
@@ -693,6 +692,28 @@ TEST(ArduinoI2CShortWrite, PrefixShortReturnsBufferOverflowWithoutEndTransmissio
     EXPECT_EQ(trace.begin_transmission_calls, size_t{1});
     EXPECT_EQ(trace.write_calls, size_t{1});
     EXPECT_EQ(trace.end_transmission_calls, size_t{0});
+
+    auto ended = accessor.endAccess();
+    ASSERT_TRUE(lhal_test_support::resultCompleted(ended)) << lhal_test_support::resultDescription(ended);
+}
+
+TEST(ArduinoI2CShortWrite, ReadLargerThanWireBufferReturnsBufferOverflowBeforeStart)
+{
+    Harness harness;
+    harness.init();
+
+    InspectableMasterAccessor accessor{harness.bus, harness.access_config};
+    auto begun = accessor.beginAccess(::lhal::v2::bus::WaitFor::ms(1000));
+    ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
+
+    auto limit = harness.bus.capabilities().limit(::lhal::v2::bus::BusLimit::MaxAtomicRxBytes);
+    ASSERT_TRUE(limit.has_value());
+    std::vector<uint8_t> rx(static_cast<size_t>(limit.value()) + 1u);
+    auto transferred =
+        accessor.transfer(i2c::TransferDesc{}, data::ConstDataSpan{}, data::DataSpan{rx.data(), rx.size()});
+    ASSERT_FALSE(lhal_test_support::resultCompleted(transferred));
+    EXPECT_EQ(lhal_test_support::resultError(transferred), error::error_t::BUFFER_OVERFLOW);
+    EXPECT_EQ(trace.begin_transmission_calls, size_t{0});
 
     auto ended = accessor.endAccess();
     ASSERT_TRUE(lhal_test_support::resultCompleted(ended)) << lhal_test_support::resultDescription(ended);
@@ -810,9 +831,9 @@ TEST(ArduinoI2cShortWrite, ObservableOwnedFaultWithLowLinesStucksAndRecovers)
     acfg.freq    = 100000;
     ASSERT_TRUE(accessor.setConfig(acfg).has_value());
 
-    const uint8_t tx[1]             = {0x55};
+    const uint8_t tx[1]            = {0x55};
     lhal_hostharness::i2cLineLevel = 0;
-    trace.end_transmission_result   = 4;  // I2C_BUS_ERROR
+    trace.end_transmission_result  = 4;  // I2C_BUS_ERROR
     ASSERT_TRUE(accessor.beginAccess().has_value());
     auto stuck = accessor.write(tx, sizeof(tx));
     EXPECT_EQ(lhal_test_support::resultOperation(stuck), error::error_t::I2C_BUS_ERROR);
@@ -825,10 +846,39 @@ TEST(ArduinoI2cShortWrite, ObservableOwnedFaultWithLowLinesStucksAndRecovers)
     EXPECT_FALSE(blocked.has_value());
 
     lhal_hostharness::i2cLineLevel = 1;
-    trace.end_transmission_result   = 0;
+    trace.end_transmission_result  = 0;
     ASSERT_TRUE(accessor.beginAccess().has_value());
     auto ok = accessor.write(tx, sizeof(tx));
     EXPECT_TRUE(ok.has_value());
+    ASSERT_TRUE(accessor.endAccess().has_value());
+}
+
+TEST(ArduinoI2cShortWrite, ObservableOwnedNoAckDoesNotRebuildOrStuck)
+{
+    resetTrace();
+    lhal_hostharness::i2cLineLevel = 0;  // e.g. QEMU esp32 without external pull-ups
+    i2c::Bus_arduino bus;
+    i2c::IBusConfig cfg{};
+    cfg.pin_sda = 21;
+    cfg.pin_scl = 22;
+    ASSERT_TRUE(bus.init(cfg).has_value());
+    const int begin_after_init = trace.wire_begin_calls;
+
+    InspectableMasterAccessor accessor;
+    ASSERT_TRUE(accessor.bind(bus).has_value());
+    i2c::MasterAccessConfig acfg{};
+    acfg.address = 0x08;
+    acfg.freq    = 100000;
+    ASSERT_TRUE(accessor.setConfig(acfg).has_value());
+
+    const uint8_t tx[1]           = {0x00};
+    trace.end_transmission_result = 2;  // I2C_NO_ACK
+    ASSERT_TRUE(accessor.beginAccess().has_value());
+    auto nack = accessor.write(tx, sizeof(tx));
+    EXPECT_EQ(lhal_test_support::resultOperation(nack), error::error_t::I2C_NO_ACK);
+    EXPECT_EQ(accessor.accessEnding().ending(), ::lhal::v2::bus::EndState::Released);
+    EXPECT_EQ(trace.wire_end_calls, 0);
+    EXPECT_EQ(trace.wire_begin_calls, begin_after_init);
     ASSERT_TRUE(accessor.endAccess().has_value());
 }
 #endif

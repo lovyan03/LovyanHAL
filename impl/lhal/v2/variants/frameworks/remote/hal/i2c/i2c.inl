@@ -39,6 +39,9 @@ result_t<void> Bus_remote::transferBackend(bus::OperationContext<i2c::MasterAcce
         if (_session == nullptr) {
             return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
         }
+        if (cfg.freq == 0) {
+            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
         if ((tx_len != 0 && src == nullptr) || (rx_len != 0 && dst == nullptr)) {
             return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }

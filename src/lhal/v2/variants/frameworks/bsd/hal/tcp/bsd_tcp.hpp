@@ -44,6 +44,10 @@ int waitFd(int fd, bool for_write, uint32_t timeout_ms);
 /*! @brief CLOCK_MONOTONIC in milliseconds (deadline arithmetic). */
 uint64_t monotonicMs();
 
+/*! @brief True when an FIONREAD failure proves the query itself is
+    unsupported (as opposed to a transient failure). */
+bool fionreadUnsupported(int err);
+
 /*!
   @brief One TCP connection as a byte stream (accepted or client side).
 
@@ -69,6 +73,9 @@ public:
     // (SerialRemoteEndpoint::makeHostConfig). Plain members: tune freely.
     uint32_t read_timeout_ms  = 100;   ///< max wait for the first byte of a `read`.
     uint32_t write_timeout_ms = 1000;  ///< max wait for send-buffer space per `write`.
+
+    /// Bytes the FIONREAD fallback probe peeks at most (readableBytes).
+    static constexpr size_t kPeekProbeSize = 256;
 
     /*!
       @brief Connect to `host:port` (numeric address or DNS name, IPv4/IPv6).
@@ -132,9 +139,18 @@ protected:
      */
     ::lhal::v2::error::error_t configureSocket(int fd);
 
-    int _fd                     = -1;
-    bool _owns_fd               = false;
-    size_t _last_write_accepted = 0;
+    int _fd       = -1;
+    bool _owns_fd = false;
+    // Set once FIONREAD proves unsupported on this connection (lwIP
+    // without CONFIG_LWIP_SO_RCVBUF): readableBytes() then counts by
+    // peeking instead of asking the ioctl again. Reset by close().
+    bool _fionread_broken = false;
+    // What the fallback peek observed when it could not count: an
+    // orderly close (CLOSED) or a hard error (IO_ERROR). OK = nothing
+    // recorded. readableBytes() repeats it without closing; read()
+    // reports it and closes the fd. Reset by close().
+    ::lhal::v2::error::error_t _latched_read_error = ::lhal::v2::error::error_t::OK;
+    size_t _last_write_accepted                    = 0;
 };
 
 /*!

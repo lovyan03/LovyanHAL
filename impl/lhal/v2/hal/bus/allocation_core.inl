@@ -56,16 +56,19 @@ result_t<void> AllocationCore::commitBuses(bus::Wait wait)
     // counts as an in-flight access on every bus until the pass returns, so
     // a concurrent close() or closeDomain() reports BUSY instead of
     // destroying a bus this pass is about to swap.
-    struct Entry {
-        IManagedBus* managed_bus           = nullptr;
-        IBus* bus                          = nullptr;
-        types::AllocationIntent intent     = {};
-        types::backend_kind_t backend_kind = types::backend_kind_t::Software;
-        int8_t controller_id               = HwControllerPool::kNone;
-        bool managed                       = false;
-    };
-
-    GlobalBusRegistry::LiveSnapshot live{_registry, _owner_domain_id, kind, BusRole::Master};
+    auto& live = _live.emplace(_registry, _owner_domain_id, kind, BusRole::Master);
+    struct ReleaseSnapshot {
+        AllocationCore& core;
+        ~ReleaseSnapshot()
+        {
+            for (size_t j = 0; j < core._live->size(); ++j) {
+                core._entries[j].bus         = nullptr;
+                core._entries[j].managed_bus = nullptr;
+                core._qbus[j]                = nullptr;
+            }
+            core._live.reset();
+        }
+    } release{*this};
     // A bus of this kind that is being constructed or closed, or that stays
     // quarantined after a failed close, may still hold a hardware controller
     // the snapshot cannot see. The pool rebuild below would hand that
@@ -74,9 +77,9 @@ result_t<void> AllocationCore::commitBuses(bus::Wait wait)
     if (live.incomplete()) {
         return lhal::v2::make_unexpected(lhal::v2::error::error_t::BUSY);
     }
-    Entry entries[GlobalBusRegistry::kCapacity];
-    IBus* qbus[GlobalBusRegistry::kCapacity];
-    size_t n = 0;
+    auto& entries = _entries;
+    auto& qbus    = _qbus;
+    size_t n      = 0;
     {
         SerialGuard intent_guard{_intent_mutex};
         for (size_t i = 0; i < live.size(); ++i) {
@@ -105,16 +108,17 @@ result_t<void> AllocationCore::commitBuses(bus::Wait wait)
     // 2. Compute the target controller per MANAGED bus (priority +
     //    incumbency), purely in a local mask -- no side effects, so an
     //    over-subscribed require-hardware / require-controller aborts before any swap.
-    const uint8_t capacity = _pool.capacity();
-    int8_t target[GlobalBusRegistry::kCapacity];
+    const uint8_t capacity                       = _pool.capacity();
+    auto& target                                 = _target;
     bool used[HwControllerPool::kMaxControllers] = {false};
     // A bus whose demote (close) failed must not be re-touched by the
     // promote loop -- otherwise a hardware retarget would retry close on a
     // backend whose swap already aborted, defeating the keep-old-on-failure
     // policy and risking a leaked / mis-accounted controller.
-    bool demote_failed[GlobalBusRegistry::kCapacity] = {false};
+    auto& demote_failed = _demote_failed;
     for (size_t i = 0; i < n; ++i) {
-        target[i] = HwControllerPool::kNone;
+        demote_failed[i] = false;
+        target[i]        = HwControllerPool::kNone;
     }
     // Reserve the controllers held by UNMANAGED hardware buses first.
     for (size_t i = 0; i < n; ++i) {
@@ -349,18 +353,37 @@ result_t<int8_t> AllocationCore::claimController(const types::AllocationIntent& 
         return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
     const uint8_t capacity = _pool.capacity();
+    const bool required    = intent.controller_mode == types::ControllerMode::Require;
+    const int8_t wanted    = intent.controller_id;
+    if (required && (wanted < 0 || static_cast<uint8_t>(wanted) >= capacity || !_eligibleCaps(intent, wanted))) {
+        // Out of range or capability-ineligible: a configuration error that
+        // no change in the live buses can cure, so it is reported before them.
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
+    }
 
-    if (intent.controller_mode == types::ControllerMode::Require) {
-        const int8_t pin = intent.controller_id;
-        if (pin < 0 || static_cast<uint8_t>(pin) >= capacity || !_eligibleCaps(intent, pin)) {
-            // Out of range or capability-ineligible: a configuration error,
-            // not a resource shortage.
-            return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
+    // The pool only records what the last commit saw. A master acquired with a
+    // plain BusConfig never went through a commit, and a bus closed since then
+    // still has its lease, so derive the ordinary leases from the live buses
+    // first. A bus in transition may hold a controller this view cannot see.
+    // The snapshot makes a concurrent close() report BUSY, so drop it as soon
+    // as the pool is rebuilt.
+    {
+        GlobalBusRegistry::LiveSnapshot live{_registry, _owner_domain_id, _kind.kind(), BusRole::Master};
+        if (live.incomplete()) {
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::BUSY);
         }
-        if (!_pool.claimExternal(pin)) {
+        IBus* buses[GlobalBusRegistry::kCapacity]{};
+        for (size_t i = 0; i < live.size(); ++i) {
+            buses[i] = live[i].bus;
+        }
+        _syncPoolFromLive(buses, live.size());
+    }
+
+    if (required) {
+        if (!_pool.claimExternal(wanted)) {
             return lhal::v2::make_unexpected(lhal::v2::error::error_t::OUT_OF_RESOURCE);
         }
-        return pin;
+        return wanted;
     }
 
     if (intent.controller_mode == types::ControllerMode::Prefer) {

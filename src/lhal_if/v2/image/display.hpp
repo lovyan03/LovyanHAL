@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// Header-only C++17 sugar over the frozen C-ABI in <lhal_if/v2/image/display.h>.
+// Header-only C++17 sugar over the C-ABI in <lhal_if/v2/image/display.h>.
 // Shared byte-identically across all HAL distributions; vendor namespaces
 // re-export these types via `using lhal_if::v2::DisplayHandle;` etc.
 #ifndef LHAL_IF_V2_IMAGE_DISPLAY_HPP_
@@ -156,6 +156,65 @@ struct DisplayHandle {
         return raw.ops->flush(raw.ctx, raw.token, rect, timeout_us, flags);
     }
 
+    /// True when this handle is valid and its provider implements both
+    /// `begin_access` and `end_access`. Even when false, callers should still
+    /// close any scope before touching another device on a shared bus.
+    constexpr bool hasAccessScope() const noexcept
+    {
+        return valid() && raw.ops->begin_access != nullptr && raw.ops->end_access != nullptr;
+    }
+
+    /// Begin a nestable Access-batching scope using the display's configured
+    /// wait and exclusion policy (same as a single draw outside a scope).
+    /// Returns OK as a no-op when both ops are NULL, and UNSUPPORTED if only
+    /// one of begin_access/end_access is provided. Do not pair endAccess()
+    /// with a call that returned anything other than OK, and use the scope
+    /// only from the task that opened it.
+    inline lhal_if_v2_status_t beginAccess() const noexcept
+    {
+        if (!valid()) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (raw.ops->begin_access == nullptr && raw.ops->end_access == nullptr) {
+            return LHAL_IF_V2_OK;
+        }
+        if (raw.ops->begin_access == nullptr || raw.ops->end_access == nullptr) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+        return raw.ops->begin_access(raw.ctx, raw.token);
+    }
+
+    /// End a nestable Access-batching scope. Returns OK as a no-op when both
+    /// ops are NULL (setting `*out_consumed = true`), and UNSUPPORTED if only
+    /// one of begin_access/end_access is provided (`*out_consumed = false`).
+    /// When `out_consumed` is non-NULL, it receives whether this call consumed
+    /// one scope level (independent of whether a sticky or close error was
+    /// returned).
+    inline lhal_if_v2_status_t endAccess(bool* out_consumed = nullptr) const noexcept
+    {
+        if (out_consumed != nullptr) {
+            *out_consumed = false;
+        }
+        if (!valid()) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (raw.ops->begin_access == nullptr && raw.ops->end_access == nullptr) {
+            if (out_consumed != nullptr) {
+                *out_consumed = true;
+            }
+            return LHAL_IF_V2_OK;
+        }
+        if (raw.ops->begin_access == nullptr || raw.ops->end_access == nullptr) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+        uint8_t consumed             = 0u;
+        const lhal_if_v2_status_t st = raw.ops->end_access(raw.ctx, raw.token, &consumed);
+        if (out_consumed != nullptr) {
+            *out_consumed = (consumed != 0u);
+        }
+        return st;
+    }
+
     inline const void* queryExt(uint32_t ext_id) const noexcept
     {
         if (!valid() || raw.ops->query_ext == nullptr) {
@@ -184,6 +243,79 @@ struct DisplayHandle {
     {
         return static_cast<const lhal_if_v2_display_ext_stream_t*>(queryExt(LHAL_IF_V2_DISPLAY_EXT_STREAM));
     }
+};
+
+/// Scoped guard for `DisplayHandle::beginAccess()` / `endAccess()`.
+/// On a valid handle where both `begin_access` and `end_access` are NULL, the
+/// guard is a no-op (holds no bus lock; invalid handles yield `CLOSED` and
+/// half-NULL ops yield `UNSUPPORTED`, both with `ok() == false`). Call
+/// `finish()` to end the scope and observe any end error. Ownership is released
+/// strictly according to whether `endAccess()` consumed the scope level
+/// (matching `bus::ScopedAccess::finish()` checking `stillInAccess()`): if
+/// consumed, ownership is released even when a sticky or close error is
+/// returned; subsequent `finish()` calls are idempotent and return that last
+/// end status (unlike `bus::ScopedAccess::finish()`, which returns
+/// `INVALID_STATE`). If not consumed (e.g. a contract-violating close attempt
+/// from a transfer callback), ownership is retained so `finish()` can be
+/// retried later. The destructor is the final retry attempt: if the
+/// destructor's `endAccess()` still does not consume the level, the scope
+/// remains open and must be closed later via `DisplayHandle::endAccess()`.
+/// While a guard owns a level, do not close that level through
+/// `DisplayHandle::endAccess()`: the guard cannot tell, and would close a level
+/// opened later.
+class DisplayAccessGuard {
+public:
+    explicit DisplayAccessGuard(DisplayHandle display) noexcept
+        : _display(display), _status(display.beginAccess()), _active(_status == LHAL_IF_V2_OK)
+    {
+    }
+
+    ~DisplayAccessGuard() noexcept
+    {
+        if (_active) {
+            (void)_display.endAccess();
+        }
+    }
+
+    // Non-copyable and non-movable so scope ownership cannot be duplicated.
+    DisplayAccessGuard(const DisplayAccessGuard&)            = delete;
+    DisplayAccessGuard& operator=(const DisplayAccessGuard&) = delete;
+    DisplayAccessGuard(DisplayAccessGuard&&)                 = delete;
+    DisplayAccessGuard& operator=(DisplayAccessGuard&&)      = delete;
+
+    bool ok() const noexcept
+    {
+        return _status == LHAL_IF_V2_OK;
+    }
+
+    explicit operator bool() const noexcept
+    {
+        return ok();
+    }
+
+    lhal_if_v2_status_t status() const noexcept
+    {
+        return _status;
+    }
+
+    lhal_if_v2_status_t finish() noexcept
+    {
+        if (!_active) {
+            return _status;
+        }
+        bool consumed                    = false;
+        const lhal_if_v2_status_t end_st = _display.endAccess(&consumed);
+        _status                          = end_st;
+        if (consumed) {
+            _active = false;
+        }
+        return end_st;
+    }
+
+private:
+    DisplayHandle _display;
+    lhal_if_v2_status_t _status;
+    bool _active;
 };
 
 }  // namespace lhal_if::v2

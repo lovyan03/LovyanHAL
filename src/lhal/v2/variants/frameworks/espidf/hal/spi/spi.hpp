@@ -188,6 +188,14 @@ public:
     {
         return _host;
     }
+    /*! @brief The SDK device of the most recent Access (nullptr before the first Access).
+
+        A different access configuration recreates the device when the next
+        Access begins, so do not keep the handle across Accesses.
+        While an Access that may wait without bound is open, this bus holds
+        the SDK bus with `spi_device_acquire_bus()` on this device. Do not
+        acquire it yourself and then open an Access on this bus: the second
+        acquisition never returns. */
     ::spi_device_handle_t nativeDevice() const
     {
         return _device;
@@ -212,6 +220,7 @@ protected:
     result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
     bool transferBusyBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
     result_t<bool> deferredTxDrainedBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+    result_t<bool> waitTransferStepBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
 
 private:
     bus::CloseOutcome teardownBackend(void);
@@ -225,9 +234,28 @@ private:
     result_t<void> _takeTransferResult();
     void _failTransfer(error::error_t err);
     void _clearTransfer();
+    // Nothing queued and no byte left to stage: _finishTransfer() has nothing to drain.
+    bool _transferIdle() const
+    {
+        return _queued_count == 0 && _tx_remaining == 0 && _rx_remaining == 0;
+    }
+    // Idle and no transfer state left: exactly what _clearTransfer() leaves.
+    // A transfer sets its owner together with its Source and Sink, and its
+    // totals only grow while it has chunks to stage; both are reset only by
+    // _clearTransfer(), which every caller runs with an empty queue. An
+    // error is recorded only with the failed flag, which only
+    // _clearTransfer() resets. So no owner and no failure also mean no
+    // Source, Sink, totals or error, and _takeTransferResult() followed by
+    // _clearTransfer() would change nothing.
+    bool _transferCleared() const
+    {
+        return _transferIdle() && _transfer_owner == nullptr && !_transfer_failed;
+    }
     // true = the device was (re)created (SCK idle level may need settling).
     result_t<bool> ensureDevice(const spi::MasterAccessConfig& cfg);
     result_t<void> removeDevice(void);
+    // Gives back the SDK bus held for the current Access (no-op if not held).
+    void _releaseSdkBus(void);
     result_t<void> _setPinOutputCached(types::gpio_number_t pin, bool level);
 
     ::spi_host_device_t _host     = SPI2_HOST;
@@ -237,9 +265,9 @@ private:
     // Contract: CS/DC pins managed by this bus must not be reconfigured to
     // non-output modes externally while the bus stays open (reset on teardown).
     uint64_t _configured_out_pins = 0u;
-    // Last accessor-level D/C pin switched to output (-1 = none yet);
-    // avoids a gpio reconfig per transfer on the override path.
-    types::gpio_number_t _last_acc_dc   = -1;
+    // The CS pin the last begin selected, an output in _configured_out_pins
+    // (-1 = none; a negative CS pin is left alone either way). Reset with it.
+    types::gpio_number_t _ready_cs_pin  = -1;
     bool _owns_bus                      = false;
     bool _transaction_active            = false;
     types::gpio_number_t _active_cs_pin = -1;
@@ -249,19 +277,41 @@ private:
     BitOrder _device_order              = BitOrder::MsbFirst;
     spi::DataPath _device_data_path     = spi::DataPath::FullDuplex;
     bool _device_used_interrupts        = false;
+    // The SDK bus is held from beginOperationBackend to the end of the
+    // Access (only when the Access may wait without bound).
+    bool _sdk_bus_held = false;
+    // Per-Access state computed by beginOperationBackend() from the access
+    // configuration and bus pins, valid for the open Access only:
+    // - _access_dc_pin: resolved D/C pin (-1 = none)
+    // - _access_dc_configured: whether begin made it a configured output
+    // - _access_unsupported_flags: bitmask of static UNSUPPORTED conditions
+    //   for transferBackend() (0 when the Access has single-lane defaults,
+    //   usable MOSI/MISO and a valid D/C pin if DcMode::Pin).
+    static constexpr uint8_t kAccessUnsupportedFixed = 1u << 0;
+    static constexpr uint8_t kAccessMultiLaneDefault = 1u << 1;
+    static constexpr uint8_t kAccessNoMosi           = 1u << 2;
+    static constexpr uint8_t kAccessNoRx             = 1u << 3;
+    // Pin availability flags fixed at initBackend() (kAccessNoMosi | kAccessNoRx).
+    uint8_t _bus_pin_flags              = 0u;
+    types::gpio_number_t _access_dc_pin = -1;
+    bool _access_dc_configured          = false;
+    uint8_t _access_unsupported_flags   = 0u;
 
-    // Two transactions may be queued. A full-duplex chunk borrows a second
-    // slot's bounce for RX and keeps the Sink's single outstanding lend.
-    // TX-only DMA-capable runs pass the source pointer through with no bounce
-    // and can therefore use larger zero-copy DMA chunks up to kMaxZeroCopyChunk
-    // (32767 & ~63 = 32704: strictly below the 18-bit length field boundary).
+    // Up to kDmaSlotCount zero-copy TX DMA leases may be queued concurrently;
+    // bounce-staged chunks stay bounded to 2 in-flight slots. A full-duplex
+    // chunk borrows a second slot's bounce for RX and keeps the Sink's single
+    // outstanding lend. TX-only DMA-capable runs pass the source pointer
+    // through with no bounce and can therefore use larger zero-copy DMA chunks
+    // up to kMaxZeroCopyChunk (32767 & ~63 = 32704: strictly below the 18-bit
+    // length field boundary).
     static constexpr size_t kMaxDmaChunk      = 1280;
     static constexpr size_t kMaxZeroCopyChunk = 32704;
-    static constexpr size_t kDmaSlotCount     = 2;
+    static constexpr size_t kDmaSlotCount     = 6;
     struct DmaSlot {
         ::spi_transaction_t transaction{};
         espidf_detail::DataChunk chunk{};
-        void* bounce_buf = nullptr;
+        void* bounce_buf       = nullptr;
+        size_t bounce_capacity = 0;
         data::detail::DmaLease lease{};
         data::Source* lease_source = nullptr;
         // Storage of a lease the Source gave up after a failed transfer.
@@ -289,7 +339,7 @@ private:
 
     // Allocated by the first Access and kept for the bus lifetime. Bounce
     // storage comes from the bus's resource domain and DMA leases from the
-    // Source, each only while a transaction holds them.
+    // Source. Only fallback bounce storage is cached across transactions.
     std::unique_ptr<DmaSlots, DmaSlotsDeleter> _dma_slots;
     size_t _max_dma_chunk          = kMaxDmaChunk;
     size_t _max_zero_copy_chunk    = kMaxDmaChunk;

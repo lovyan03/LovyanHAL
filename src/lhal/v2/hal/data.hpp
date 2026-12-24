@@ -291,6 +291,13 @@ private:
     {
         return false;
     }
+    // How much of `max_len` peek() could lend right now without waiting. Most
+    // Sources never wait; one that reads a transport reports what has arrived,
+    // and a decorator over one passes the question on.
+    virtual size_t readyBytes(size_t max_len)
+    {
+        return max_len;
+    }
     virtual detail::DmaLease acquireDmaLease(size_t)
     {
         return {};
@@ -314,6 +321,10 @@ struct SourceReadiness {
     static bool awaitsRefill(const Source& source)
     {
         return source.awaitsRefill();
+    }
+    static size_t readyBytes(Source& source, size_t max_len)
+    {
+        return source.readyBytes(max_len);
     }
 };
 

@@ -1142,7 +1142,7 @@ bool Bus_software::transferBusyBackend(bus::OperationContext<spi::MasterAccessCo
 result_t<void> Bus_software::beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
 {
     const auto& cfg = context.config;
-    if (!_pin_clk.isValid()) {
+    if (!_pin_clk.isValid() || cfg.freq == 0) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
 

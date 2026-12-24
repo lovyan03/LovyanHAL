@@ -10,7 +10,7 @@
 //
 // WireDumpWriter is a StreamWriter that formats bytes into hex-dump records
 // and is meant to be plugged into `data::TapReader` / `data::TapWriter`
-// (hal/v2/data/tap.hpp) as the mirror target. With WireDump::fromEnv()
+// (lhal/v2/hal/data/tap.hpp) as the mirror target. With WireDump::fromEnv()
 // returning nullptr (the common case, no env var set), the whole chain costs
 // two extra virtual calls and nothing else - no formatting, no file I/O,
 // no locking.
@@ -123,7 +123,7 @@ private:
   @brief `StreamWriter` that formats bytes into a `WireDump` record.
 
   Meant as the `mirror` target of a `data::TapReader` / `data::TapWriter`
-  (hal/v2/data/tap.hpp). No-op when `dump == nullptr`; otherwise forwards
+  (lhal/v2/hal/data/tap.hpp). No-op when `dump == nullptr`; otherwise forwards
   the full span to `dump->writeRecord(tag, dir, ...)`. Always reports the
   full input size accepted and never an error: a mirror observes, it does
   not gate the primary stream (tap ignores this return value anyway).

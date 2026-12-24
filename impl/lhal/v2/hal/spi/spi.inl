@@ -38,13 +38,14 @@ uint32_t composeBigEndian(data::ConstDataSpan bytes)
     return value;
 }
 
-lhal::v2::result_t<TransferDesc> commandDesc(const MasterAccessConfig& cfg, uint32_t command)
+uint8_t validTransferBytes(uint8_t bits)
 {
-    const uint8_t command_bytes = transferBytesForBits(cfg.command_bits);
-    if (command_bytes == 0 || command_bytes > 4) {
-        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
-    }
+    const uint8_t bytes = transferBytesForBits(bits);
+    return bytes <= 4 ? bytes : 0;
+}
 
+TransferDesc makeCommandDesc(uint8_t command_bytes, uint32_t command)
+{
     TransferDesc desc;
     desc.dc_level_valid   = true;
     desc.dc_level         = true;
@@ -54,43 +55,62 @@ lhal::v2::result_t<TransferDesc> commandDesc(const MasterAccessConfig& cfg, uint
     return desc;
 }
 
-lhal::v2::result_t<TransferDesc> commandAddressDesc(const MasterAccessConfig& cfg, uint32_t command, uint32_t address,
-                                                    uint8_t dummy_cycles)
+TransferDesc makeCommandAddressDesc(uint8_t command_bytes, uint8_t address_bytes, uint32_t command, uint32_t address,
+                                    uint8_t dummy_cycles)
 {
-    auto desc = commandDesc(cfg, command);
-    if (!desc.has_value()) {
-        return desc;
-    }
-
-    const uint8_t address_bytes = transferBytesForBits(cfg.address_bits);
-    if (address_bytes == 0 || address_bytes > 4) {
-        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
-    }
-    desc->address          = address;
-    desc->address_bytes    = address_bytes;
-    desc->address_dc_level = 1;
-    desc->dummy_cycles     = dummy_cycles;
+    TransferDesc desc     = makeCommandDesc(command_bytes, command);
+    desc.address          = address;
+    desc.address_bytes    = address_bytes;
+    desc.address_dc_level = 1;
+    desc.dummy_cycles     = dummy_cycles;
     return desc;
+}
+
+// Records a join in the transfer status and passes its result on.
+result_t<bus::TransferTotals> recordJoin(bus::TransferStatus& status, result_t<bus::TransferTotals> waited)
+{
+    if (!waited.has_value()) {
+        status.totals.clear();
+        status.error      = waited.error();
+        status.completion = bus::CompletionLevel::Aborted;
+        return lhal::v2::make_unexpected(waited.error());
+    }
+    status.totals     = waited.value();
+    status.error      = error::error_t::OK;
+    status.completion = bus::CompletionLevel::Complete;
+    return waited.value();
 }
 
 }  // namespace
 
+void MasterAccessor::updateConfigCache()
+{
+    _config_valid  = detail::validAccessConfig(_context.config);
+    _command_bytes = validTransferBytes(_context.config.command_bits);
+    _address_bytes = validTransferBytes(_context.config.address_bits);
+}
+
 MasterAccessor::MasterAccessor(IBus& bus, const MasterAccessConfig& access_config)
     : bus::IAccessor{bus}, _context{makeOperationContext(access_config)}
 {
+    updateConfigCache();
     initIdlePin(bus, access_config.pin_cs);
 }
 
 MasterAccessor::MasterAccessor(std::shared_ptr<IBus> bus, const MasterAccessConfig& access_config)
     : bus::IAccessor{std::move(bus)}, _context{makeOperationContext(access_config)}
 {
-    initIdlePin(getBus(), access_config.pin_cs);
+    updateConfigCache();
+    if (_bus != nullptr) {
+        initIdlePin(getBus(), access_config.pin_cs);
+    }
 }
 
 MasterAccessor::MasterAccessor(const BusHandle& bus, const MasterAccessConfig& access_config)
     : _context{makeOperationContext(access_config)}
 {
     _handle = bus.token();
+    updateConfigCache();
     initIdlePinThroughHandle();
 }
 
@@ -203,6 +223,38 @@ result_t<void> detail::DeferredTx::requireSupport(MasterAccessor& accessor)
     return {};
 }
 
+result_t<bool> detail::DeferredTx::waitStep(MasterAccessor& accessor)
+{
+    if (!accessor._inOperationAccess() || accessor._bus == nullptr) {
+        return false;
+    }
+    if (accessor._advancing_transfer) {
+        return lhal::v2::make_unexpected(error::error_t::BUSY);
+    }
+    if (accessor._last_transfer_status.completion != bus::CompletionLevel::Accepted) {
+        return false;
+    }
+    auto& bus     = accessor.getBus();
+    auto& context = accessor._context;
+    if (!bus._operation_slot.valid(context, &bus, bus._lock_owner)) {
+        return false;
+    }
+    detail::TransferProgressScope progress{accessor._advancing_transfer};
+    auto stepped = IBus::waitTransferStepOn(bus, context);
+    if (!stepped.has_value()) {
+        (void)accessor.finishTransfer();
+        return stepped;
+    }
+    if (stepped.value()) {
+        return true;
+    }
+    auto finished = accessor.finishTransfer();
+    if (!finished.has_value()) {
+        return lhal::v2::make_unexpected(finished.error());
+    }
+    return false;
+}
+
 result_t<void> detail::DeferredTx::begin(MasterAccessor& accessor, bool deferred_tx, bus::EndResult& ending)
 {
     return begin(accessor, deferred_tx, ending, accessor.getConfig().lock_wait);
@@ -308,6 +360,7 @@ lhal::v2::result_t<void> MasterAccessor::setConfig(const MasterAccessConfig& cfg
         initIdlePin(getBus(), cfg.pin_cs);
     }
     _context.config = cfg;
+    updateConfigCache();
     if (cs_changed) {
         initIdlePinThroughHandle();
     }
@@ -326,7 +379,10 @@ lhal::v2::result_t<void> MasterAccessor::beginAccess(bus::Wait wait)
 
 result_t<void> MasterAccessor::beginAccessInternal(bus::Wait wait, bool deferred_tx)
 {
-    if (!detail::validAccessConfig(_context.config)) {
+    // _context is private (so derived accessors cannot write _context.config)
+    // and backends are contracted to treat context.config as read-only, so
+    // _config_valid stays in sync with construction and setConfig().
+    if (!_config_valid) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     // The gate is entered before waiting for the bus lock, so a waiting
@@ -341,7 +397,11 @@ result_t<void> MasterAccessor::beginAccessInternal(bus::Wait wait, bool deferred
         if (deferred_tx && !detail::DeferredTx::supported(getBus())) {
             return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
         }
-        return getBus().beginOperation(context);
+        // The configuration was checked on entry: skip the bus-side repeat.
+        // _context is private (derived accessors cannot write it), setConfig()
+        // refuses while an Access is open, and backends treat context.config
+        // as read-only.
+        return getBus().beginValidatedOperation(context);
     });
     if (!begun.has_value()) {
         // Leaves only when the bus lock is known to be free.
@@ -391,6 +451,9 @@ lhal::v2::result_t<bus::TransferTotals> MasterAccessor::transfer(const TransferD
                                                                  data::ConstDataSpan src_bytes,
                                                                  data::DataSpan dst_bytes)
 {
+    if ((src_bytes.size != 0 && src_bytes.data == nullptr) || (dst_bytes.size != 0 && dst_bytes.data == nullptr)) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     if (!_inOperationAccess()) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -400,10 +463,18 @@ lhal::v2::result_t<bus::TransferTotals> MasterAccessor::transfer(const TransferD
     if (!previous.has_value()) {
         return lhal::v2::make_unexpected(previous.error());
     }
-    _span_src = data::MemorySource{src_bytes};
+    // Joined above and nothing ran since, so the second join in
+    // startTransfer() would find nothing to do. An empty span is passed as
+    // no Source or Sink, so neither is built for it (the joined transfer no
+    // longer reads the previous span either).
+    if (src_bytes.size != 0) {
+        _span_src = data::MemorySource{src_bytes};
+    }
+    if (dst_bytes.size == 0) {
+        return startJoinedTransfer(desc, src_bytes.size ? &_span_src : nullptr, src_bytes.size, nullptr, 0);
+    }
     data::MemorySink dst{dst_bytes};
-    return startTransfer(desc, src_bytes.size ? &_span_src : nullptr, src_bytes.size, dst_bytes.size ? &dst : nullptr,
-                         dst_bytes.size);
+    return startJoinedTransfer(desc, src_bytes.size ? &_span_src : nullptr, src_bytes.size, &dst, dst_bytes.size);
 }
 
 lhal::v2::result_t<bus::TransferTotals> MasterAccessor::transfer(const TransferDesc& desc, data::Source* src,
@@ -422,6 +493,13 @@ lhal::v2::result_t<bus::TransferTotals> MasterAccessor::startTransfer(const Tran
     if (!previous.has_value()) {
         return lhal::v2::make_unexpected(previous.error());
     }
+    return startJoinedTransfer(desc, src, tx_len, dst, rx_len);
+}
+
+lhal::v2::result_t<bus::TransferTotals> MasterAccessor::startJoinedTransfer(const TransferDesc& desc, data::Source* src,
+                                                                            size_t tx_len, data::Sink* dst,
+                                                                            size_t rx_len)
+{
     detail::TransferProgressScope progress{_advancing_transfer};
     ++_next_transfer_id;
     if (_next_transfer_id == 0) {
@@ -430,8 +508,8 @@ lhal::v2::result_t<bus::TransferTotals> MasterAccessor::startTransfer(const Tran
     _last_transfer_status             = {};
     _last_transfer_status.transfer_id = _next_transfer_id;
 
-    auto started = getBus().transfer(_context, desc, (src != nullptr && tx_len > 0) ? src : nullptr, tx_len,
-                                     (dst != nullptr && rx_len > 0) ? dst : nullptr, rx_len);
+    auto started = getBus().transferValidated(_context, desc, (src != nullptr && tx_len > 0) ? src : nullptr, tx_len,
+                                              (dst != nullptr && rx_len > 0) ? dst : nullptr, rx_len);
     if (!started.has_value()) {
         _last_transfer_status.error = started.error();
         return lhal::v2::make_unexpected(started.error());
@@ -441,27 +519,22 @@ lhal::v2::result_t<bus::TransferTotals> MasterAccessor::startTransfer(const Tran
     // TX-only DMA can run while the caller does other work. RX must be
     // available to the caller on return, and synchronous backends can
     // publish their completed byte counts immediately.
-    if (src != nullptr && tx_len != 0 && rx_len == 0 && getBus().transferBusy(_context)) {
+    //
+    // The bus checked the operation slot for this transfer above: the join
+    // of the same transfer does not check it again (see
+    // IBus::acceptedTransferBusy). A later join (the next transfer,
+    // transferBusy(), endAccess()) goes through the checked entries.
+    if (src != nullptr && tx_len != 0 && rx_len == 0 && getBus().acceptedTransferBusy(_context)) {
         _last_transfer_status.totals = {tx_len, 0};
         return _last_transfer_status.totals;
     }
-    return finishTransfer();
+    return recordJoin(_last_transfer_status, getBus().waitAcceptedTransfer(_context));
 }
 
 result_t<bus::TransferTotals> MasterAccessor::finishTransfer()
 {
     detail::TransferProgressScope progress{_advancing_transfer};
-    auto waited = getBus().waitTransfer(_context);
-    if (!waited.has_value()) {
-        _last_transfer_status.totals.clear();
-        _last_transfer_status.error      = waited.error();
-        _last_transfer_status.completion = bus::CompletionLevel::Aborted;
-        return lhal::v2::make_unexpected(waited.error());
-    }
-    _last_transfer_status.totals     = waited.value();
-    _last_transfer_status.error      = error::error_t::OK;
-    _last_transfer_status.completion = bus::CompletionLevel::Complete;
-    return waited.value();
+    return recordJoin(_last_transfer_status, getBus().waitTransfer(_context));
 }
 
 result_t<void> MasterAccessor::finishPendingTransfer()
@@ -484,6 +557,9 @@ lhal::v2::result_t<bus::TransferTotals> MasterAccessor::transferSync(const Trans
                                                                      data::ConstDataSpan src_bytes,
                                                                      data::DataSpan dst_bytes)
 {
+    if ((src_bytes.size != 0 && src_bytes.data == nullptr) || (dst_bytes.size != 0 && dst_bytes.data == nullptr)) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     if (_inOperationAccess()) {
         return transfer(desc, src_bytes, dst_bytes);
     }
@@ -575,13 +651,16 @@ lhal::v2::result_t<size_t> MasterAccessor::writeCommand(data::ConstDataSpan src_
     return r->tx;
 }
 
+// _context is private (derived accessors cannot write _context.config) and
+// backends treat context.config as read-only, so only construction and
+// setConfig() refresh _command_bytes / _address_bytes.
 lhal::v2::result_t<size_t> MasterAccessor::writeCommand(uint32_t command)
 {
-    auto desc = commandDesc(_context.config, command);
-    if (!desc.has_value()) {
-        return lhal::v2::make_unexpected(desc.error());
+    if (_command_bytes == 0) {
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
-    auto result = transferSync(desc.value(), data::ConstDataSpan{}, data::DataSpan{});
+    const auto desc = makeCommandDesc(_command_bytes, command);
+    auto result     = transferSync(desc, data::ConstDataSpan{}, data::DataSpan{});
     if (!result.has_value()) {
         return lhal::v2::make_unexpected(result.error());
     }
@@ -590,11 +669,11 @@ lhal::v2::result_t<size_t> MasterAccessor::writeCommand(uint32_t command)
 
 lhal::v2::result_t<size_t> MasterAccessor::writeCommandAddress(uint32_t command, uint32_t address)
 {
-    auto desc = commandAddressDesc(_context.config, command, address, 0);
-    if (!desc.has_value()) {
-        return lhal::v2::make_unexpected(desc.error());
+    if (_command_bytes == 0 || _address_bytes == 0) {
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
-    auto result = transferSync(desc.value(), data::ConstDataSpan{}, data::DataSpan{});
+    const auto desc = makeCommandAddressDesc(_command_bytes, _address_bytes, command, address, 0);
+    auto result     = transferSync(desc, data::ConstDataSpan{}, data::DataSpan{});
     if (!result.has_value()) {
         return lhal::v2::make_unexpected(result.error());
     }
@@ -603,7 +682,10 @@ lhal::v2::result_t<size_t> MasterAccessor::writeCommandAddress(uint32_t command,
 
 lhal::v2::result_t<size_t> MasterAccessor::writeCommandData(data::ConstDataSpan src_bytes)
 {
-    const size_t command_bytes = transferBytesForBits(_context.config.command_bits);
+    if (src_bytes.size != 0 && src_bytes.data == nullptr) {
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
+    }
+    const size_t command_bytes = _command_bytes;
     // command_bits == 0 is an error: writeCommandData always requires a
     // command phase. Callers that want a plain write should call write()
     // directly. Silently falling through to write() here would make
@@ -612,22 +694,15 @@ lhal::v2::result_t<size_t> MasterAccessor::writeCommandData(data::ConstDataSpan 
     if (command_bytes == 0) {
         return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
-    if (command_bytes > 4) {
-        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
-    }
     if (command_bytes >= src_bytes.size) {
         return writeCommand(src_bytes);
     }
 
-    TransferDesc desc;
-    desc.dc_level_valid   = true;
-    desc.dc_level         = true;
-    desc.command          = composeBigEndian(data::ConstDataSpan{src_bytes.data, command_bytes});
-    desc.command_bytes    = static_cast<uint8_t>(command_bytes);
-    desc.command_dc_level = 0;
-    desc.data_dc_level    = 1;
-    desc.dummy_cycles     = _context.config.write_dummy_cycles;
-    auto result           = transferSync(
+    auto desc          = makeCommandDesc(static_cast<uint8_t>(command_bytes),
+                                         composeBigEndian(data::ConstDataSpan{src_bytes.data, command_bytes}));
+    desc.data_dc_level = 1;
+    desc.dummy_cycles  = _context.config.write_dummy_cycles;
+    auto result        = transferSync(
         desc, data::ConstDataSpan{src_bytes.data + command_bytes, src_bytes.size - command_bytes}, data::DataSpan{});
     if (!result.has_value()) {
         return lhal::v2::make_unexpected(result.error());
@@ -637,13 +712,13 @@ lhal::v2::result_t<size_t> MasterAccessor::writeCommandData(data::ConstDataSpan 
 
 lhal::v2::result_t<size_t> MasterAccessor::writeCommandData(uint32_t command, data::ConstDataSpan src_bytes)
 {
-    auto desc = commandDesc(_context.config, command);
-    if (!desc.has_value()) {
-        return lhal::v2::make_unexpected(desc.error());
+    if (_command_bytes == 0) {
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
-    desc->data_dc_level = 1;
-    desc->dummy_cycles  = _context.config.write_dummy_cycles;
-    auto result         = transferSync(desc.value(), src_bytes, data::DataSpan{});
+    auto desc          = makeCommandDesc(_command_bytes, command);
+    desc.data_dc_level = 1;
+    desc.dummy_cycles  = _context.config.write_dummy_cycles;
+    auto result        = transferSync(desc, src_bytes, data::DataSpan{});
     if (!result.has_value()) {
         return lhal::v2::make_unexpected(result.error());
     }
@@ -652,13 +727,13 @@ lhal::v2::result_t<size_t> MasterAccessor::writeCommandData(uint32_t command, da
 
 lhal::v2::result_t<size_t> MasterAccessor::writeCommandData(uint32_t command, data::Source& src, size_t len)
 {
-    auto desc = commandDesc(_context.config, command);
-    if (!desc.has_value()) {
-        return lhal::v2::make_unexpected(desc.error());
+    if (_command_bytes == 0) {
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
-    desc->data_dc_level = 1;
-    desc->dummy_cycles  = _context.config.write_dummy_cycles;
-    auto result         = transferSync(desc.value(), &src, len, nullptr, 0);
+    auto desc          = makeCommandDesc(_command_bytes, command);
+    desc.data_dc_level = 1;
+    desc.dummy_cycles  = _context.config.write_dummy_cycles;
+    auto result        = transferSync(desc, &src, len, nullptr, 0);
     if (!result.has_value()) {
         return lhal::v2::make_unexpected(result.error());
     }
@@ -668,12 +743,13 @@ lhal::v2::result_t<size_t> MasterAccessor::writeCommandData(uint32_t command, da
 lhal::v2::result_t<size_t> MasterAccessor::writeCommandAddressData(uint32_t command, uint32_t address,
                                                                    data::ConstDataSpan src_bytes)
 {
-    auto desc = commandAddressDesc(_context.config, command, address, _context.config.write_dummy_cycles);
-    if (!desc.has_value()) {
-        return lhal::v2::make_unexpected(desc.error());
+    if (_command_bytes == 0 || _address_bytes == 0) {
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
-    desc->data_dc_level = 1;
-    auto result         = transferSync(desc.value(), src_bytes, data::DataSpan{});
+    auto desc =
+        makeCommandAddressDesc(_command_bytes, _address_bytes, command, address, _context.config.write_dummy_cycles);
+    desc.data_dc_level = 1;
+    auto result        = transferSync(desc, src_bytes, data::DataSpan{});
     if (!result.has_value()) {
         return lhal::v2::make_unexpected(result.error());
     }
@@ -683,12 +759,13 @@ lhal::v2::result_t<size_t> MasterAccessor::writeCommandAddressData(uint32_t comm
 lhal::v2::result_t<size_t> MasterAccessor::writeCommandAddressData(uint32_t command, uint32_t address,
                                                                    data::Source& src, size_t len)
 {
-    auto desc = commandAddressDesc(_context.config, command, address, _context.config.write_dummy_cycles);
-    if (!desc.has_value()) {
-        return lhal::v2::make_unexpected(desc.error());
+    if (_command_bytes == 0 || _address_bytes == 0) {
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
-    desc->data_dc_level = 1;
-    auto result         = transferSync(desc.value(), &src, len, nullptr, 0);
+    auto desc =
+        makeCommandAddressDesc(_command_bytes, _address_bytes, command, address, _context.config.write_dummy_cycles);
+    desc.data_dc_level = 1;
+    auto result        = transferSync(desc, &src, len, nullptr, 0);
     if (!result.has_value()) {
         return lhal::v2::make_unexpected(result.error());
     }
@@ -697,13 +774,13 @@ lhal::v2::result_t<size_t> MasterAccessor::writeCommandAddressData(uint32_t comm
 
 lhal::v2::result_t<size_t> MasterAccessor::readCommandData(uint32_t command, data::DataSpan dst_bytes)
 {
-    auto desc = commandDesc(_context.config, command);
-    if (!desc.has_value()) {
-        return lhal::v2::make_unexpected(desc.error());
+    if (_command_bytes == 0) {
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
-    desc->data_dc_level = 1;
-    desc->dummy_cycles  = _context.config.read_dummy_cycles;
-    auto result         = transferSync(desc.value(), data::ConstDataSpan{}, dst_bytes);
+    auto desc          = makeCommandDesc(_command_bytes, command);
+    desc.data_dc_level = 1;
+    desc.dummy_cycles  = _context.config.read_dummy_cycles;
+    auto result        = transferSync(desc, data::ConstDataSpan{}, dst_bytes);
     if (!result.has_value()) {
         return lhal::v2::make_unexpected(result.error());
     }
@@ -712,13 +789,13 @@ lhal::v2::result_t<size_t> MasterAccessor::readCommandData(uint32_t command, dat
 
 lhal::v2::result_t<size_t> MasterAccessor::readCommandData(uint32_t command, data::Sink& dst, size_t len)
 {
-    auto desc = commandDesc(_context.config, command);
-    if (!desc.has_value()) {
-        return lhal::v2::make_unexpected(desc.error());
+    if (_command_bytes == 0) {
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
-    desc->data_dc_level = 1;
-    desc->dummy_cycles  = _context.config.read_dummy_cycles;
-    auto result         = transferSync(desc.value(), nullptr, 0, &dst, len);
+    auto desc          = makeCommandDesc(_command_bytes, command);
+    desc.data_dc_level = 1;
+    desc.dummy_cycles  = _context.config.read_dummy_cycles;
+    auto result        = transferSync(desc, nullptr, 0, &dst, len);
     if (!result.has_value()) {
         return lhal::v2::make_unexpected(result.error());
     }
@@ -728,12 +805,13 @@ lhal::v2::result_t<size_t> MasterAccessor::readCommandData(uint32_t command, dat
 lhal::v2::result_t<size_t> MasterAccessor::readCommandAddressData(uint32_t command, uint32_t address,
                                                                   data::DataSpan dst_bytes)
 {
-    auto desc = commandAddressDesc(_context.config, command, address, _context.config.read_dummy_cycles);
-    if (!desc.has_value()) {
-        return lhal::v2::make_unexpected(desc.error());
+    if (_command_bytes == 0 || _address_bytes == 0) {
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
-    desc->data_dc_level = 1;
-    auto result         = transferSync(desc.value(), data::ConstDataSpan{}, dst_bytes);
+    auto desc =
+        makeCommandAddressDesc(_command_bytes, _address_bytes, command, address, _context.config.read_dummy_cycles);
+    desc.data_dc_level = 1;
+    auto result        = transferSync(desc, data::ConstDataSpan{}, dst_bytes);
     if (!result.has_value()) {
         return lhal::v2::make_unexpected(result.error());
     }
@@ -743,12 +821,13 @@ lhal::v2::result_t<size_t> MasterAccessor::readCommandAddressData(uint32_t comma
 lhal::v2::result_t<size_t> MasterAccessor::readCommandAddressData(uint32_t command, uint32_t address, data::Sink& dst,
                                                                   size_t len)
 {
-    auto desc = commandAddressDesc(_context.config, command, address, _context.config.read_dummy_cycles);
-    if (!desc.has_value()) {
-        return lhal::v2::make_unexpected(desc.error());
+    if (_command_bytes == 0 || _address_bytes == 0) {
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
     }
-    desc->data_dc_level = 1;
-    auto result         = transferSync(desc.value(), nullptr, 0, &dst, len);
+    auto desc =
+        makeCommandAddressDesc(_command_bytes, _address_bytes, command, address, _context.config.read_dummy_cycles);
+    desc.data_dc_level = 1;
+    auto result        = transferSync(desc, nullptr, 0, &dst, len);
     if (!result.has_value()) {
         return lhal::v2::make_unexpected(result.error());
     }
@@ -774,6 +853,11 @@ lhal::v2::result_t<void> IBus::beginOperation(bus::OperationContext<MasterAccess
     if (!detail::validAccessConfig(context.config)) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
+    return beginValidatedOperation(context);
+}
+
+lhal::v2::result_t<void> IBus::beginValidatedOperation(bus::OperationContext<MasterAccessConfig>& context)
+{
     auto registered = _operation_slot.registerContext(context, this, _lock_owner);
     if (!registered.has_value()) {
         return registered;
@@ -808,8 +892,26 @@ lhal::v2::result_t<void> IBus::transfer(bus::OperationContext<MasterAccessConfig
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
     // Structural errors stay in the common layer so every backend, local or
-    // remote, rejects them before touching the wire or the Source.
+    // remote, rejects them before touching the wire or the Source. Direct
+    // callers own their OperationContext and may mutate context.config after
+    // beginOperation(), so the public entry always checks the full shape.
     if (!detail::validTransferShape(context.config, desc)) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    return transferBackend(context, desc, src, tx_len, dst, rx_len);
+}
+
+lhal::v2::result_t<void> IBus::transferValidated(bus::OperationContext<MasterAccessConfig>& context,
+                                                 const TransferDesc& desc, data::Source* src, size_t tx_len,
+                                                 data::Sink* dst, size_t rx_len)
+{
+    if (!_operation_slot.valid(context, this, _lock_owner)) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    // MasterAccessor keeps _context private (so only construction/setConfig()
+    // write _context.config) and backends are contracted not to mutate it.
+    // Without a per-call override the shape is the validated access config.
+    if (desc.override_line_widths && !detail::validTransferShape(context.config, desc)) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     return transferBackend(context, desc, src, tx_len, dst, rx_len);

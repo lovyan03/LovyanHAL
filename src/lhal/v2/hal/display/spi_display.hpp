@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// Portable, platform-independent SPI LCD provider implementing the frozen
+// Portable, platform-independent SPI LCD provider implementing the fixed
 // lhal_if/v2/image/display.h C-ABI contract purely on top of
 // `lhal::v2::spi::MasterAccessor` and `lhal::v2::gpio`.
 //
@@ -10,13 +10,21 @@
 #ifndef LHAL_V2_HAL_DISPLAY_SPI_DISPLAY_HPP_
 #define LHAL_V2_HAL_DISPLAY_SPI_DISPLAY_HPP_
 
+#include "detail.hpp"
 #include "../../../../lhal_if/v2/image/display.hpp"
+#include "../../../../lhal_if/v2/image/display_source.h"
+#if !defined(LHAL_IF_V2_DISPLAY_SOURCE_ABI_ID) || (LHAL_IF_V2_DISPLAY_SOURCE_ABI_ID != 0x02000001u)
+#error "Incompatible lhal_if/v2/image/display_source.h included"
+#endif
+#include "../data.hpp"
+#include "../data/block_fifo.hpp"
 #include "../hal_core.hpp"
+#include "../memory/allocator.hpp"
 #include "../runtime/runtime.hpp"
 #include "../spi/spi.hpp"
+#include "fill_pixels.hpp"
 #include "spi_panel_config.hpp"
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -70,6 +78,246 @@ inline lhal_if_v2_status_t resolvePanelResources(spi::BusHandle bus, const SpiPa
     return LHAL_IF_V2_OK;
 }
 
+// Explicit RST and BL pins must be usable outputs on either backend.
+inline result_t<gpio::Pin> panelOutput(gpio::GPIOGroup& group, types::gpio_number_t number) noexcept
+{
+    auto pin = group.tryGetPin(number);
+    if (!pin.has_value()) {
+        return pin;
+    }
+    auto mode = pin->setMode(types::gpio_mode_t::Output);
+    if (!mode.has_value()) {
+        return make_unexpected(mode.error());
+    }
+    return pin;
+}
+
+/// Source that stages the pixels of a lhal_if_v2_display_pixel_reader_t in up
+/// to two faces: while DMA sends one, the reader fills the other. It serves
+/// both ways a SPI backend takes data, DMA leases and peek() / advance(), and
+/// a lease the backend returns unused is sent again through either.
+///
+/// Stream positions are absolute byte offsets with done <= lent <= filled.
+/// Every fill starts at a multiple of `_face_bytes`, so a position alone
+/// tells its face; a face is refilled only once all its bytes are done.
+///
+/// Everything runs on the task that owns the Access, reader calls included;
+/// DMA only reads leased bytes. A backend that cannot get its descriptors
+/// back detaches the leases, and the faces behind them then belong to it.
+class StagedReaderSource final : public data::Source {
+public:
+    static constexpr size_t kStackBytes = 256u;
+    // Leases that do not end the stream keep cache-line sized boundaries:
+    // some DMA masters refuse other addresses and lengths.
+    static constexpr size_t kFaceAlignment = 64u;
+
+    StagedReaderSource(const lhal_if_v2_display_pixel_reader_t& reader, size_t total, size_t pixel_bytes,
+                       memory::Allocator* allocator, size_t max_face_bytes) noexcept
+        : _reader{reader}, _allocator{allocator}, _total{total}
+    {
+        size_t face = total;
+        if (total > max_face_bytes) {
+            size_t unit = kFaceAlignment;
+            while ((unit % pixel_bytes) != 0u) {
+                unit += kFaceAlignment;
+            }
+            face = max_face_bytes - max_face_bytes % unit;
+        }
+        if (allocator != nullptr && face != 0u) {
+            _faces[0].data = static_cast<uint8_t*>(allocator->allocate(face, memory::usage_t::Temp));
+            if (_faces[0].data != nullptr) {
+                _face_bytes       = face;
+                _face_count       = 1u;
+                _lendable         = true;
+                const size_t rest = total - face;
+                if (rest != 0u) {
+                    // One face still works: it is refilled after its DMA ends.
+                    _faces[1].data =
+                        static_cast<uint8_t*>(allocator->allocate((rest < face) ? rest : face, memory::usage_t::Temp));
+                    if (_faces[1].data != nullptr) {
+                        _face_count = 2u;
+                    }
+                }
+            }
+        }
+        if (_face_count == 0u) {
+            // Never lent: DMA could outlive this frame after a failure.
+            _faces[0].data = _stack;
+            _face_bytes    = kStackBytes - kStackBytes % pixel_bytes;
+            _face_count    = 1u;
+        }
+    }
+
+    ~StagedReaderSource() override
+    {
+        if (!_lendable) {
+            return;
+        }
+        for (Face& face : _faces) {
+            // A face still on loan may be under DMA: losing it is the safe side.
+            if (face.data != nullptr && face.leases == 0u) {
+                _allocator->deallocate(face.data);
+            }
+        }
+    }
+
+    StagedReaderSource(const StagedReaderSource&)            = delete;
+    StagedReaderSource& operator=(const StagedReaderSource&) = delete;
+
+    /// First non-OK value the reader returned, else LHAL_IF_V2_OK. The
+    /// transport sees only a generic error, so read the cause from here.
+    lhal_if_v2_status_t readStatus() const noexcept
+    {
+        return _read_status;
+    }
+
+    /// Returns IO_ERROR once the reader has failed, and INVALID_STATE once a
+    /// lease was detached: the faces may be gone then.
+    result_t<data::ConstDataSpan> peek(size_t max_len) override
+    {
+        if (_detached) {
+            return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        if (_done == _total) {
+            return data::ConstDataSpan{};
+        }
+        if (_done == _filled && !fillNextFace()) {
+            return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+        }
+        return data::ConstDataSpan{at(_done), contiguous(_done, max_len)};
+    }
+
+    /// Consumes staged bytes only. The cursor is unchanged after an error.
+    result_t<void> advance(size_t n) override
+    {
+        if (_detached || _lent != _done) {
+            return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        if (n > _filled - _done) {
+            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        _done += n;
+        _lent = _done;
+        return {};
+    }
+
+    bool eof() const override
+    {
+        return _done == _total;
+    }
+
+private:
+    struct Face {
+        uint8_t* data   = nullptr;
+        uint32_t leases = 0u;
+    };
+
+    data::detail::DmaLease acquireDmaLease(size_t max_len) override
+    {
+        if (!_lendable || _detached || max_len == 0u || _lent == _total) {
+            return {};
+        }
+        if (_lent == _filled && !fillNextFace()) {
+            return {};
+        }
+        const data::detail::DmaLease lease{at(_lent), contiguous(_lent, max_len)};
+        ++faceAt(_lent).leases;
+        _lent += lease.len;
+        return lease;
+    }
+
+    void releaseDmaLease(data::detail::DmaLease lease, bool committed) override
+    {
+        if (lease.ptr == nullptr || lease.len == 0u) {
+            return;
+        }
+        // Committed leases come back oldest first; only the newest one can
+        // come back unused, and its bytes are then lent or peeked again.
+        if (committed) {
+            --faceAt(_done).leases;
+            _done += lease.len;
+        } else {
+            _lent -= lease.len;
+            --faceAt(_lent).leases;
+        }
+    }
+
+    // Called newest lease first, after a failed transfer. The first lease of
+    // a face to come here takes the face along: its descriptor is the last
+    // one to use it. The stream cannot continue after that.
+    data::detail::DetachedDmaStorage detachDmaLease(data::detail::DmaLease lease) override
+    {
+        if (lease.ptr == nullptr || lease.len == 0u) {
+            return {};
+        }
+        _detached = true;
+        _lent -= lease.len;
+        Face& face = faceAt(_lent);
+        --face.leases;
+        if (face.data == nullptr) {
+            return {};
+        }
+        data::detail::DetachedDmaStorage storage{face.data, _allocator->share()};
+        face.data = nullptr;
+        return storage;
+    }
+
+    Face& faceAt(size_t pos) noexcept
+    {
+        return _faces[(pos / _face_bytes) % _face_count];
+    }
+
+    const uint8_t* at(size_t pos) noexcept
+    {
+        return faceAt(pos).data + pos % _face_bytes;
+    }
+
+    size_t contiguous(size_t pos, size_t max_len) const noexcept
+    {
+        size_t n             = _filled - pos;
+        const size_t in_face = _face_bytes - pos % _face_bytes;
+        n                    = (n < in_face) ? n : in_face;
+        return (n < max_len) ? n : max_len;
+    }
+
+    bool fillNextFace() noexcept
+    {
+        if (_read_status != LHAL_IF_V2_OK || _filled == _total) {
+            return false;
+        }
+        const size_t oldest_face_start = _done - _done % _face_bytes;
+        if ((_filled - oldest_face_start) / _face_bytes >= _face_count) {
+            return false;  // every face still holds bytes that are not done
+        }
+        const size_t left = _total - _filled;
+        const size_t n    = (left < _face_bytes) ? left : _face_bytes;
+        _read_status      = _reader.read(_reader.ctx, faceAt(_filled).data, n);
+        if (_read_status != LHAL_IF_V2_OK) {
+            // A positive code would pass a caller's status < 0 test as success.
+            if (_read_status > 0) {
+                _read_status = LHAL_IF_V2_IO_ERROR;
+            }
+            return false;
+        }
+        _filled += n;
+        return true;
+    }
+
+    const lhal_if_v2_display_pixel_reader_t _reader;
+    memory::Allocator* const _allocator;
+    const size_t _total;
+    size_t _face_bytes               = 0u;
+    size_t _face_count               = 0u;
+    size_t _filled                   = 0u;
+    size_t _lent                     = 0u;
+    size_t _done                     = 0u;
+    lhal_if_v2_status_t _read_status = LHAL_IF_V2_OK;
+    bool _lendable                   = false;
+    bool _detached                   = false;
+    Face _faces[2]{};
+    alignas(4) uint8_t _stack[kStackBytes];
+};
+
 }  // namespace detail
 
 /// Portable SPI command-mode LCD display backed by `lhal::v2::spi::MasterAccessor`.
@@ -87,7 +335,8 @@ public:
     PortableSpiDisplay(const PortableSpiDisplay&)            = delete;
     PortableSpiDisplay& operator=(const PortableSpiDisplay&) = delete;
 
-    lhal_if_v2_status_t begin(spi::BusHandle bus, const SpiPanelConfig& cfg) noexcept
+    /// Returns 0 (LHAL_IF_V2_OK) on success or a negative status on failure.
+    [[nodiscard]] lhal_if_v2_status_t begin(spi::BusHandle bus, const SpiPanelConfig& cfg) noexcept
     {
         const bool valid_dc = (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc >= 0) || (cfg.dc_mode == spi::DcMode::Bit);
         if (!bus.valid() || !valid_dc || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u ||
@@ -98,11 +347,10 @@ public:
         if (!(bpp == 16u || bpp == 24u)) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
-        if (!isFormatConsistent(cfg.native_format)) {
+        if (!detail::isFormatConsistent(cfg.native_format)) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
-        if (static_cast<uint32_t>(cfg.offset_x) + cfg.width > 65535u ||
-            static_cast<uint32_t>(cfg.offset_y) + cfg.height > 65535u) {
+        if (!detail::validPanelBounds(cfg)) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         // Unset GPIO group / allocator come from the bus's resource domain,
@@ -131,24 +379,28 @@ public:
         // Configure optional RST / BL pins through lhal's GPIO group.
         _has_rst = false;
         if (_cfg.pin_rst >= 0 && _gpio != nullptr) {
-            auto pin = _gpio->tryGetPin(_cfg.pin_rst);
-            if (pin.has_value() && pin->setMode(types::gpio_mode_t::Output).has_value()) {
-                _rst_pin = *pin;
-                _has_rst = true;
-                (void)_rst_pin.write(false);
-                runtime::delayMs(10u);
-                (void)_rst_pin.write(true);
-                runtime::delayMs(120u);
+            auto pin = detail::panelOutput(*_gpio, _cfg.pin_rst);
+            if (!pin.has_value()) {
+                end();
+                return static_cast<lhal_if_v2_status_t>(pin.error());
             }
+            _rst_pin = *pin;
+            _has_rst = true;
+            (void)_rst_pin.write(false);
+            runtime::delayMs(10u);
+            (void)_rst_pin.write(true);
+            runtime::delayMs(120u);
         }
         _has_bl = false;
         if (_cfg.pin_bl >= 0 && _gpio != nullptr) {
-            auto pin = _gpio->tryGetPin(_cfg.pin_bl);
-            if (pin.has_value() && pin->setMode(types::gpio_mode_t::Output).has_value()) {
-                _bl_pin = *pin;
-                _has_bl = true;
-                (void)_bl_pin.write(_cfg.bl_active_high);
+            auto pin = detail::panelOutput(*_gpio, _cfg.pin_bl);
+            if (!pin.has_value()) {
+                end();
+                return static_cast<lhal_if_v2_status_t>(pin.error());
             }
+            _bl_pin = *pin;
+            _has_bl = true;
+            (void)_bl_pin.write(_cfg.bl_active_high);
         }
 
         _access_cfg = spi::MasterAccessConfig{};
@@ -168,14 +420,34 @@ public:
             return ist;
         }
 
-        _token = nextToken();
+        _token = detail::nextToken();
         return LHAL_IF_V2_OK;
     }
 
+    // Calling begin(), end(), or destroying the display from a transfer
+    // callback on the same display is a contract violation.
     void end() noexcept
     {
-        _token = 0u;
+        _token               = 0u;
+        _access_depth        = 0u;
+        _access_sticky_error = LHAL_IF_V2_OK;
+        bool closed_cleanly  = false;
+        if (_dev.has_value() && _dev->inAccess()) {
+            auto ended     = _dev->endAccess();
+            closed_cleanly = ended.has_value() && !_dev->inAccess();
+        }
         _dev.reset();
+        _async_src.reset();
+        if (_stage) _cfg.allocator->deallocate(_stage);
+        _stage          = nullptr;
+        _stage_capacity = 0;
+        if (closed_cleanly) {
+            releaseDeferredStage();
+        } else {
+            // Cannot confirm DMA released the stashed stage without acquiring a
+            // new Access (which may block in a destructor): drop without freeing.
+            _deferred_stage = nullptr;
+        }
         if (_has_bl) {
             (void)_bl_pin.write(!_cfg.bl_active_high);
         }
@@ -195,7 +467,136 @@ public:
         return lhal_if::v2::DisplayHandle{lhal_if_v2_display_handle_t{this, &kOps, _token}};
     }
 
+    /// Write a rectangle zero-copy from a HAL-owned BlockFIFO::Reader.
+    /// Non-empty calls that fail consistently abort the reader so producers do
+    /// not stall waiting on an unconsumed generation, except when
+    /// prepareStream() fails with BUSY (do not abort another active transfer)
+    /// or TIMEOUT_ERROR (no stream generation has arrived yet, so idling across
+    /// scene loads / pauses keeps the FIFO usable).
+    lhal_if_v2_status_t writeRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, lhal_if_v2_pixel_format_t fmt,
+                                  data::BlockFIFO::Reader& reader) noexcept
+    {
+        if (_token == 0u) {
+            if (w != 0u && h != 0u) {
+                reader.abort();
+            }
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (w == 0u || h == 0u) {
+            return stickyAccessError();
+        }
+        if (const lhal_if_v2_status_t sticky = stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            reader.abort();
+            return sticky;
+        }
+        if (fmt == nullptr) {
+            reader.abort();
+            return recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
+        }
+        if (!lhal_if_v2_pixel_format_equals(fmt, _cfg.native_format)) {
+            reader.abort();
+            return recordAccessError(LHAL_IF_V2_UNSUPPORTED);
+        }
+        if (!checkRect(x, y, w, h)) {
+            reader.abort();
+            return recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
+        }
+        const uint32_t row_bytes = lhal_if_v2_pixel_row_bytes(_cfg.native_format, w);
+        if (row_bytes == 0u || h > SIZE_MAX / row_bytes) {
+            reader.abort();
+            return recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
+        }
+        const size_t total = static_cast<size_t>(row_bytes) * h;
+
+        auto prep = reader.prepareStream(total);
+        if (!prep.has_value()) {
+            const auto st = static_cast<lhal_if_v2_status_t>(prep.error());
+            if (prep.error() != error::error_t::BUSY && prep.error() != error::error_t::TIMEOUT_ERROR) {
+                reader.abort();
+            }
+            return recordAccessError((st < 0) ? st : static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_IO_ERROR));
+        }
+
+        lhal_if_v2_status_t st = beginWindow(x, y, w, h);
+        if (st == LHAL_IF_V2_OK) {
+            auto r = _dev->writeCommandData(kCmdRamWr, reader, total);
+            st     = r.has_value() ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK)
+                                   : static_cast<lhal_if_v2_status_t>(r.error());
+            st     = endWindow(st, nullptr, /*record_sticky=*/false);
+            if (st == LHAL_IF_V2_OK && !reader.eof()) {
+                st = LHAL_IF_V2_BUFFER_UNDERFLOW;
+            }
+        }
+        if (st != LHAL_IF_V2_OK) {
+            reader.abort();
+        }
+        reader.finishStream();
+        return recordAccessError(st);
+    }
+
 private:
+    friend class StripSession;
+
+    // Precondition: caller (`StripSession`) has validated non-zero w/h within
+    // display bounds and `total_bytes == row_bytes(native_format, w) * h`.
+    lhal_if_v2_status_t streamStartWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, data::Source& src,
+                                          size_t total_bytes) noexcept
+    {
+        if (_token == 0u) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (_access_depth == 0u) {
+            return LHAL_IF_V2_INVALID_STATE;
+        }
+        if (const lhal_if_v2_status_t sticky = stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
+        lhal_if_v2_status_t st = beginWindow(x, y, w, h);
+        if (st != LHAL_IF_V2_OK) {
+            return recordAccessError(st);
+        }
+        auto r = _dev->writeCommandData(kCmdRamWr, src, total_bytes);
+        if (!r.has_value()) {
+            return recordAccessError(static_cast<lhal_if_v2_status_t>(r.error()));
+        }
+        return LHAL_IF_V2_OK;
+    }
+
+    bool streamPumpBusy() noexcept
+    {
+        return _dev.has_value() && _dev->transferBusy();
+    }
+
+    result_t<bool> streamWaitStep() noexcept
+    {
+        if (!_dev.has_value()) {
+            return false;
+        }
+        return spi::detail::DeferredTx::waitStep(*_dev);
+    }
+
+    lhal_if_v2_status_t streamLastError() noexcept
+    {
+        if (!_dev.has_value()) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        auto last = _dev->getLastTransferStatus();
+        if (last.has_value() && last->completion == bus::CompletionLevel::Aborted && error::isError(last->error)) {
+            return recordAccessError(static_cast<lhal_if_v2_status_t>(last->error));
+        }
+        return stickyAccessError();
+    }
+
+    memory::Allocator* streamAllocator() const noexcept
+    {
+        return _cfg.allocator;
+    }
+
+    bool streamSupportsDeferred() noexcept
+    {
+        return _dev.has_value() && spi::detail::DeferredTx::requireSupport(*_dev).has_value();
+    }
+
     static constexpr uint8_t kCmdSwReset = 0x01u;
     static constexpr uint8_t kCmdSlpIn   = 0x10u;
     static constexpr uint8_t kCmdSlpOut  = 0x11u;
@@ -208,37 +609,6 @@ private:
     static constexpr uint8_t kCmdRamWr   = 0x2Cu;
     static constexpr uint8_t kCmdMadCtl  = 0x36u;
     static constexpr uint8_t kCmdColMod  = 0x3Au;
-
-    static uint32_t absStride(int32_t s) noexcept
-    {
-        return (s < 0) ? static_cast<uint32_t>(-static_cast<int64_t>(s)) : static_cast<uint32_t>(s);
-    }
-
-    static bool isFormatConsistent(lhal_if_v2_pixel_format_t format) noexcept
-    {
-        if (format == nullptr) {
-            return false;
-        }
-        const uint8_t bpp = format->bits_per_pixel;
-        if (bpp >= 8u) {
-            return format->pixels_per_unit == 1u && format->bytes_per_unit == format->bytes_per_pixel &&
-                   static_cast<uint32_t>(format->bytes_per_pixel) * 8u == static_cast<uint32_t>(bpp);
-        }
-        if (bpp == 0u || (8u % bpp) != 0u) {
-            return false;
-        }
-        return format->bytes_per_unit == 1u && format->pixels_per_unit == static_cast<uint8_t>(8u / bpp);
-    }
-
-    static uint64_t nextToken() noexcept
-    {
-        static std::atomic<uint32_t> counter{1u};
-        uint32_t v = counter.fetch_add(1u, std::memory_order_relaxed);
-        if (v == 0u) {
-            v = counter.fetch_add(1u, std::memory_order_relaxed);
-        }
-        return static_cast<uint64_t>(v);
-    }
 
     bool checkToken(uint64_t token) const noexcept
     {
@@ -276,10 +646,12 @@ private:
     }
 
     // Non-owning data::Source allowing zero-copy DMA leases. Caller MUST keep
-    // this object and `ptr` alive until the owning Access finishes (`endAccess()`
-    // or `!dev.transferBusy()`). When `repeat_period > 0`, the `[ptr, ptr + repeat_period)`
-    // pattern repeats up to `total_len` bytes (used by fillRect to feed the SPI
-    // DMA queue back-to-back without per-chunk CPU/command overhead).
+    // this object and `ptr` alive until the transfer is joined without error;
+    // if a join fails, keep `ptr` alive until `endAccess()` returns without
+    // error (or do not free it if that cannot be ensured). When
+    // `repeat_period > 0`, the `[ptr, ptr + repeat_period)` pattern repeats up
+    // to `total_len` bytes (used by fillRect to feed the SPI DMA queue
+    // back-to-back without per-chunk CPU/command overhead).
     class BorrowedDmaSource final : public data::Source {
     public:
         BorrowedDmaSource(const uint8_t* ptr, size_t total_len, size_t repeat_period = 0u) noexcept
@@ -434,8 +806,133 @@ private:
         return LHAL_IF_V2_OK;
     }
 
+    lhal_if_v2_status_t stickyAccessError() const noexcept
+    {
+        return (_access_depth > 0u) ? _access_sticky_error : static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK);
+    }
+
+    lhal_if_v2_status_t recordAccessError(lhal_if_v2_status_t st) noexcept
+    {
+        if (_access_depth > 0u && st != LHAL_IF_V2_OK && st != LHAL_IF_V2_BUSY &&
+            _access_sticky_error == LHAL_IF_V2_OK) {
+            _access_sticky_error = st;
+        }
+        return st;
+    }
+
+    void releaseDeferredStage() noexcept
+    {
+        if (_deferred_stage != nullptr && _cfg.allocator != nullptr) {
+            _cfg.allocator->deallocate(_deferred_stage);
+        }
+        _deferred_stage = nullptr;
+    }
+
+    void* acquireStage(size_t bytes) noexcept
+    {
+        if (bytes > _stage_capacity) {
+            auto* p = _cfg.allocator->reallocate(_stage, 0, bytes, memory::usage_t::Temp);
+            if (!p) return nullptr;
+            _stage          = p;
+            _stage_capacity = bytes;
+        }
+        return _stage;
+    }
+    // Reuse `stage` only when DMA is confirmed done. On a failed endWindow()
+    // (inside or outside a scope), stash it in the single slot so a later
+    // successful endAccess() or beginAccess() (after recoverAccess()) reclaims
+    // it. Note: if transferBusy() already reaped a completion error, the
+    // outermost endAccess() may still surface it and defer reclamation until
+    // the next successful beginAccess(). If the slot is occupied, drop `stage`
+    // without freeing (losing one block is safer than freeing active DMA).
+    void finishStageBuffer(bool borrowed_temp, void* stage, bool end_failed, bool success) noexcept
+    {
+        if (!borrowed_temp) {
+            return;
+        }
+        // Only fallback storage can be cached without reducing Mux credit.
+        if (success && !end_failed && !_cfg.allocator->isTempPoolAllocation(stage)) return;
+        _stage          = nullptr;
+        _stage_capacity = 0;
+        if (!end_failed) {
+            _cfg.allocator->deallocate(stage);
+        } else if (_deferred_stage == nullptr) {
+            _deferred_stage = stage;
+        }
+    }
+
+    // Drain any in-flight TX DMA inside a batched Access scope so caller/stack
+    // buffers stay valid on return, and surface any deferred completion error.
+    lhal_if_v2_status_t drainInScope(lhal_if_v2_status_t rv, bool* out_failed = nullptr,
+                                     bool record_sticky = true) noexcept
+    {
+        bool failed = false;
+        if (_dev->transferBusy()) {
+            // A zero-length transfer inside the active Access triggers
+            // MasterAccessor's blocking finishPendingTransfer() (waitTransfer)
+            // without busy-spinning and returns any completion error directly.
+            auto joined = _dev->transfer(spi::TransferDesc{}, data::ConstDataSpan{}, data::DataSpan{});
+            if (!joined.has_value()) {
+                if (joined.error() != error::error_t::BUSY) {
+                    failed = true;
+                }
+                if (rv == LHAL_IF_V2_OK) {
+                    rv = static_cast<lhal_if_v2_status_t>(joined.error());
+                }
+            }
+        }
+        auto last = _dev->getLastTransferStatus();
+        if (last.has_value() && last->completion == bus::CompletionLevel::Aborted && error::isError(last->error)) {
+            failed = true;
+            if (rv == LHAL_IF_V2_OK) {
+                rv = static_cast<lhal_if_v2_status_t>(last->error);
+            }
+        }
+        if (out_failed != nullptr) {
+            *out_failed = failed;
+        }
+        if (record_sticky) {
+            recordAccessError(rv);
+        }
+        return rv;
+    }
+
+    lhal_if_v2_status_t drainAsyncIfPending() noexcept
+    {
+        if (!_async_src.has_value()) {
+            return LHAL_IF_V2_OK;
+        }
+        bool failed                  = false;
+        const lhal_if_v2_status_t st = drainInScope(LHAL_IF_V2_OK, &failed, /*record_sticky=*/true);
+        if (!failed) {
+            _async_src.reset();
+        }
+        return st;
+    }
+
+    lhal_if_v2_status_t sendCmdChecked(uint8_t cmd, const uint8_t* params, size_t len) noexcept
+    {
+        if (_access_depth > 0u && _access_sticky_error != LHAL_IF_V2_OK) {
+            return _access_sticky_error;
+        }
+        if (const lhal_if_v2_status_t dst = drainAsyncIfPending(); dst != LHAL_IF_V2_OK) {
+            return dst;
+        }
+        lhal_if_v2_status_t st = sendCmd(*_dev, cmd, params, len);
+        if (_access_depth > 0u) {
+            st = drainInScope(st);
+        }
+        return st;
+    }
+
     lhal_if_v2_status_t beginWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h) noexcept
     {
+        if (_access_depth > 0u && _access_sticky_error != LHAL_IF_V2_OK) {
+            return _access_sticky_error;
+        }
+        if (const lhal_if_v2_status_t dst = drainAsyncIfPending(); dst != LHAL_IF_V2_OK) {
+            return dst;
+        }
         const uint16_t x0 = static_cast<uint16_t>(x + _cfg.offset_x);
         const uint16_t x1 = static_cast<uint16_t>(x0 + w - 1u);
         const uint16_t y0 = static_cast<uint16_t>(y + _cfg.offset_y);
@@ -451,25 +948,34 @@ private:
         _raset_buf[3] = static_cast<uint8_t>(y1 & 0xFFu);
 
         spi::MasterAccessor& dev = *_dev;
-        auto begun               = dev.beginAccess();
-        if (!begun.has_value()) {
-            return static_cast<lhal_if_v2_status_t>(begun.error());
+        if (_access_depth == 0u) {
+            auto begun = dev.beginAccess();
+            if (!begun.has_value()) {
+                return static_cast<lhal_if_v2_status_t>(begun.error());
+            }
+            // beginAccess() runs recoverAccess() first and fails if any Stuck
+            // descriptors could not be drained, confirming DMA released `_deferred_stage`.
+            releaseDeferredStage();
         }
         lhal_if_v2_status_t st = sendCmd(dev, kCmdCaset, _caset_buf, 4u);
         if (st == LHAL_IF_V2_OK) {
             st = sendCmd(dev, kCmdRaset, _raset_buf, 4u);
         }
         if (st == LHAL_IF_V2_OK) {
-            while (dev.transferBusy()) {
+            st = drainInScope(st);
+            if (st == LHAL_IF_V2_OK || _access_depth > 0u) {
+                return st;
             }
-        } else {
-            return endWindow(st);
         }
-        return st;
+        return endWindow(st);
     }
 
-    lhal_if_v2_status_t endWindow(lhal_if_v2_status_t rv, bool* out_end_failed = nullptr) noexcept
+    lhal_if_v2_status_t endWindow(lhal_if_v2_status_t rv, bool* out_end_failed = nullptr,
+                                  bool record_sticky = true) noexcept
     {
+        if (_access_depth > 0u) {
+            return drainInScope(rv, out_end_failed, record_sticky);
+        }
         auto ended            = _dev->endAccess();
         const bool end_failed = !ended.has_value();
         if (out_end_failed != nullptr) {
@@ -482,13 +988,27 @@ private:
     }
 
     lhal_if_v2_status_t sendWindowAndPixels(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint8_t* pixels,
-                                            size_t bytes) noexcept
+                                            size_t bytes, bool async = false) noexcept
     {
         lhal_if_v2_status_t st = beginWindow(x, y, w, h);
         if (st != LHAL_IF_V2_OK) {
             return st;
         }
-        // Keep `src` alive until endWindow() calls endAccess() and drains DMA.
+        if (async && _access_depth > 0u) {
+            // Start synchronously (prior async transfer was joined in beginWindow),
+            // return without draining so DMA overlaps caller work until next op / flush / endAccess.
+            _async_src.emplace(pixels, bytes);
+            auto r = _dev->writeCommandData(kCmdRamWr, *_async_src, bytes);
+            if (!r.has_value()) {
+                st = static_cast<lhal_if_v2_status_t>(r.error());
+                if (!_dev->transferBusy()) {
+                    _async_src.reset();
+                }
+                return recordAccessError(st);
+            }
+            return LHAL_IF_V2_OK;
+        }
+        // Keep `src` alive until endWindow() joins the transfer (draining DMA or ending the Access).
         BorrowedDmaSource src{pixels, bytes};
         auto r = _dev->writeCommandData(kCmdRamWr, src, bytes);
         st     = r.has_value() ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK)
@@ -508,9 +1028,10 @@ private:
         out_info->width         = self->logicalWidth();
         out_info->height        = self->logicalHeight();
         out_info->native_format = self->_cfg.native_format;
-        out_info->caps          = LHAL_IF_V2_DISPLAY_CAP_TRANSFORM | LHAL_IF_V2_DISPLAY_CAP_POWER;
-        out_info->align_x       = 1u;
-        out_info->align_y       = 1u;
+        out_info->caps =
+            LHAL_IF_V2_DISPLAY_CAP_ASYNC_WRITE | LHAL_IF_V2_DISPLAY_CAP_TRANSFORM | LHAL_IF_V2_DISPLAY_CAP_POWER;
+        out_info->align_x = 1u;
+        out_info->align_y = 1u;
         return LHAL_IF_V2_OK;
     }
 
@@ -521,34 +1042,35 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
+        if (const lhal_if_v2_status_t sticky = self->stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
         if (src == nullptr) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
         if ((flags & ~static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_FLAG_ASYNC)) != 0u) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
-        if ((flags & LHAL_IF_V2_DISPLAY_FLAG_ASYNC) != 0u) {
-            return LHAL_IF_V2_UNSUPPORTED;
-        }
+        const bool is_async = (flags & LHAL_IF_V2_DISPLAY_FLAG_ASYNC) != 0u;
         if (src->width == 0u || src->height == 0u) {
             return LHAL_IF_V2_OK;
         }
         if (src->data == nullptr || src->format == nullptr || src->stride_bytes == 0) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
         if (!lhal_if_v2_pixel_format_equals(src->format, self->_cfg.native_format)) {
-            return LHAL_IF_V2_UNSUPPORTED;
+            return self->recordAccessError(LHAL_IF_V2_UNSUPPORTED);
         }
         if (!self->checkRect(dst_x, dst_y, src->width, src->height)) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
         const uint32_t req_end = static_cast<uint32_t>(src->x) + src->width;
         if (req_end > 65535u) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
         const uint32_t min_src_stride = lhal_if_v2_pixel_row_bytes(src->format, static_cast<uint16_t>(req_end));
-        if (absStride(src->stride_bytes) < min_src_stride) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+        if (detail::absStride(src->stride_bytes) < min_src_stride) {
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
 
         const uint32_t packed_row = lhal_if_v2_pixel_row_bytes(self->_cfg.native_format, src->width);
@@ -558,12 +1080,12 @@ private:
         if (tightly_packed) {
             const uint64_t total_bytes = static_cast<uint64_t>(packed_row) * static_cast<uint64_t>(src->height);
             if (total_bytes > SIZE_MAX) {
-                return LHAL_IF_V2_INVALID_ARGUMENT;
+                return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
             }
             const uint8_t* ptr = static_cast<const uint8_t*>(src->data) +
                                  static_cast<intptr_t>(src->y) * static_cast<intptr_t>(src->stride_bytes);
             return self->sendWindowAndPixels(dst_x, dst_y, src->width, src->height, ptr,
-                                             static_cast<size_t>(total_bytes));
+                                             static_cast<size_t>(total_bytes), is_async);
         }
 
         uint8_t stack_buf[256];
@@ -573,11 +1095,9 @@ private:
         const size_t bpx   = self->_cfg.native_format->bytes_per_pixel;
 
         if (self->_cfg.allocator != nullptr && self->_cfg.temp_alloc_max_bytes != 0u) {
-            const size_t want = static_cast<size_t>(packed_row) * src->height;
-            const size_t cap =
-                (self->_cfg.temp_alloc_max_bytes >= packed_row) ? self->_cfg.temp_alloc_max_bytes : packed_row;
-            const size_t req = (want < cap) ? want : cap;
-            void* p          = self->_cfg.allocator->allocate(req, memory::usage_t::Temp);
+            const uint64_t want = static_cast<uint64_t>(packed_row) * src->height;
+            const size_t req    = detail::stagingRequest(want, self->_cfg.temp_alloc_max_bytes, bpx);
+            void* p             = req != 0u ? self->acquireStage(req) : nullptr;
             if (p != nullptr) {
                 stage         = static_cast<uint8_t*>(p);
                 stage_bytes   = req;
@@ -611,11 +1131,12 @@ private:
                     rv                  = first_chunk ? self->sendCmd(*self->_dev, kCmdRamWr, stage, nbytes)
                                                       : self->sendData(*self->_dev, stage, nbytes);
                     first_chunk         = false;
+                    // Join before reusing the staging buffer.
+                    if (rv == LHAL_IF_V2_OK) {
+                        rv = self->drainInScope(rv);
+                    }
                     if (rv != LHAL_IF_V2_OK) {
                         break;
-                    }
-                    // Wait for TX DMA to finish reading `stage` before the next iteration overwrites it.
-                    while (self->_dev->transferBusy()) {
                     }
                     y_off = static_cast<uint16_t>(y_off + chunk);
                 }
@@ -633,10 +1154,12 @@ private:
                         rv          = first_chunk ? self->sendCmd(*self->_dev, kCmdRamWr, stage, nbytes)
                                                   : self->sendData(*self->_dev, stage, nbytes);
                         first_chunk = false;
+                        // Join before reusing the staging buffer.
+                        if (rv == LHAL_IF_V2_OK) {
+                            rv = self->drainInScope(rv);
+                        }
                         if (rv != LHAL_IF_V2_OK) {
                             break;
-                        }
-                        while (self->_dev->transferBusy()) {
                         }
                         x_off = static_cast<uint16_t>(x_off + cw);
                     }
@@ -645,9 +1168,7 @@ private:
             rv = self->endWindow(rv, &end_failed);
         }
 
-        if (borrowed_temp && !end_failed) {
-            self->_cfg.allocator->deallocate(stage);
-        }
+        self->finishStageBuffer(borrowed_temp, stage, end_failed, rv == LHAL_IF_V2_OK);
         return rv;
     }
 
@@ -658,7 +1179,10 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
-        return LHAL_IF_V2_UNSUPPORTED;
+        if (const lhal_if_v2_status_t sticky = self->stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
+        return self->recordAccessError(LHAL_IF_V2_UNSUPPORTED);
     }
 
     static lhal_if_v2_status_t opFillRect(void* ctx, uint64_t token, const lhal_if_v2_image_rect_t* rect,
@@ -668,18 +1192,20 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
+        if (const lhal_if_v2_status_t sticky = self->stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
         if (rect == nullptr || flags != 0u) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
         if (rect->w == 0u || rect->h == 0u) {
             return LHAL_IF_V2_OK;
         }
         if (!self->checkRect(rect->x, rect->y, rect->w, rect->h)) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
 
-        const uint8_t bpx         = self->_cfg.native_format->bytes_per_pixel;
-        const uint32_t packed_row = lhal_if_v2_pixel_row_bytes(self->_cfg.native_format, rect->w);
+        const uint8_t bpx = self->_cfg.native_format->bytes_per_pixel;
         uint8_t stack_buf[256];
         uint8_t* stage     = nullptr;
         size_t stage_bytes = 0u;
@@ -688,10 +1214,8 @@ private:
         const uint64_t total_px_u64    = static_cast<uint64_t>(rect->w) * static_cast<uint64_t>(rect->h);
         const uint64_t total_bytes_u64 = total_px_u64 * static_cast<uint64_t>(bpx);
         if (self->_cfg.allocator != nullptr && self->_cfg.temp_alloc_max_bytes != 0u) {
-            const size_t cap =
-                (self->_cfg.temp_alloc_max_bytes >= packed_row) ? self->_cfg.temp_alloc_max_bytes : packed_row;
-            const size_t req = (total_bytes_u64 < cap) ? static_cast<size_t>(total_bytes_u64) : cap;
-            void* p          = self->_cfg.allocator->allocate(req, memory::usage_t::Temp);
+            const size_t req = detail::stagingRequest(total_bytes_u64, self->_cfg.temp_alloc_max_bytes, bpx);
+            void* p          = req != 0u ? self->acquireStage(req) : nullptr;
             if (p != nullptr) {
                 stage         = static_cast<uint8_t*>(p);
                 stage_bytes   = req;
@@ -708,27 +1232,7 @@ private:
                                 static_cast<uint8_t>((raw_color >> 24) & 0xFFu)};
         const size_t max_px  = stage_bytes / bpx;
         const size_t fill_px = (total_px_u64 < max_px) ? static_cast<size_t>(total_px_u64) : max_px;
-        if (bpx == 2u) {
-            uint16_t px16 = 0u;
-            std::memcpy(&px16, c, 2u);
-            const uint32_t pair32 = static_cast<uint32_t>(px16) | (static_cast<uint32_t>(px16) << 16);
-            uint8_t* p            = stage;
-            size_t i              = 0u;
-            for (; i + 1u < fill_px; i += 2u) {
-                std::memcpy(p + i * 2u, &pair32, 4u);
-            }
-            if (i < fill_px) {
-                std::memcpy(p + i * 2u, &px16, 2u);
-            }
-        } else {
-            uint8_t* p = stage;
-            for (size_t i = 0u; i < fill_px; ++i) {
-                for (uint8_t b = 0u; b < bpx; ++b) {
-                    p[b] = c[b];
-                }
-                p += bpx;
-            }
-        }
+        detail::fillPixels(stage, c, bpx, fill_px);
 
         const size_t period_bytes = fill_px * bpx;
         bool end_failed           = false;
@@ -736,7 +1240,7 @@ private:
         if (rv == LHAL_IF_V2_OK) {
             if (self->_use_stream_fill && total_bytes_u64 <= SIZE_MAX) {
                 const size_t total_bytes = static_cast<size_t>(total_bytes_u64);
-                // Keep `src` alive inside this block until endWindow() drains DMA via endAccess().
+                // Keep `src` alive inside this block until endWindow() joins the transfer.
                 BorrowedDmaSource src{stage, total_bytes, period_bytes};
                 auto r = self->_dev->writeCommandData(kCmdRamWr, src, total_bytes);
                 rv     = r.has_value() ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK)
@@ -752,10 +1256,12 @@ private:
                     rv                  = first_chunk ? self->sendCmd(*self->_dev, kCmdRamWr, stage, nbytes)
                                                       : self->sendData(*self->_dev, stage, nbytes);
                     first_chunk         = false;
+                    // Join before reusing the staging buffer.
+                    if (rv == LHAL_IF_V2_OK) {
+                        rv = self->drainInScope(rv);
+                    }
                     if (rv != LHAL_IF_V2_OK) {
                         break;
-                    }
-                    while (self->_dev->transferBusy()) {
                     }
                     rem -= nbytes;
                 }
@@ -763,25 +1269,118 @@ private:
             }
         }
 
-        // If endAccess() failed (driver stuck with queued descriptors), do not
-        // free `stage` while DMA may still reference it.
-        if (borrowed_temp && !end_failed) {
-            self->_cfg.allocator->deallocate(stage);
-        }
+        self->finishStageBuffer(borrowed_temp, stage, end_failed, rv == LHAL_IF_V2_OK);
         return rv;
     }
 
-    static lhal_if_v2_status_t opFlush(void* ctx, uint64_t token, const lhal_if_v2_image_rect_t*, uint32_t,
+    static lhal_if_v2_status_t opFlush(void* ctx, uint64_t token, const lhal_if_v2_image_rect_t*, uint32_t timeout_us,
                                        uint32_t flags) noexcept
     {
         auto* self = static_cast<PortableSpiDisplay*>(ctx);
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
-        if (flags != 0u) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+        if (const lhal_if_v2_status_t sticky = self->stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
         }
+        if ((flags & ~static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT)) != 0u) {
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
+        }
+        if (!self->_async_src.has_value()) {
+            return LHAL_IF_V2_OK;
+        }
+        if (timeout_us == 0u) {
+            if (self->_dev->transferBusy()) {
+                return LHAL_IF_V2_BUSY;
+            }
+            return self->drainAsyncIfPending();
+        }
+        if (timeout_us != UINT32_MAX) {
+            const uint32_t start = runtime::micros();
+            while (self->_dev->transferBusy()) {
+                if (static_cast<uint32_t>(runtime::micros() - start) >= timeout_us) {
+                    return LHAL_IF_V2_TIMEOUT_ERROR;
+                }
+            }
+        }
+        return self->drainAsyncIfPending();
+    }
+
+    static lhal_if_v2_status_t opBeginAccess(void* ctx, uint64_t token) noexcept
+    {
+        auto* self = static_cast<PortableSpiDisplay*>(ctx);
+        if (self == nullptr || !self->checkToken(token)) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (self->_access_depth > 0u) {
+            if (self->_access_sticky_error != LHAL_IF_V2_OK) {
+                return self->_access_sticky_error;
+            }
+            if (self->_access_depth == UINT32_MAX) {
+                return LHAL_IF_V2_BUSY;
+            }
+            ++self->_access_depth;
+            return LHAL_IF_V2_OK;
+        }
+        // Acquire with the accessor's configured wait/exclusion policy (same as
+        // a single draw outside a scope).
+        auto begun = self->_dev->beginAccess();
+        if (!begun.has_value()) {
+            return static_cast<lhal_if_v2_status_t>(begun.error());
+        }
+        // beginAccess() runs recoverAccess() first and fails if any Stuck
+        // descriptors could not be drained, confirming DMA released `_deferred_stage`
+        // and any retained `_async_src`.
+        self->releaseDeferredStage();
+        self->_async_src.reset();
+        self->_access_depth        = 1u;
+        self->_access_sticky_error = LHAL_IF_V2_OK;
         return LHAL_IF_V2_OK;
+    }
+
+    static lhal_if_v2_status_t opEndAccess(void* ctx, uint64_t token, uint8_t* out_consumed) noexcept
+    {
+        if (out_consumed != nullptr) {
+            *out_consumed = 0u;
+        }
+        auto* self = static_cast<PortableSpiDisplay*>(ctx);
+        if (self == nullptr || !self->checkToken(token)) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (self->_access_depth == 0u) {
+            return LHAL_IF_V2_INVALID_STATE;
+        }
+        if (self->_access_depth > 1u) {
+            --self->_access_depth;
+            if (out_consumed != nullptr) {
+                *out_consumed = 1u;
+            }
+            return LHAL_IF_V2_OK;
+        }
+        auto ended = self->_dev->endAccess();
+        if (self->_dev->inAccess()) {
+            // The underlying Access is still open (e.g. called from a Source/Sink
+            // callback): keep the nesting count and sticky error so the scope can
+            // still be closed later.
+            return ended.has_value() ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_BUSY)
+                                     : static_cast<lhal_if_v2_status_t>(ended.error());
+        }
+        self->_access_depth              = 0u;
+        const lhal_if_v2_status_t sticky = self->_access_sticky_error;
+        self->_access_sticky_error       = LHAL_IF_V2_OK;
+        if (out_consumed != nullptr) {
+            *out_consumed = 1u;
+        }
+        if (ended.has_value()) {
+            self->releaseDeferredStage();
+            self->_async_src.reset();
+        }
+        // Prefer the first error observed in the scope over a later close error.
+        if (sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
+        return ended.has_value() ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK)
+                                 : static_cast<lhal_if_v2_status_t>(ended.error());
     }
 
     static const void* opQueryExt(void* ctx, uint64_t token, uint32_t ext_id) noexcept
@@ -796,7 +1395,65 @@ private:
         if (ext_id == LHAL_IF_V2_DISPLAY_EXT_POWER) {
             return &kExtPower;
         }
+        // Software and remote buses gain nothing from staged DMA: callers
+        // split the rectangle over write_rect() there.
+        if (ext_id == LHAL_IF_V2_DISPLAY_EXT_SOURCE && self->_use_stream_fill) {
+            return &kExtSource;
+        }
         return nullptr;
+    }
+
+    static lhal_if_v2_status_t extWriteRectFrom(void* ctx, uint64_t token, const lhal_if_v2_image_rect_t* rect,
+                                                lhal_if_v2_pixel_format_t fmt,
+                                                const lhal_if_v2_display_pixel_reader_t* reader,
+                                                uint32_t flags) noexcept
+    {
+        auto* self = static_cast<PortableSpiDisplay*>(ctx);
+        if (self == nullptr || !self->checkToken(token)) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (const lhal_if_v2_status_t sticky = self->stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
+        if (rect == nullptr || reader == nullptr || reader->read == nullptr || flags != 0u) {
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
+        }
+        if (rect->w == 0u || rect->h == 0u) {
+            return LHAL_IF_V2_OK;
+        }
+        if (fmt == nullptr) {
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
+        }
+        if (!lhal_if_v2_pixel_format_equals(fmt, self->_cfg.native_format)) {
+            return self->recordAccessError(LHAL_IF_V2_UNSUPPORTED);
+        }
+        if (!self->checkRect(rect->x, rect->y, rect->w, rect->h)) {
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
+        }
+        const uint32_t row_bytes = lhal_if_v2_pixel_row_bytes(self->_cfg.native_format, rect->w);
+        if (rect->h > SIZE_MAX / row_bytes) {
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
+        }
+        const size_t total = static_cast<size_t>(row_bytes) * rect->h;
+
+        // Must outlive endWindow(): the transfer pulls from it until endWindow() joins.
+        detail::StagedReaderSource src{*reader, total, self->_cfg.native_format->bytes_per_pixel, self->_cfg.allocator,
+                                       self->_cfg.temp_alloc_max_bytes};
+        lhal_if_v2_status_t st = self->beginWindow(rect->x, rect->y, rect->w, rect->h);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
+        }
+        auto r                       = self->_dev->writeCommandData(kCmdRamWr, src, total);
+        st                           = r.has_value() ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK)
+                                                     : static_cast<lhal_if_v2_status_t>(r.error());
+        st                           = self->endWindow(st, nullptr, /*record_sticky=*/false);
+        lhal_if_v2_status_t final_st = st;
+        if (src.readStatus() != LHAL_IF_V2_OK) {
+            final_st = src.readStatus();
+        } else if (st == LHAL_IF_V2_OK && !src.eof()) {
+            final_st = LHAL_IF_V2_BUFFER_UNDERFLOW;
+        }
+        return self->recordAccessError(final_st);
     }
 
     static lhal_if_v2_status_t extSetTransform(void* ctx, uint64_t token, uint32_t transform_flags) noexcept
@@ -805,16 +1462,19 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
+        if (const lhal_if_v2_status_t sticky = self->stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
         constexpr uint32_t kAll = LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY | LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X |
                                   LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y;
         if ((transform_flags & ~kAll) != 0u) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
-        if ((self->_cfg.offset_x != 0u || self->_cfg.offset_y != 0u) && transform_flags != 0u) {
-            return LHAL_IF_V2_UNSUPPORTED;
+        if (!detail::supportsPanelTransform(self->_cfg) && transform_flags != 0u) {
+            return self->recordAccessError(LHAL_IF_V2_UNSUPPORTED);
         }
         const uint8_t madctl         = self->buildMadCtl(transform_flags);
-        const lhal_if_v2_status_t st = self->sendCmd(*self->_dev, kCmdMadCtl, &madctl, 1u);
+        const lhal_if_v2_status_t st = self->sendCmdChecked(kCmdMadCtl, &madctl, 1u);
         if (st == LHAL_IF_V2_OK) {
             self->_transform = transform_flags;
         }
@@ -827,8 +1487,11 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
+        if (const lhal_if_v2_status_t sticky = self->stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
         if (out_transform_flags == nullptr) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
         *out_transform_flags = self->_transform;
         return LHAL_IF_V2_OK;
@@ -840,7 +1503,7 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
-        return self->sendCmd(*self->_dev, (on != 0u) ? kCmdDispOn : kCmdDispOff, nullptr, 0u);
+        return self->sendCmdChecked((on != 0u) ? kCmdDispOn : kCmdDispOff, nullptr, 0u);
     }
 
     static lhal_if_v2_status_t extSetSleep(void* ctx, uint64_t token, uint8_t sleep) noexcept
@@ -849,7 +1512,7 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
-        return self->sendCmd(*self->_dev, (sleep != 0u) ? kCmdSlpIn : kCmdSlpOut, nullptr, 0u);
+        return self->sendCmdChecked((sleep != 0u) ? kCmdSlpIn : kCmdSlpOut, nullptr, 0u);
     }
 
     static lhal_if_v2_status_t extSetBrightness(void* ctx, uint64_t token, uint16_t level) noexcept
@@ -858,8 +1521,11 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
+        if (const lhal_if_v2_status_t sticky = self->stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
         if (!self->_has_bl) {
-            return LHAL_IF_V2_UNSUPPORTED;
+            return self->recordAccessError(LHAL_IF_V2_UNSUPPORTED);
         }
         const bool on = (level > 0u) ? self->_cfg.bl_active_high : !self->_cfg.bl_active_high;
         self->_bl_pin.write(on);
@@ -867,8 +1533,9 @@ private:
     }
 
     static constexpr lhal_if_v2_display_ops_t kOps = {
-        &PortableSpiDisplay::opGetInfo,  &PortableSpiDisplay::opWriteRect, &PortableSpiDisplay::opReadRect,
-        &PortableSpiDisplay::opFillRect, &PortableSpiDisplay::opFlush,     &PortableSpiDisplay::opQueryExt,
+        &PortableSpiDisplay::opGetInfo,     &PortableSpiDisplay::opWriteRect, &PortableSpiDisplay::opReadRect,
+        &PortableSpiDisplay::opFillRect,    &PortableSpiDisplay::opFlush,     &PortableSpiDisplay::opQueryExt,
+        &PortableSpiDisplay::opBeginAccess, &PortableSpiDisplay::opEndAccess,
     };
 
     static constexpr lhal_if_v2_display_ext_transform_t kExtTransform = {
@@ -882,6 +1549,10 @@ private:
         &PortableSpiDisplay::extSetBrightness,
     };
 
+    static constexpr lhal_if_v2_display_ext_source_t kExtSource = {
+        &PortableSpiDisplay::extWriteRectFrom,
+    };
+
     spi::BusHandle _bus{};
     spi::MasterAccessConfig _access_cfg{};
     std::optional<spi::MasterAccessor> _dev{};
@@ -892,11 +1563,17 @@ private:
     std::shared_ptr<void> _resources_lifetime;  // the bus domain's resources, while held
     gpio::Pin _rst_pin{};
     gpio::Pin _bl_pin{};
-    bool _has_rst         = false;
-    bool _has_bl          = false;
-    bool _use_stream_fill = false;
-    uint64_t _token       = 0u;
-    uint32_t _transform   = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+    bool _has_rst                            = false;
+    bool _has_bl                             = false;
+    bool _use_stream_fill                    = false;
+    uint64_t _token                          = 0u;
+    uint32_t _transform                      = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+    uint32_t _access_depth                   = 0u;
+    lhal_if_v2_status_t _access_sticky_error = LHAL_IF_V2_OK;
+    void* _stage                             = nullptr;
+    size_t _stage_capacity                   = 0;
+    void* _deferred_stage                    = nullptr;
+    std::optional<BorrowedDmaSource> _async_src{};
 };
 
 }  // namespace lhal::v2::display

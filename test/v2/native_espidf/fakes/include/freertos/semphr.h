@@ -20,6 +20,12 @@ using SemaphoreHandle_t = void*;
 // preserves zero, finite and portMAX_DELAY semantics at the FreeRTOS seam.
 inline TickType_t m5hal_fake_last_semaphore_take_ticks = 0;
 
+// Runs at the start of every take. A peripheral fake uses it to complete the
+// transfer the caller is about to wait for.
+namespace lhal_hostharness {
+inline void (*beforeSemaphoreTake)() = nullptr;
+}
+
 inline SemaphoreHandle_t xSemaphoreCreateBinaryStatic(StaticSemaphore_t* storage)
 {
     // Non-null sentinel derived from the caller-owned static storage so each
@@ -44,12 +50,45 @@ inline BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t handle, BaseType_t* hi
     return pdTRUE;
 }
 
+#if defined(LHAL_TEST_ESPIDF_REGISTRY_GATE_HOST_HARNESS)
+// The registry gate harness runs real host threads against the FreeRTOS
+// runtime Mutex, so take must block (up to its tick budget) and give must
+// wake a waiter. One process-wide lock guards every semaphore's count.
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+namespace lhal_hostharness {
+inline std::mutex& semaphoreLock()
+{
+    static std::mutex m;
+    return m;
+}
+inline std::condition_variable& semaphoreGiven()
+{
+    static std::condition_variable cv;
+    return cv;
+}
+}  // namespace lhal_hostharness
+#endif
+
 inline BaseType_t xSemaphoreTake(SemaphoreHandle_t handle, TickType_t ticks)
 {
     m5hal_fake_last_semaphore_take_ticks = ticks;
+    if (lhal_hostharness::beforeSemaphoreTake != nullptr) lhal_hostharness::beforeSemaphoreTake();
     if (handle == nullptr) return pdFALSE;
     auto* semaphore = static_cast<StaticSemaphore_t*>(handle);
+#if defined(LHAL_TEST_ESPIDF_REGISTRY_GATE_HOST_HARNESS)
+    std::unique_lock<std::mutex> lock{lhal_hostharness::semaphoreLock()};
+    const auto available = [&] { return semaphore->count != 0; };
+    if (ticks == portMAX_DELAY) {
+        lhal_hostharness::semaphoreGiven().wait(lock, available);
+    } else {
+        const auto ms = std::chrono::milliseconds{(static_cast<uint64_t>(ticks) * 1000u) / configTICK_RATE_HZ};
+        if (!lhal_hostharness::semaphoreGiven().wait_for(lock, ms, available)) return pdFALSE;
+    }
+#else
     if (semaphore->count == 0) return pdFALSE;
+#endif
     semaphore->count = 0;
     return pdTRUE;
 }
@@ -75,7 +114,17 @@ inline BaseType_t xSemaphoreGive(SemaphoreHandle_t handle)
 {
     if (handle == nullptr) return pdFALSE;
     auto* semaphore = static_cast<StaticSemaphore_t*>(handle);
+#if defined(LHAL_TEST_ESPIDF_REGISTRY_GATE_HOST_HARNESS)
+    {
+        std::lock_guard<std::mutex> lock{lhal_hostharness::semaphoreLock()};
+        if (semaphore->count != 0) return pdFALSE;
+        semaphore->count = 1;
+    }
+    lhal_hostharness::semaphoreGiven().notify_all();
+    return pdTRUE;
+#else
     if (semaphore->count != 0) return pdFALSE;
     semaphore->count = 1;
     return pdTRUE;
+#endif
 }

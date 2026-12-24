@@ -208,7 +208,8 @@ result_t<void> RemoteSession::request(data::ConstDataSpan script, uint8_t* out_s
 }
 
 result_t<void> RemoteSession::request(data::ConstDataSpan script, uint8_t* out_seq, const data::LimitedSource* activity,
-                                      uint32_t total_timeout_ms, const bus::Wait* admission)
+                                      uint32_t total_timeout_ms, const bus::Wait* admission,
+                                      const std::optional<uint32_t>* last_rx_ms)
 {
     _last_request_enqueued = false;
     uint8_t request_buf[frame::kMaxPayload];
@@ -228,7 +229,7 @@ result_t<void> RemoteSession::request(data::ConstDataSpan script, uint8_t* out_s
     if (!flushed.has_value()) {
         return lhal::v2::make_unexpected(flushed.error());
     }
-    return awaitResponse(seq, frame::Kind::Response, activity, enqueued_ping_gen, total_timeout_ms);
+    return awaitResponse(seq, frame::Kind::Response, activity, enqueued_ping_gen, total_timeout_ms, last_rx_ms);
 }
 
 void RemoteSession::abortAllInflight(error::error_t err)
@@ -264,6 +265,117 @@ void RemoteSession::releaseSlotLocked(size_t idx)
         _liveness_ping_active     = false;
         _got_liveness_pong        = false;
     }
+}
+
+// One pass of the wait loop shared by requestConcurrent() and
+// requestStreamConcurrent(): liveness and call deadlines, one cooperative
+// pump, Pong bookkeeping. Entered with _wire_mutex held and `slot` pending;
+// always returns with _wire_mutex released. Returns true when nothing moved
+// and the slot is still pending, so the caller should idle before retrying.
+// `call_base_ms` is the instant the call deadline is measured from.
+bool RemoteSession::pumpInflightSlotLocked(InflightSlot& slot, const data::LimitedSource* activity,
+                                           size_t& tx_remaining, uint32_t call_base_ms, uint32_t call_timeout,
+                                           uint32_t session_timeout, uint32_t ping_interval_ms)
+{
+    const uint32_t now = static_cast<uint32_t>(lhal::v2::runtime::millis());
+    if (activity != nullptr && tx_remaining != activity->remaining()) {
+        tx_remaining          = activity->remaining();
+        slot.last_liveness_ms = now;
+    }
+    if (_peer_liveness) {
+        if (_liveness_ping_active && now - _last_concurrent_ping_ms >= session_timeout) {
+            _liveness_ping_active = false;
+        }
+        // Silence (no Pong and no stream progress) is detected on the
+        // session bound alone, tolerating one lost Pong: a Ping is
+        // sent at most one interval after the last Pong, its Pong is
+        // due one session timeout later, and the retry Ping's Pong one
+        // more session timeout after that. call_timeout only caps the
+        // whole call below.
+        if (static_cast<uint64_t>(now - slot.last_liveness_ms) >
+            static_cast<uint64_t>(ping_interval_ms) + 2ull * session_timeout) {
+            slot.got_error = true;
+            slot.error     = error::error_t::TIMEOUT_ERROR;
+            slot.done      = true;
+            (void)_wire_mutex.unlock();
+            return false;
+        }
+        if (now - call_base_ms > std::max(session_timeout, call_timeout)) {
+            slot.got_error = true;
+            slot.error     = error::error_t::TIMEOUT_ERROR;
+            slot.done      = true;
+            (void)_wire_mutex.unlock();
+            return false;
+        }
+        if (!_liveness_ping_active && now - _last_concurrent_ping_ms >= ping_interval_ms) {
+            const uint8_t pseq = nextSeq();
+            if (_enc->writeFrame(frame::Kind::Ping, pseq, {}).has_value()) {
+                _liveness_ping_active    = true;
+                _liveness_ping_seq       = pseq;
+                _liveness_ping_gen       = ++_ping_gen;
+                _last_concurrent_ping_ms = now;
+            }
+        }
+    } else if (now - call_base_ms > call_timeout) {
+        slot.got_error = true;
+        slot.error     = error::error_t::TIMEOUT_ERROR;
+        slot.done      = true;
+        (void)_wire_mutex.unlock();
+        return false;
+    }
+
+    auto pumped = pumpWireOnce();
+    if (!pumped.has_value()) {
+        slot.got_error = true;
+        slot.error     = pumped.error();
+        slot.done      = true;
+        (void)_wire_mutex.unlock();
+        return false;
+    }
+    bool progressed = pumped.value();
+    if (_peer_poll != nullptr) {
+        _peer_poll(_peer_ctx);
+        pumped = pumpWireOnce();
+        if (!pumped.has_value()) {
+            slot.got_error = true;
+            slot.error     = pumped.error();
+            slot.done      = true;
+            (void)_wire_mutex.unlock();
+            return false;
+        }
+        progressed = true;
+    }
+
+    if (_peer_liveness && _got_liveness_pong) {
+        _got_liveness_pong     = false;
+        const uint32_t pong_ms = static_cast<uint32_t>(lhal::v2::runtime::millis());
+        for (size_t i = 0; i < kMaxInflight; ++i) {
+            auto& s = _slots[i];
+            if (!s.active || s.done) continue;
+            s.last_liveness_ms = pong_ms;
+            if (static_cast<int32_t>(_liveness_pong_gen - s.enqueued_ping_gen) > 0) {
+                bool still_active = false;
+                for (size_t j = 0; j < _liveness_pong_len; ++j) {
+                    if (_liveness_pong_buf[j] == s.seq) {
+                        still_active = true;
+                        break;
+                    }
+                }
+                if (!still_active) {
+                    s.got_error = true;
+                    s.error     = error::error_t::IO_ERROR;
+                    s.done      = true;
+                }
+            }
+        }
+    }
+    if (activity != nullptr && tx_remaining != activity->remaining()) {
+        tx_remaining          = activity->remaining();
+        slot.last_liveness_ms = static_cast<uint32_t>(lhal::v2::runtime::millis());
+    }
+    const bool now_done = slot.done;
+    (void)_wire_mutex.unlock();
+    return !now_done && !progressed;
 }
 
 result_t<size_t> RemoteSession::requestConcurrent(data::ConstDataSpan script, data::DataSpan resp_out,
@@ -396,105 +508,8 @@ result_t<size_t> RemoteSession::requestConcurrent(data::ConstDataSpan script, da
             return out_len;
         }
 
-        const uint32_t now = static_cast<uint32_t>(lhal::v2::runtime::millis());
-        if (activity != nullptr && tx_remaining != activity->remaining()) {
-            tx_remaining          = activity->remaining();
-            slot.last_liveness_ms = now;
-        }
-        if (_peer_liveness) {
-            if (_liveness_ping_active && now - _last_concurrent_ping_ms >= session_timeout) {
-                _liveness_ping_active = false;
-            }
-            // Silence (no Pong and no stream progress) is detected on the
-            // session bound alone, tolerating one lost Pong: a Ping is
-            // sent at most one interval after the last Pong, its Pong is
-            // due one session timeout later, and the retry Ping's Pong one
-            // more session timeout after that. call_timeout only caps the
-            // whole call below.
-            if (static_cast<uint64_t>(now - slot.last_liveness_ms) >
-                static_cast<uint64_t>(ping_interval_ms) + 2ull * session_timeout) {
-                slot.got_error = true;
-                slot.error     = error::error_t::TIMEOUT_ERROR;
-                slot.done      = true;
-                (void)_wire_mutex.unlock();
-                continue;
-            }
-            if (now - start_ms > std::max(session_timeout, call_timeout)) {
-                slot.got_error = true;
-                slot.error     = error::error_t::TIMEOUT_ERROR;
-                slot.done      = true;
-                (void)_wire_mutex.unlock();
-                continue;
-            }
-            if (!_liveness_ping_active && now - _last_concurrent_ping_ms >= ping_interval_ms) {
-                const uint8_t pseq = nextSeq();
-                if (_enc->writeFrame(frame::Kind::Ping, pseq, {}).has_value()) {
-                    _liveness_ping_active    = true;
-                    _liveness_ping_seq       = pseq;
-                    _liveness_ping_gen       = ++_ping_gen;
-                    _last_concurrent_ping_ms = now;
-                }
-            }
-        } else if (now - start_ms > call_timeout) {
-            slot.got_error = true;
-            slot.error     = error::error_t::TIMEOUT_ERROR;
-            slot.done      = true;
-            (void)_wire_mutex.unlock();
-            continue;
-        }
-
-        auto pumped = pumpWireOnce();
-        if (!pumped.has_value()) {
-            slot.got_error = true;
-            slot.error     = pumped.error();
-            slot.done      = true;
-            (void)_wire_mutex.unlock();
-            continue;
-        }
-        bool progressed = pumped.value();
-        if (_peer_poll != nullptr) {
-            _peer_poll(_peer_ctx);
-            pumped = pumpWireOnce();
-            if (!pumped.has_value()) {
-                slot.got_error = true;
-                slot.error     = pumped.error();
-                slot.done      = true;
-                (void)_wire_mutex.unlock();
-                continue;
-            }
-            progressed = true;
-        }
-
-        if (_peer_liveness && _got_liveness_pong) {
-            _got_liveness_pong     = false;
-            const uint32_t pong_ms = static_cast<uint32_t>(lhal::v2::runtime::millis());
-            for (size_t i = 0; i < kMaxInflight; ++i) {
-                auto& s = _slots[i];
-                if (!s.active || s.done) continue;
-                s.last_liveness_ms = pong_ms;
-                if (static_cast<int32_t>(_liveness_pong_gen - s.enqueued_ping_gen) > 0) {
-                    bool still_active = false;
-                    for (size_t j = 0; j < _liveness_pong_len; ++j) {
-                        if (_liveness_pong_buf[j] == s.seq) {
-                            still_active = true;
-                            break;
-                        }
-                    }
-                    if (!still_active) {
-                        s.got_error = true;
-                        s.error     = error::error_t::IO_ERROR;
-                        s.done      = true;
-                    }
-                }
-            }
-        }
-        if (activity != nullptr && tx_remaining != activity->remaining()) {
-            tx_remaining          = activity->remaining();
-            slot.last_liveness_ms = static_cast<uint32_t>(lhal::v2::runtime::millis());
-        }
-        const bool now_done = slot.done;
-        (void)_wire_mutex.unlock();
-        if (!now_done && !progressed) {
+        if (pumpInflightSlotLocked(slot, activity, tx_remaining, start_ms, call_timeout, session_timeout,
+                                   ping_interval_ms)) {
             idleWait();
         }
     }
@@ -639,7 +654,8 @@ void RemoteSession::detachStream(uint8_t stream_id)
 result_t<size_t> RemoteSession::requestStreamConcurrent(
     stream_encode_fn_t encode_fn, void* encode_ctx, data::Source* tx, data::Sink* rx, data::DataSpan resp_out,
     uint32_t timeout_ms, uint8_t* out_seq, bool* out_enqueued, const data::LimitedSource* activity,
-    const bus::OperationRuntime* admission, types::bus_kind_t target_kind, uint8_t target_bus_id, bool* out_target_busy)
+    const bus::OperationRuntime* admission, types::bus_kind_t target_kind, uint8_t target_bus_id, bool* out_target_busy,
+    const std::optional<uint32_t>* last_rx_ms)
 {
     if (out_enqueued != nullptr) {
         *out_enqueued = false;
@@ -842,101 +858,10 @@ result_t<size_t> RemoteSession::requestStreamConcurrent(
             return out_len;
         }
 
-        const uint32_t now = static_cast<uint32_t>(lhal::v2::runtime::millis());
-        if (activity != nullptr && tx_remaining != activity->remaining()) {
-            tx_remaining          = activity->remaining();
-            slot.last_liveness_ms = now;
-        }
-        if (_peer_liveness) {
-            if (_liveness_ping_active && now - _last_concurrent_ping_ms >= session_timeout) {
-                _liveness_ping_active = false;
-            }
-            // Silence detection uses the session bound alone (see
-            // requestConcurrent); call_timeout only caps the whole call.
-            if (static_cast<uint64_t>(now - slot.last_liveness_ms) >
-                static_cast<uint64_t>(ping_interval_ms) + 2ull * session_timeout) {
-                slot.got_error = true;
-                slot.error     = error::error_t::TIMEOUT_ERROR;
-                slot.done      = true;
-                (void)_wire_mutex.unlock();
-                continue;
-            }
-            if (now - start_ms > std::max(session_timeout, call_timeout)) {
-                slot.got_error = true;
-                slot.error     = error::error_t::TIMEOUT_ERROR;
-                slot.done      = true;
-                (void)_wire_mutex.unlock();
-                continue;
-            }
-            if (!_liveness_ping_active && now - _last_concurrent_ping_ms >= ping_interval_ms) {
-                const uint8_t pseq = nextSeq();
-                if (_enc->writeFrame(frame::Kind::Ping, pseq, {}).has_value()) {
-                    _liveness_ping_active    = true;
-                    _liveness_ping_seq       = pseq;
-                    _liveness_ping_gen       = ++_ping_gen;
-                    _last_concurrent_ping_ms = now;
-                }
-            }
-        } else if (now - start_ms > call_timeout) {
-            slot.got_error = true;
-            slot.error     = error::error_t::TIMEOUT_ERROR;
-            slot.done      = true;
-            (void)_wire_mutex.unlock();
-            continue;
-        }
-
-        auto pumped = pumpWireOnce();
-        if (!pumped.has_value()) {
-            slot.got_error = true;
-            slot.error     = pumped.error();
-            slot.done      = true;
-            (void)_wire_mutex.unlock();
-            continue;
-        }
-        bool progressed = pumped.value();
-        if (_peer_poll != nullptr) {
-            _peer_poll(_peer_ctx);
-            pumped = pumpWireOnce();
-            if (!pumped.has_value()) {
-                slot.got_error = true;
-                slot.error     = pumped.error();
-                slot.done      = true;
-                (void)_wire_mutex.unlock();
-                continue;
-            }
-            progressed = true;
-        }
-
-        if (_peer_liveness && _got_liveness_pong) {
-            _got_liveness_pong     = false;
-            const uint32_t pong_ms = static_cast<uint32_t>(lhal::v2::runtime::millis());
-            for (size_t i = 0; i < kMaxInflight; ++i) {
-                auto& s = _slots[i];
-                if (!s.active || s.done) continue;
-                s.last_liveness_ms = pong_ms;
-                if (static_cast<int32_t>(_liveness_pong_gen - s.enqueued_ping_gen) > 0) {
-                    bool still_active = false;
-                    for (size_t j = 0; j < _liveness_pong_len; ++j) {
-                        if (_liveness_pong_buf[j] == s.seq) {
-                            still_active = true;
-                            break;
-                        }
-                    }
-                    if (!still_active) {
-                        s.got_error = true;
-                        s.error     = error::error_t::IO_ERROR;
-                        s.done      = true;
-                    }
-                }
-            }
-        }
-        if (activity != nullptr && tx_remaining != activity->remaining()) {
-            tx_remaining          = activity->remaining();
-            slot.last_liveness_ms = static_cast<uint32_t>(lhal::v2::runtime::millis());
-        }
-        const bool now_done = slot.done;
-        (void)_wire_mutex.unlock();
-        if (!now_done && !progressed) {
+        // Another caller can pump this sink, so read its timestamp under the wire lock.
+        const uint32_t call_base = last_rx_ms ? last_rx_ms->value_or(start_ms) : start_ms;
+        if (pumpInflightSlotLocked(slot, activity, tx_remaining, call_base, call_timeout, session_timeout,
+                                   ping_interval_ms)) {
             idleWait();
         }
     }
@@ -1115,7 +1040,8 @@ void RemoteSession::sendCreditIfChanged()
 }
 
 result_t<void> RemoteSession::awaitResponse(uint8_t seq, frame::Kind want_kind, const data::LimitedSource* activity,
-                                            uint32_t enqueued_ping_gen, uint32_t total_timeout_ms)
+                                            uint32_t enqueued_ping_gen, uint32_t total_timeout_ms,
+                                            const std::optional<uint32_t>* last_rx_ms)
 {
     _got_response           = false;
     _got_error              = false;
@@ -1138,14 +1064,16 @@ result_t<void> RemoteSession::awaitResponse(uint8_t seq, frame::Kind want_kind, 
     const uint32_t start_ms         = last_progress;
     uint32_t last_ping_sent_ms      = last_progress;
     const uint32_t ping_interval_ms = _config.response_timeout_ms > 1 ? _config.response_timeout_ms / 2u : uint32_t{1};
-    // Whole-call cap, independent of the silence deadline below: Pong or
-    // stream progress refresh last_progress but never extend this bound.
+    // Only this sink's commits restart the call budget. They cannot replace a Pong.
     const uint32_t total_limit_ms =
         total_timeout_ms != 0 ? std::max(total_timeout_ms, _config.response_timeout_ms) : uint32_t{0};
     size_t tx_remaining = activity != nullptr ? activity->remaining() : 0;
     for (;;) {
-        const uint32_t now = static_cast<uint32_t>(lhal::v2::runtime::millis());
-        if (total_limit_ms != 0 && now - start_ms > total_limit_ms) {
+        const uint32_t now       = static_cast<uint32_t>(lhal::v2::runtime::millis());
+        const uint32_t call_base = last_rx_ms ? last_rx_ms->value_or(start_ms) : start_ms;
+        // Outbound progress may be the newer of the two; never move back.
+        if (!use_liveness && static_cast<int32_t>(call_base - last_progress) > 0) last_progress = call_base;
+        if (total_limit_ms != 0 && now - call_base > total_limit_ms) {
             if (use_liveness) {
                 _liveness_ping_active = false;
             }

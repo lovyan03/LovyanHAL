@@ -120,7 +120,7 @@ public:
     {
         *this = {};
         bus::wire::FieldReader r{src};
-        uint8_t raw, flags, count;
+        uint8_t raw, flags, count = 0;
         const auto invalid = [this]() -> result_t<void> {
             *this = {};
             return lhal::v2::make_unexpected(error::error_t::PROTOCOL_ERROR);

@@ -4,6 +4,7 @@
 
 #include "lhal/v2/variants/frameworks/espidf/hal/uart/uart.hpp"
 #include "lhal/v2/variants/frameworks/espidf/hal/uart/error.hpp"
+#include "lhal/v2/variants/frameworks/espidf/hal/uart/read_available.hpp"
 
 #if defined(ESP_PLATFORM)
 
@@ -45,6 +46,11 @@ inline ::uart_stop_bits_t stopBits(uint8_t stop_bits)
     return stop_bits == 2 ? UART_STOP_BITS_2 : UART_STOP_BITS_1;
 }
 
+inline bool validParity(uart::parity_t p)
+{
+    return p == uart::parity_t::None || p == uart::parity_t::Even || p == uart::parity_t::Odd;
+}
+
 inline ::uart_parity_t parity(uart::parity_t p)
 {
     switch (p) {
@@ -56,6 +62,37 @@ inline ::uart_parity_t parity(uart::parity_t p)
         default:
             return UART_PARITY_DISABLE;
     }
+}
+
+inline ::uart_hw_flowcontrol_t flowControl(const IBusConfig& cfg)
+{
+    if (cfg.pin_rts >= 0 && cfg.pin_cts >= 0) {
+        return UART_HW_FLOWCTRL_CTS_RTS;
+    }
+    if (cfg.pin_rts >= 0) {
+        return UART_HW_FLOWCTRL_RTS;
+    }
+    if (cfg.pin_cts >= 0) {
+        return UART_HW_FLOWCTRL_CTS;
+    }
+    return UART_HW_FLOWCTRL_DISABLE;
+}
+
+inline uint8_t rxFlowCtrlThresh(::uart_port_t port)
+{
+#if defined(UART_HW_FIFO_LEN)
+    const size_t fifo_len = static_cast<size_t>(UART_HW_FIFO_LEN(port));
+#elif defined(SOC_UART_FIFO_LEN)
+    (void)port;
+    const size_t fifo_len = static_cast<size_t>(SOC_UART_FIFO_LEN);
+#else
+    (void)port;
+    const size_t fifo_len = 128;
+#endif
+    // Keep a quarter of the FIFO for what the peer still sends after RTS: the
+    // rest of its own FIFO may follow. On the 128-byte FIFO this stays above
+    // the 64-byte interrupt threshold, so RTS drops only when reading stalls.
+    return static_cast<uint8_t>(fifo_len - fifo_len / 4u);
 }
 
 inline bool sameConfig(const uart::AccessConfig& lhs, const uart::AccessConfig& rhs)
@@ -130,8 +167,9 @@ result_t<void> Bus_espidf::initWithPort(const IBusConfig& config, ::uart_port_t 
         // (Threshold-only setters: uart_intr_config would overwrite the whole
         // interrupt enable mask and break the driver's tx handling.)
         (void)::uart_set_rx_full_threshold(_port, 64);
-        _installed  = true;
-        _configured = false;
+        _installed     = true;
+        _configured    = false;
+        _cts_suspended = false;
         return {};
     }();
     // A synchronous log handler may take _state_mutex to read diagnostics.
@@ -167,8 +205,9 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
         if (error::isError(mapped)) {
             return bus::CloseOutcome::noMutation(mapped);
         }
-        _installed  = false;
-        _configured = false;
+        _installed     = false;
+        _configured    = false;
+        _cts_suspended = false;
     }
     resetReadDrainState();
     return bus::CloseOutcome::success();
@@ -269,11 +308,82 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<uart::Acc
 
 result_t<void> Bus_espidf::recoverAccessBackend(const bus::OperationRuntime& runtime)
 {
+    if (_config.pin_cts < 0) {
+        const auto wait = bus::remainingTimeout(runtime, service::sharedNowUs());
+        auto ticks      = ::lhal::v2::detail::timeoutMsToTicks(wait);
+        if (!ticks.has_value()) return lhal::v2::make_unexpected(ticks.error());
+        const auto drained = impl_espidf::mapEspErr(::uart_wait_tx_done(_port, *ticks));
+        if (error::isError(drained)) return lhal::v2::make_unexpected(drained);
+        return {};
+    }
+
+    // The deadline of the stalled write has already expired, and the driver
+    // cannot drop what it still queues. Suspend only CTS (RTS and its threshold
+    // stay) so those bytes leave at wire speed whether or not the peer takes
+    // them, then restore flow control before letting any Access proceed.
+    const auto full_flow     = impl_espidf::flowControl(_config);
+    const auto rts_only_flow = _config.pin_rts >= 0 ? UART_HW_FLOWCTRL_RTS : UART_HW_FLOWCTRL_DISABLE;
+    const uint8_t rts_thresh = _config.pin_rts >= 0 ? impl_espidf::rxFlowCtrlThresh(_port) : uint8_t{0};
+
+    {
+        auto locked = _state_mutex.lock(bus::remainingTimeout(runtime, service::sharedNowUs()));
+        if (!locked.has_value()) {
+            return lhal::v2::make_unexpected(locked.error());
+        }
+        runtime::ScopedUnlock state_unlock{_state_mutex};
+        if (!_installed) {
+            return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        const esp_err_t probe = ::uart_wait_tx_done(_port, 0);
+        if (probe == ESP_OK) {
+            if (_cts_suspended) {
+                const auto restored = impl_espidf::mapEspErr(::uart_set_hw_flow_ctrl(_port, full_flow, rts_thresh));
+                if (error::isError(restored)) {
+                    return lhal::v2::make_unexpected(restored);
+                }
+                _cts_suspended = false;
+            }
+            return {};
+        }
+        if (probe != ESP_ERR_TIMEOUT) {
+            return lhal::v2::make_unexpected(impl_espidf::mapEspErr(probe));
+        }
+        if (!_cts_suspended) {
+            const auto suspended = impl_espidf::mapEspErr(::uart_set_hw_flow_ctrl(_port, rts_only_flow, rts_thresh));
+            if (error::isError(suspended)) {
+                return lhal::v2::make_unexpected(suspended);
+            }
+            _cts_suspended = true;
+        }
+    }
+
     const auto wait = bus::remainingTimeout(runtime, service::sharedNowUs());
     auto ticks      = ::lhal::v2::detail::timeoutMsToTicks(wait);
-    if (!ticks.has_value()) return lhal::v2::make_unexpected(ticks.error());
+    if (!ticks.has_value()) {
+        return lhal::v2::make_unexpected(ticks.error());
+    }
     const auto drained = impl_espidf::mapEspErr(::uart_wait_tx_done(_port, *ticks));
-    if (error::isError(drained)) return lhal::v2::make_unexpected(drained);
+    if (error::isError(drained)) {
+        // Leave CTS suspended so the remaining bytes continue draining in the
+        // background and a later retry (even with a 0 ms budget) can recover.
+        return lhal::v2::make_unexpected(drained);
+    }
+
+    auto locked = _state_mutex.lock(types::TIMEOUT_FOREVER);
+    if (!locked.has_value()) {
+        return lhal::v2::make_unexpected(locked.error());
+    }
+    runtime::ScopedUnlock state_unlock{_state_mutex};
+    if (!_installed) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    if (_cts_suspended) {
+        const auto restored = impl_espidf::mapEspErr(::uart_set_hw_flow_ctrl(_port, full_flow, rts_thresh));
+        if (error::isError(restored)) {
+            return lhal::v2::make_unexpected(restored);
+        }
+        _cts_suspended = false;
+    }
     return {};
 }
 
@@ -286,7 +396,19 @@ result_t<void> Bus_espidf::endOperationBackend(bus::OperationContext<uart::Acces
 
     // Keep ownership until the accepted bytes leave the UART. The Access
     // start budget cannot cancel them or allow a reconfiguration mid-frame.
-    const auto drained = impl_espidf::mapEspErr(::uart_wait_tx_done(_port, portMAX_DELAY));
+    // When hardware CTS flow control is wired, a stalled peer can hold TX
+    // indefinitely; bound the drain wait by write_timeout in that case.
+    ::TickType_t wait_ticks = portMAX_DELAY;
+    if (_config.pin_cts >= 0) {
+        auto converted = impl_espidf::ticks(bus::detail::waitMilliseconds(context.config.write_timeout));
+        if (!converted.has_value()) {
+            context.runtime.ending       = bus::EndState::Stuck;
+            context.runtime.ending_error = converted.error();
+            return lhal::v2::make_unexpected(converted.error());
+        }
+        wait_ticks = *converted;
+    }
+    const auto drained = impl_espidf::mapEspErr(::uart_wait_tx_done(_port, wait_ticks));
     if (error::isError(drained)) {
         context.runtime.ending       = bus::EndState::Stuck;
         context.runtime.ending_error = drained;
@@ -309,7 +431,7 @@ result_t<void> Bus_espidf::applyConfig(bus::IAccessor* owner, Channel entered, c
         runtime::ScopedUnlock state_unlock{_state_mutex};
 
         if (!_installed || cfg.baud_rate == 0 || cfg.data_bits < 5 || cfg.data_bits > 8 ||
-            (cfg.stop_bits != 1 && cfg.stop_bits != 2)) {
+            (cfg.stop_bits != 1 && cfg.stop_bits != 2) || !impl_espidf::validParity(cfg.parity)) {
             return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
         if (!_configured) {
@@ -357,11 +479,18 @@ result_t<void> Bus_espidf::applyConfigLocked(const uart::AccessConfig& cfg)
     native_cfg.data_bits       = impl_espidf::wordLength(cfg.data_bits);
     native_cfg.parity          = impl_espidf::parity(cfg.parity);
     native_cfg.stop_bits       = impl_espidf::stopBits(cfg.stop_bits);
-    native_cfg.flow_ctrl       = UART_HW_FLOWCTRL_DISABLE;
+    native_cfg.flow_ctrl       = impl_espidf::flowControl(_config);
+    if (_config.pin_rts >= 0) {
+        native_cfg.rx_flow_ctrl_thresh = impl_espidf::rxFlowCtrlThresh(_port);
+    }
 #if defined(UART_SCLK_DEFAULT)
     native_cfg.source_clk = UART_SCLK_DEFAULT;
 #endif
 
+    // A failure below leaves the hardware with a mix of old and new settings,
+    // so neither may be taken as applied until all of them are. Both channels
+    // are quiescent here, which the first-apply path relies on.
+    _configured = false;
     auto mapped = impl_espidf::mapEspErr(::uart_param_config(_port, &native_cfg));
     if (error::isError(mapped)) {
         return lhal::v2::make_unexpected(mapped);
@@ -378,9 +507,23 @@ result_t<void> Bus_espidf::applyConfigLocked(const uart::AccessConfig& cfg)
         return lhal::v2::make_unexpected(mapped);
     }
 
-    _applied_cfg = cfg;
-    _configured  = true;
+    _applied_cfg   = cfg;
+    _configured    = true;
+    _cts_suspended = false;
     return {};
+}
+
+bool Bus_espidf::_txBufferDrainsWithin(uint32_t timeout_ms) const
+{
+    if (_config.pin_cts >= 0 || _applied_cfg.baud_rate == 0) return false;
+    if (timeout_ms == types::TIMEOUT_FOREVER) return true;
+    // Start, 8 data, parity and 2 stop bits at most. The hardware FIFO holds
+    // up to 128 bytes that have already left the buffer.
+    constexpr uint64_t kMaxBitsPerByte = 12;
+    const uint64_t bytes               = static_cast<uint64_t>(_config.tx_buffer_size) + 128u;
+    // Twice the line time: the driver's item headers, and moments when the
+    // transmit interrupt is held off (e.g. flash writes), add to it.
+    return 2u * bytes * kMaxBitsPerByte * 1000u < static_cast<uint64_t>(timeout_ms) * _applied_cfg.baud_rate;
 }
 
 result_t<size_t> Bus_espidf::rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms)
@@ -388,13 +531,18 @@ result_t<size_t> Bus_espidf::rawWrite(const uint8_t* data, size_t len, uint32_t 
     if (len == 0) return size_t{0};
 #if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
     if (_config.tx_buffer_size != 0) {
-        // The driver exposes no bounded ring-buffer submission in older
-        // SDKs. Once the previous batch has drained, a small batch fits
-        // including the driver's event headers and alignment.
-        auto converted = impl_espidf::ticks(timeout_ms);
-        if (!converted.has_value()) return lhal::v2::make_unexpected(converted.error());
-        const auto status = impl_espidf::mapEspErr(::uart_wait_tx_done(_port, *converted));
-        if (error::isError(status)) return lhal::v2::make_unexpected(status);
+        // Older SDKs neither bound the wait inside uart_write_bytes nor
+        // report how much it would take without waiting. Without CTS the
+        // line never stops, so that wait ends by the time a full buffer has
+        // been sent. Only when this could outlast write_timeout, wait for
+        // the previous batch first: a small batch then fits including the
+        // driver's event headers and alignment.
+        if (!_txBufferDrainsWithin(timeout_ms)) {
+            auto converted = impl_espidf::ticks(timeout_ms);
+            if (!converted.has_value()) return lhal::v2::make_unexpected(converted.error());
+            const auto status = impl_espidf::mapEspErr(::uart_wait_tx_done(_port, *converted));
+            if (error::isError(status)) return lhal::v2::make_unexpected(status);
+        }
         const size_t batch = std::min(len, std::max<size_t>(1, _config.tx_buffer_size / 4));
         const int written  = ::uart_write_bytes(_port, data, batch);
         if (written < 0) return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
@@ -431,7 +579,7 @@ result_t<size_t> Bus_espidf::rawRead(uint8_t* buf, size_t len, uint32_t timeout_
     if (!converted_ticks.has_value()) {
         return lhal::v2::make_unexpected(converted_ticks.error());
     }
-    const int rd = ::uart_read_bytes(_port, buf, len, *converted_ticks);
+    const int rd = impl_espidf::readAvailable(_port, buf, len, *converted_ticks);
     if (rd < 0) {
         return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     }

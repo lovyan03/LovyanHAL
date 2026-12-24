@@ -453,16 +453,19 @@ result_t<size_t> RxAccessor::readableBytes(void)
 
 Accessor::Accessor(IBus& bus, const AccessConfig& access_config) : _tx{bus, access_config}, _rx{bus, access_config}
 {
+    wireLockPeers();
 }
 
 Accessor::Accessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config)
     : _tx{bus, access_config}, _rx{std::move(bus), access_config}
 {
+    wireLockPeers();
 }
 
 Accessor::Accessor(const BusHandle& bus, const AccessConfig& access_config)
     : _tx{bus, access_config}, _rx{bus, access_config}
 {
+    wireLockPeers();
 }
 
 result_t<void> Accessor::bind(const BusHandle& bus)
@@ -576,6 +579,9 @@ bus::EndResult Accessor::endAccessInternal()
 
 result_t<size_t> Accessor::write(data::ConstDataSpan src_bytes)
 {
+    if (src_bytes.size != 0 && src_bytes.data == nullptr) {
+        return _tx.write(src_bytes);  // Refuses it and clears the accepted count of the previous write.
+    }
     data::MemorySource src{src_bytes};
     return write(src, src_bytes.size);
 }
@@ -600,6 +606,9 @@ result_t<size_t> Accessor::writableBytes(void)
 
 result_t<size_t> Accessor::read(data::DataSpan dst_bytes)
 {
+    if (dst_bytes.size != 0 && dst_bytes.data == nullptr) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     data::MemorySink dst{dst_bytes};
     return read(dst, dst_bytes.size);
 }
@@ -620,6 +629,8 @@ result_t<size_t> Accessor::read(uint8_t* dst, size_t len)
 result_t<bus::TransferTotals> Accessor::transfer(data::Source& src, size_t tx_len, data::Sink& dst, size_t rx_len)
 {
     if (tx_len == 0 && rx_len == 0) {
+        // Record the no-op as a completed transfer, as uart::Accessor does.
+        recordTransferResult(result_t<bus::TransferTotals>{bus::TransferTotals{}}, 0, 0);
         return bus::TransferTotals{};
     }
 
@@ -733,8 +744,9 @@ void Accessor::recordTransferResult(const result_t<bus::TransferTotals>& result,
     _last_transfer_status             = {};
     _last_transfer_status.transfer_id = _next_transfer_id;
     if (!result.has_value()) {
-        _last_transfer_status.totals.tx  = _tx._context.runtime.transfer_progress;
-        _last_transfer_status.totals.rx  = _rx._context.runtime.transfer_progress;
+        // An unused direction reports 0, not a stale progress count.
+        _last_transfer_status.totals.tx  = requested_tx != 0 ? _tx._context.runtime.transfer_progress : 0;
+        _last_transfer_status.totals.rx  = requested_rx != 0 ? _rx._context.runtime.transfer_progress : 0;
         _last_transfer_status.error      = result.error();
         _last_transfer_status.completion = bus::CompletionLevel::Aborted;
         return;
@@ -747,6 +759,9 @@ void Accessor::recordTransferResult(const result_t<bus::TransferTotals>& result,
 
 result_t<bus::TransferTotals> Accessor::transfer(data::ConstDataSpan src_bytes, data::DataSpan dst_bytes)
 {
+    if ((src_bytes.size != 0 && src_bytes.data == nullptr) || (dst_bytes.size != 0 && dst_bytes.data == nullptr)) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     data::MemorySource src{src_bytes};
     data::MemorySink dst{dst_bytes};
     return transfer(src, src_bytes.size, dst, dst_bytes.size);
@@ -791,10 +806,11 @@ result_t<void> IBus::beginOperation(bus::OperationContext<AccessConfig>& context
     }
     if (!context.config.ioWaitsRepresentable()) return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
 
-    auto* slot            = operationSlot(context);
-    bus::IAccessor* owner = context.runtime.mode == bus::OperationMode::Tx   ? _tx_lock_owner
-                            : context.runtime.mode == bus::OperationMode::Rx ? _rx_lock_owner
-                                                                             : nullptr;
+    auto* slot = operationSlot(context);
+    bus::IAccessor* owner =
+        context.runtime.mode == bus::OperationMode::Tx   ? _tx_lock_owner.load(std::memory_order_relaxed)
+        : context.runtime.mode == bus::OperationMode::Rx ? _rx_lock_owner.load(std::memory_order_relaxed)
+                                                         : nullptr;
     if (slot == nullptr || owner == nullptr) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -815,8 +831,8 @@ result_t<void> IBus::endOperation(bus::OperationContext<AccessConfig>& context)
     bus::OperationSlot* slot   = registered_mode == bus::OperationMode::Tx   ? &_tx_operation_slot
                                  : registered_mode == bus::OperationMode::Rx ? &_rx_operation_slot
                                                                              : nullptr;
-    bus::IAccessor* live_owner = slot == &_tx_operation_slot   ? _tx_lock_owner
-                                 : slot == &_rx_operation_slot ? _rx_lock_owner
+    bus::IAccessor* live_owner = slot == &_tx_operation_slot   ? _tx_lock_owner.load(std::memory_order_relaxed)
+                                 : slot == &_rx_operation_slot ? _rx_lock_owner.load(std::memory_order_relaxed)
                                                                : nullptr;
     if (slot == nullptr || !slot->valid(context, this, live_owner)) {
         if (slot != nullptr) {
@@ -835,7 +851,7 @@ result_t<void> IBus::endOperation(bus::OperationContext<AccessConfig>& context)
 result_t<size_t> IBus::write(bus::OperationContext<AccessConfig>& context, data::Source* src, size_t len)
 {
     context.runtime.beginTransfer();
-    if (!_tx_operation_slot.valid(context, this, _tx_lock_owner)) {
+    if (!_tx_operation_slot.valid(context, this, _tx_lock_owner.load(std::memory_order_relaxed))) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
     auto result = writeBackend(context, src, len);
@@ -847,7 +863,7 @@ result_t<size_t> IBus::write(bus::OperationContext<AccessConfig>& context, data:
 
 result_t<size_t> IBus::writableBytes(bus::OperationContext<AccessConfig>& context)
 {
-    if (!_tx_operation_slot.valid(context, this, _tx_lock_owner)) {
+    if (!_tx_operation_slot.valid(context, this, _tx_lock_owner.load(std::memory_order_relaxed))) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
     return writableBytesBackend(context);
@@ -856,7 +872,7 @@ result_t<size_t> IBus::writableBytes(bus::OperationContext<AccessConfig>& contex
 result_t<size_t> IBus::read(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len)
 {
     context.runtime.beginTransfer();
-    if (!_rx_operation_slot.valid(context, this, _rx_lock_owner)) {
+    if (!_rx_operation_slot.valid(context, this, _rx_lock_owner.load(std::memory_order_relaxed))) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
     auto result = readBackend(context, dst, len);
@@ -872,8 +888,8 @@ result_t<bus::TransferTotals> IBus::transfer(bus::OperationContext<AccessConfig>
 {
     tx_context.runtime.beginTransfer();
     rx_context.runtime.beginTransfer();
-    if (!_tx_operation_slot.valid(tx_context, this, _tx_lock_owner) ||
-        !_rx_operation_slot.valid(rx_context, this, _rx_lock_owner)) {
+    if (!_tx_operation_slot.valid(tx_context, this, _tx_lock_owner.load(std::memory_order_relaxed)) ||
+        !_rx_operation_slot.valid(rx_context, this, _rx_lock_owner.load(std::memory_order_relaxed))) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
     auto result = transferBackend(tx_context, rx_context, src, tx_len, dst, rx_len);
@@ -886,7 +902,7 @@ result_t<bus::TransferTotals> IBus::transfer(bus::OperationContext<AccessConfig>
 
 result_t<size_t> IBus::readableBytes(bus::OperationContext<AccessConfig>& context)
 {
-    if (!_rx_operation_slot.valid(context, this, _rx_lock_owner)) {
+    if (!_rx_operation_slot.valid(context, this, _rx_lock_owner.load(std::memory_order_relaxed))) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
     return readableBytesBackend(context);
@@ -1033,11 +1049,11 @@ result_t<void> IBus::lockChannel(bus::IAccessor& owner, Channel ch, uint32_t tim
         return lhal::v2::make_unexpected(error::error_t::CLOSED);
     }
     if (hasChannel(ch, Channel::Tx)) {
-        _tx_lock_owner = &owner;
+        _tx_lock_owner.store(&owner, std::memory_order_relaxed);
         _tx_lock_task.store(runtime::currentTaskId(), std::memory_order_relaxed);
     }
     if (hasChannel(ch, Channel::Rx)) {
-        _rx_lock_owner = &owner;
+        _rx_lock_owner.store(&owner, std::memory_order_relaxed);
         _rx_lock_task.store(runtime::currentTaskId(), std::memory_order_relaxed);
     }
     return {};
@@ -1081,16 +1097,16 @@ result_t<void> IBus::unlockChannel(bus::IAccessor& owner, Channel ch)
     if (!hasChannel(ch, Channel::Tx) && !hasChannel(ch, Channel::Rx)) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    if (hasChannel(ch, Channel::Tx) && _tx_lock_owner != &owner) {
+    if (hasChannel(ch, Channel::Tx) && _tx_lock_owner.load(std::memory_order_relaxed) != &owner) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    if (hasChannel(ch, Channel::Rx) && _rx_lock_owner != &owner) {
+    if (hasChannel(ch, Channel::Rx) && _rx_lock_owner.load(std::memory_order_relaxed) != &owner) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
 
     error::error_t first_error = error::error_t::OK;
     if (hasChannel(ch, Channel::Tx)) {
-        _tx_lock_owner = nullptr;  // cleared while the mutex is still held
+        _tx_lock_owner.store(nullptr, std::memory_order_relaxed);  // cleared while the mutex is still held
         _tx_lock_task.store(nullptr, std::memory_order_relaxed);
         auto unlocked = _tx_mutex.unlock();
         if (!unlocked.has_value()) {
@@ -1098,7 +1114,7 @@ result_t<void> IBus::unlockChannel(bus::IAccessor& owner, Channel ch)
         }
     }
     if (hasChannel(ch, Channel::Rx)) {
-        _rx_lock_owner = nullptr;
+        _rx_lock_owner.store(nullptr, std::memory_order_relaxed);
         _rx_lock_task.store(nullptr, std::memory_order_relaxed);
         auto unlocked = _rx_mutex.unlock();
         if (!unlocked.has_value() && first_error == error::error_t::OK) {

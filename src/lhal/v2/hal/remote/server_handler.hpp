@@ -11,13 +11,21 @@
 
 namespace lhal::v2::remote {
 
+// Call resetConnection() while the MuxFrameDecoder is still alive before
+// destroying or moving a handler that holds pending requests (otherwise a
+// surviving decoder must be cleared via releaseAll()).
 struct RemoteServerHandler {
     static constexpr size_t kMaxGpioSubscriptions     = 64;
     static constexpr size_t kMaxGpioSubscriptionPorts = 32;
+    // Requests held back while the encoder output has no block left for
+    // their reply (see PendingIncomingRequest).
+    static constexpr size_t kMaxPendingIncoming = 4;
 
     RemoteServerHandler() = default;
     ~RemoteServerHandler()
     {
+        // Teardown cannot assume the borrowed decoder is still alive.
+        _held_mask_dec = nullptr;
         stopWorkers();
     }
     RemoteServerHandler(const RemoteServerHandler&)            = delete;
@@ -33,6 +41,17 @@ struct RemoteServerHandler {
         }
         // Always stop both worker pools before mutating fields so no worker
         // thread can dereference a moved-from or partially overwritten handler.
+        // A held request belongs to the connection it arrived on, and
+        // stopWorkers() drops its active seq: it is discarded there on both
+        // sides, so neither handler replies to a peer it no longer tracks.
+        // Nothing is running during a move; drop the markers first so the
+        // discard does not keep a front entry for a run that is not there.
+        _pending_incoming_running       = false;
+        _running_request                = false;
+        _held_mask_dec                  = nullptr;
+        other._pending_incoming_running = false;
+        other._running_request          = false;
+        other._held_mask_dec            = nullptr;
         stopWorkers();
         other.stopWorkers();
         server                     = other.server;
@@ -105,6 +124,20 @@ struct RemoteServerHandler {
         uint32_t bit_mask       = 0;
     };
 
+    // A Request or HelloReq that arrived while the encoder output was
+    // full. Running it then would execute the script and lose its reply,
+    // so it waits here, in arrival order, until poll() sees a free block.
+    struct PendingIncomingRequest {
+        frame::Kind kind           = frame::Kind::Request;
+        uint8_t seq                = 0;
+        size_t payload_len         = 0;
+        uint64_t received_us       = 0;
+        data::MuxFrameDecoder* dec = nullptr;
+        // Streams this request will create and feed from Data frames.
+        uint16_t stream_tx_mask = 0;
+        uint8_t payload[frame::kMaxPayload];
+    };
+
     GpioSubscription gpio_subscriptions[kMaxGpioSubscriptionPorts] = {};
     GpioMonitorMask gpio_monitor_masks[kMaxGpioSubscriptionPorts]  = {};
     types::gpio_number_t gpio_snapshot_pins[kMaxGpioSubscriptions] = {};
@@ -130,6 +163,10 @@ struct RemoteServerHandler {
     {
         return _epoch;
     }
+    size_t pendingIncomingCount() const
+    {
+        return _pending_incoming_count;
+    }
     void registerActiveSeq(uint8_t seq)
     {
         const uint8_t id = seq & 0x7Fu;
@@ -141,7 +178,14 @@ struct RemoteServerHandler {
     }
     void unregisterActiveSeq(uint8_t seq)
     {
-        const uint8_t id = seq & 0x7Fu;
+        const uint8_t id   = seq & 0x7Fu;
+        const size_t start = _pending_incoming_running ? 1u : 0u;
+        for (size_t i = start; i < _pending_incoming_count; ++i) {
+            const auto& held = _pending_incoming[(_pending_incoming_head + i) % kMaxPendingIncoming];
+            if (held.kind == frame::Kind::Request && (held.seq & 0x80) == 0 && (held.seq & 0x7Fu) == id) {
+                return;
+            }
+        }
         if (id < 64) {
             _active_seq_lo &= ~(uint64_t{1} << id);
         } else {
@@ -176,11 +220,50 @@ private:
     // outstanding. Must run before any new-session request is accepted so
     // the reset can never release resources the new session created.
     result_t<void> applyPendingReset();
+    // resetConnection() without dropping held requests: a Hello reset runs
+    // while requests of the session it opens may already be waiting.
+    result_t<void> resetSession();
+    // Runs one Request. Returns false, with nothing executed, when it has
+    // to wait for a free output block; received_us is the arrival time, so
+    // the time spent waiting counts against the request's wait budget.
+    result_t<bool> runRequest(uint8_t seq, data::ConstDataSpan payload, uint64_t received_us,
+                              data::MuxFrameEncoder& enc, data::MuxFrameDecoder& dec);
+    result_t<void> pushPendingIncoming(frame::Kind kind, uint8_t seq, data::ConstDataSpan payload, uint64_t received_us,
+                                       data::MuxFrameDecoder& dec);
+    void popPendingIncoming();
+    void clearPendingIncoming();
+    void registerPendingIncomingSeqs();
+    // Tells the decoder which streams held requests are about to create,
+    // so the Data sent right behind such a request is not dropped as stale.
+    void syncHeldStreamMask();
+    static uint16_t streamTxMask(data::ConstDataSpan request_payload);
+    // A Hello that has ended the old session but has not run yet. It sits
+    // behind the front entry while that entry is still being run.
+    bool helloPending() const
+    {
+        const size_t at = _pending_incoming_running ? 1u : 0u;
+        return _pending_incoming_count > at &&
+               _pending_incoming[(_pending_incoming_head + at) % kMaxPendingIncoming].kind == frame::Kind::HelloReq;
+    }
+    result_t<void> drainPendingIncoming(data::MuxFrameEncoder& enc);
 
     uint32_t _epoch                 = 1;
     uint64_t _active_seq_lo         = 0;
     uint64_t _active_seq_hi         = 0;
     bool _pending_reset_after_epoch = false;
+    // Ring of held requests; only the wire task (handler / poll /
+    // resetConnection) touches it, never a worker.
+    PendingIncomingRequest _pending_incoming[kMaxPendingIncoming];
+    size_t _pending_incoming_head  = 0;
+    size_t _pending_incoming_count = 0;
+    // The front entry is being run by drainPendingIncoming().
+    bool _pending_incoming_running = false;
+    // A script is inside processScript(), from either entry point. A wire
+    // service driven from inside a bus transfer can call back into
+    // handler() and poll() while this is set.
+    bool _running_request = false;
+    // Decoder that currently carries a non-zero held stream mask.
+    data::MuxFrameDecoder* _held_mask_dec = nullptr;
     std::unique_ptr<RemoteServerWorkerPool> _workers;
     result_t<void> handleHello(uint8_t seq, data::MuxFrameEncoder& enc);
     void clearGpioSubscriptions();

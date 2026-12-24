@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Native gtest for service::CompletionGate / SpinBackoff
-// (hal/v2/service/completion_gate.hpp): the standard producer/consumer
+// (lhal/v2/hal/service/completion_gate.hpp): the standard producer/consumer
 // handoff primitive for a service-polled transfer publishing completion
 // to a waiting consumer thread.
 

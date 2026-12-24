@@ -51,8 +51,8 @@ static_assert(static_cast<unsigned long long>(LHAL_CONFIG_I2C_STALL_LIMIT_DEFAUL
   Buses are obtained from a `Hal` facade instance — `DefaultHal` (the local
   device) or a user-constructed remote `Hal` — never by naming a concrete
   backend type yourself. A `Hal` hands out buses once it is bound:
-  `begin()` binds it to the local device, `begin(endpoint)` to a remote
-  one; see hal_core.hpp.
+  `begin()` binds it to the local device, `remote::connect(hal, endpoint)`
+  to a remote one; see hal_core.hpp.
 
   @code
   auto begun = lhal::v2::DefaultHal.begin();  // once, before the first acquire
@@ -292,6 +292,10 @@ struct MasterAccessConfig : public bus::IWaitAccessConfig {
     /*!
       @brief I2C slave address (target).
 
+      A 7-bit address (`0..0x7F`, not left-shifted) unless 10-bit mode is
+      enabled with `address_is_10bit` (`0..0x3FF`). An out-of-range value is
+      rejected with `INVALID_ARGUMENT` when a transfer starts.
+
       The default `0` is also the memory-zero initial value. Most callers
       should call `setAddress` before issuing a transfer; a deliberate
       general-call transfer may intentionally keep it at `0`.
@@ -366,7 +370,8 @@ struct MasterAccessConfig : public bus::IWaitAccessConfig {
         return std::move(setStallLimit(value));
     }
 
-    /*! @brief Set the I2C address. */
+    /*! @brief Set the I2C address: 7-bit (`0..0x7F`, not left-shifted) unless
+        10-bit mode is enabled. */
     constexpr MasterAccessConfig& setAddress(uint16_t value) &
     {
         address = value;
@@ -604,7 +609,7 @@ public:
      */
     lhal::v2::result_t<void> probe(uint16_t address, bus::Wait wait, uint32_t freq = 100000) const;
 
-    /*! @brief Export this handle as a brand-neutral frozen C-ABI handle (value copy, no lifetime dependency). */
+    /*! @brief Export this handle as a brand-neutral fixed C-ABI handle (value copy, no lifetime dependency). */
     inline lhal_if_v2_i2c_handle_t toCAbi(void) const noexcept;
     /*! @brief Implicit conversion to the brand-neutral C++ handle wrapper (`lhal_if::v2::I2cHandle`). */
     inline operator lhal_if::v2::I2cHandle(void) const noexcept;
@@ -672,8 +677,8 @@ struct MasterAccessor : public bus::IAccessor {
       Until `bind()` succeeds, opening an access window asserts in
       debug builds and returns `INVALID_ARGUMENT` in release builds.
 
-      NOTE: the config ctor **copies the config by value here and then
-      freezes it**. Passing a config and mutating the original variable
+      NOTE: the config ctor **copies the config by value here and does
+      not follow later changes**. Passing a config and mutating the original variable
       afterwards (e.g. filling `address` in `setup()` after a global
       `MasterAccessor dev{cfg};` at file scope) does NOT reach the
       accessor — it keeps the values captured at construction (default
@@ -796,7 +801,7 @@ private:
 
 public:
     bool transferBusy(void);
-    lhal::v2::result_t<bus::TransferStatus> getLastTransferStatus(void) const;
+    [[nodiscard]] lhal::v2::result_t<bus::TransferStatus> getLastTransferStatus(void) const;
 
     /*!
       @name Source/Sink write / read — the canonical data-exchange form.
@@ -868,7 +873,7 @@ public:
       Reads return the decoded value, or `IO_ERROR` for a short read.
       @{
      */
-    result_t<size_t> writeRegister(int reg, data::ConstDataSpan value)
+    result_t<size_t> writeRegister(uint32_t reg, data::ConstDataSpan value)
     {
         auto desc = makeLiteralRegisterDesc(reg);
         if (!desc.has_value()) {
@@ -879,13 +884,13 @@ public:
         return lhal::v2::make_unexpected(r.error());
     }
     // Keep an empty brace argument from silently becoming an empty span.
-    result_t<size_t> writeRegister(int reg, uint8_t value) = delete;
+    result_t<size_t> writeRegister(uint32_t reg, uint8_t value) = delete;
 
-    result_t<size_t> writeRegister(int reg, const uint8_t* src, size_t len)
+    result_t<size_t> writeRegister(uint32_t reg, const uint8_t* src, size_t len)
     {
         return writeRegister(reg, data::ConstDataSpan{src, len});
     }
-    [[nodiscard]] result_t<size_t> readRegister(int reg, data::DataSpan dst)
+    [[nodiscard]] result_t<size_t> readRegister(uint32_t reg, data::DataSpan dst)
     {
         auto desc = makeLiteralRegisterDesc(reg);
         if (!desc.has_value()) {
@@ -895,7 +900,7 @@ public:
         if (totals.has_value()) return totals->rx;
         return lhal::v2::make_unexpected(totals.error());
     }
-    [[nodiscard]] result_t<size_t> readRegister(int reg, uint8_t* dst, size_t len)
+    [[nodiscard]] result_t<size_t> readRegister(uint32_t reg, uint8_t* dst, size_t len)
     {
         return readRegister(reg, data::DataSpan{dst, len});
     }
@@ -906,7 +911,7 @@ public:
       comes from `register_address_bytes`, as with the other register
       overloads.
      */
-    result_t<size_t> writeRegister(int reg, data::Source& src, size_t len)
+    result_t<size_t> writeRegister(uint32_t reg, data::Source& src, size_t len)
     {
         auto desc = makeLiteralRegisterDesc(reg);
         if (!desc.has_value()) {
@@ -916,7 +921,7 @@ public:
         if (r.has_value()) return r->tx;
         return lhal::v2::make_unexpected(r.error());
     }
-    [[nodiscard]] result_t<size_t> readRegister(int reg, data::Sink& dst, size_t len)
+    [[nodiscard]] result_t<size_t> readRegister(uint32_t reg, data::Sink& dst, size_t len)
     {
         auto desc = makeLiteralRegisterDesc(reg);
         if (!desc.has_value()) {
@@ -931,60 +936,60 @@ public:
     // type would allow narrowing before the helper can check the value.
     /*! @brief Write a register value as one byte. */
     template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
-    result_t<size_t> writeRegister8(int reg, Value value)
+    result_t<size_t> writeRegister8(uint32_t reg, Value value)
     {
         return writeRegisterValue<uint8_t, false>(reg, value);
     }
     /*! @brief Read a register value as one byte. */
-    [[nodiscard]] result_t<uint8_t> readRegister8(int reg)
+    [[nodiscard]] result_t<uint8_t> readRegister8(uint32_t reg)
     {
         return readRegisterValue<uint8_t, false>(reg);
     }
 
     /*! @brief Write a register value as two bytes, most significant byte first. */
     template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
-    result_t<size_t> writeRegister16BE(int reg, Value value)
+    result_t<size_t> writeRegister16BE(uint32_t reg, Value value)
     {
         return writeRegisterValue<uint16_t, true>(reg, value);
     }
     /*! @brief Read a register value as two bytes, most significant byte first. */
-    [[nodiscard]] result_t<uint16_t> readRegister16BE(int reg)
+    [[nodiscard]] result_t<uint16_t> readRegister16BE(uint32_t reg)
     {
         return readRegisterValue<uint16_t, true>(reg);
     }
 
     /*! @brief Write a register value as two bytes, least significant byte first. */
     template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
-    result_t<size_t> writeRegister16LE(int reg, Value value)
+    result_t<size_t> writeRegister16LE(uint32_t reg, Value value)
     {
         return writeRegisterValue<uint16_t, false>(reg, value);
     }
     /*! @brief Read a register value as two bytes, least significant byte first. */
-    [[nodiscard]] result_t<uint16_t> readRegister16LE(int reg)
+    [[nodiscard]] result_t<uint16_t> readRegister16LE(uint32_t reg)
     {
         return readRegisterValue<uint16_t, false>(reg);
     }
 
     /*! @brief Write a register value as four bytes, most significant byte first. */
     template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
-    result_t<size_t> writeRegister32BE(int reg, Value value)
+    result_t<size_t> writeRegister32BE(uint32_t reg, Value value)
     {
         return writeRegisterValue<uint32_t, true>(reg, value);
     }
     /*! @brief Read a register value as four bytes, most significant byte first. */
-    [[nodiscard]] result_t<uint32_t> readRegister32BE(int reg)
+    [[nodiscard]] result_t<uint32_t> readRegister32BE(uint32_t reg)
     {
         return readRegisterValue<uint32_t, true>(reg);
     }
 
     /*! @brief Write a register value as four bytes, least significant byte first. */
     template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
-    result_t<size_t> writeRegister32LE(int reg, Value value)
+    result_t<size_t> writeRegister32LE(uint32_t reg, Value value)
     {
         return writeRegisterValue<uint32_t, false>(reg, value);
     }
     /*! @brief Read a register value as four bytes, least significant byte first. */
-    [[nodiscard]] result_t<uint32_t> readRegister32LE(int reg)
+    [[nodiscard]] result_t<uint32_t> readRegister32LE(uint32_t reg)
     {
         return readRegisterValue<uint32_t, false>(reg);
     }
@@ -1003,7 +1008,7 @@ public:
 
 private:
     template <typename Word, bool BigEndian, typename Value>
-    result_t<size_t> writeRegisterValue(int reg, Value value)
+    result_t<size_t> writeRegisterValue(uint32_t reg, Value value)
     {
         static_assert(std::is_integral_v<Value> && !std::is_same_v<Value, bool>,
                       "Register values must have a non-bool integer type");
@@ -1034,7 +1039,7 @@ private:
     }
 
     template <typename Word, bool BigEndian>
-    result_t<Word> readRegisterValue(int reg)
+    result_t<Word> readRegisterValue(uint32_t reg)
     {
         uint8_t bytes[sizeof(Word)]{};
         const auto read = readRegister(reg, data::DataSpan{bytes, sizeof(bytes)});
@@ -1059,11 +1064,14 @@ protected:
     result_t<bus::TransferTotals> startTransfer(const TransferDesc& desc, data::Source* src, size_t tx_len,
                                                 data::Sink* dst, size_t rx_len);
 
-    lhal::v2::result_t<TransferDesc> makeLiteralRegisterDesc(int reg) const
+    lhal::v2::result_t<TransferDesc> makeLiteralRegisterDesc(uint32_t reg) const
     {
-        if (reg < 0) {
-            return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
-        }
+        // `reg` is a fixed-width unsigned type so that 0x8000..0xFFFF stays
+        // positive where `int` is 16 bits wide. A negative `int` argument
+        // converts to a value above 0xFFFF (the conversion targets 32 bits
+        // whatever the width of `int`) and fails the range checks below. A
+        // negative value of a type wider than 32 bits is not covered: its
+        // conversion keeps only the low 32 bits.
         const uint8_t width = _context.config.register_address_bytes == 0 ? 1 : _context.config.register_address_bytes;
         if (width == 1) {
             if (reg > 0xFF) {
@@ -1673,7 +1681,7 @@ public:
     using bus::BusViewCore<BusTraits>::backendKind;
 
     /*! @brief Acquire a registry-owned I2C slave bus handle. */
-    result_t<SlaveBusHandle> acquireSlave(const SlaveBusConfig& cfg);
+    [[nodiscard]] result_t<SlaveBusHandle> acquireSlave(const SlaveBusConfig& cfg);
 
     /*! @brief Close a slave bus acquired via acquireSlave(). */
     [[nodiscard]] result_t<void> close(SlaveBusHandle handle);
@@ -1687,6 +1695,9 @@ public:
     /*! @brief Return the backend category for a slave bus handle. */
     [[nodiscard]] result_t<types::BackendKind> backendKind(SlaveBusHandle handle) const;
 };
+
+/*! @brief Non-owning I2C bus group (same alias as the other bus kinds). */
+using BusGroup = bus::BusGroup<IBus>;
 
 }  // namespace lhal::v2::i2c
 

@@ -857,6 +857,35 @@ TEST(MemoryAllocator, ConcurrentTempAllocationsNeverOverlapAndAllFinish)
     EXPECT_EQ(alloc.usedBlocks(), 0u);
 }
 
+TEST(AllocatorTest, PersistentDmaBypassesTempPoolAndPassesUsageToFallback)
+{
+    static usage_t last_usage = usage_t::Temp;
+    static size_t calls       = 0u;
+    last_usage                = usage_t::Temp;
+    calls                     = 0u;
+
+    FallbackOps ops{
+        [](size_t size, usage_t usage) -> void* {
+            last_usage = usage;
+            ++calls;
+            return std::malloc(size);
+        },
+        [](void* p) { std::free(p); },
+    };
+    Allocator alloc{ops};
+
+    // Even when size fits inside the shared temp pool, PersistentDma must bypass it.
+    void* p = alloc.allocate(Allocator::tempBlockSize(), usage_t::PersistentDma);
+    ASSERT_NE(p, nullptr);
+    EXPECT_FALSE(alloc.isTempPoolAllocation(p));
+    EXPECT_EQ(alloc.usedBlocks(), 0u);
+    EXPECT_EQ(calls, 1u);
+    EXPECT_EQ(last_usage, usage_t::PersistentDma);
+
+    alloc.deallocate(p);
+    EXPECT_EQ(alloc.usedBlocks(), 0u);
+}
+
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

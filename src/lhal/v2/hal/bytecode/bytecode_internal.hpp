@@ -7,8 +7,8 @@
 #include <type_traits>
 
 // Internal helpers shared strictly between the core bytecode TU
-// (`hal/v2/bytecode/bytecode.inl`) and the remote TUs
-// (`hal/v2/remote/bytecode_remote.inl`, `hal/v2/remote/server.inl`).
+// (`lhal/v2/hal/bytecode/bytecode.inl`) and the remote TUs
+// (`lhal/v2/hal/remote/bytecode_remote.inl`, `lhal/v2/hal/remote/server.inl`).
 // Not part of the public API.
 namespace lhal::v2::bytecode::detail {
 

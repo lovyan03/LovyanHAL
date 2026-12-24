@@ -28,7 +28,10 @@ namespace detail {
 std::string endResultString(error::error_t operation, EndState ending, error::error_t ending_error);
 }
 
-/*! @brief Internal result of completion and termination steps owned by one call.
+/*! @brief Result of the completion and termination steps owned by one call.
+
+    Part of the public API: the slave accessors' `stopListening(bus::Wait)`
+    returns it to the application.
 
     A master's ownership-only close may report NotRun when each transfer already
     terminated its wire transaction. Stopping a future slave's reception reports

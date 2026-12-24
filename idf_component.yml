@@ -1,4 +1,4 @@
-description: Hardware Abstraction Layer v2 (LovyanHAL) with frozen C-ABI (lhal_if/v2).
+description: Hardware Abstraction Layer v2 (LovyanHAL) with fixed C-ABI (lhal_if/v2).
 url: https://github.com/lovyan03/LovyanHAL
 issues: https://github.com/lovyan03/LovyanHAL/issues
 license: MIT

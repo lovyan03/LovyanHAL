@@ -25,6 +25,8 @@
 #include <vector>
 
 namespace lhal::v2::bus {
+// Slot fields are touched the way a registry operation does (ManageGuard:
+// mutex + managing flag), so a gate fast path never races these writes.
 struct GlobalBusRegistryTestAccess {
     static std::unique_ptr<GlobalBusRegistry> makeIsolated(void)
     {
@@ -32,41 +34,41 @@ struct GlobalBusRegistryTestAccess {
     }
     static void seedGeneration(GlobalBusRegistry& registry, size_t slot, uint32_t generation)
     {
-        GlobalBusRegistry::Guard guard{registry._mutex};
+        GlobalBusRegistry::ManageGuard guard{registry};
         registry._slots[slot].generation = generation;
     }
     static uint32_t generation(GlobalBusRegistry& registry, size_t slot)
     {
-        GlobalBusRegistry::Guard guard{registry._mutex};
+        GlobalBusRegistry::ManageGuard guard{registry};
         return registry._slots[slot].generation;
     }
     static uint32_t inflight(GlobalBusRegistry& registry, const BusHandleToken& token)
     {
-        GlobalBusRegistry::Guard guard{registry._mutex};
+        GlobalBusRegistry::ManageGuard guard{registry};
         return registry._slots[token.slot].inflight_count;
     }
     static GlobalBusRegistry::SlotState state(GlobalBusRegistry& registry, size_t slot)
     {
-        GlobalBusRegistry::Guard guard{registry._mutex};
+        GlobalBusRegistry::ManageGuard guard{registry};
         return registry._slots[slot].state;
     }
     // Uncounted raw access, used only to hold the bus lock through a
     // reference-bound accessor that the registry does not see.
     static IBus* uncountedBus(GlobalBusRegistry& registry, const BusHandleToken& token)
     {
-        GlobalBusRegistry::Guard guard{registry._mutex};
+        GlobalBusRegistry::ManageGuard guard{registry};
         return registry._slots[token.slot].bus.get();
     }
     // Drops gate entries deliberately left counted by a failed unlock, once
     // the test has released the lock itself.
     static void resetInflight(GlobalBusRegistry& registry, const BusHandleToken& token)
     {
-        GlobalBusRegistry::Guard guard{registry._mutex};
+        GlobalBusRegistry::ManageGuard guard{registry};
         registry._slots[token.slot].inflight_count = 0;
     }
     static void setInflight(GlobalBusRegistry& registry, const BusHandleToken& token, uint32_t count)
     {
-        GlobalBusRegistry::Guard guard{registry._mutex};
+        GlobalBusRegistry::ManageGuard guard{registry};
         registry._slots[token.slot].inflight_count = count;
     }
 };

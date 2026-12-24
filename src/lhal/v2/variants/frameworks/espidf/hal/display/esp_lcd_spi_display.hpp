@@ -8,6 +8,10 @@
 // arbitration, embeds FreeRTOS completion sync (with `portYIELD_FROM_ISR()`),
 // and falls back transparently to `PortableSpiDisplay` for software/remote SPI
 // buses or custom command tables.
+// Note: Access-batching scope support (`hasAccessScope()`) depends on the
+// active mode: `Mode::EspLcd` exposes NULL `begin_access`/`end_access` ops
+// (no scope), whereas `Mode::Portable` delegates to `PortableSpiDisplay` and
+// provides a real bus-holding Access scope.
 #ifndef LHAL_V2_VARIANTS_FRAMEWORKS_ESPIDF_HAL_DISPLAY_ESP_LCD_SPI_DISPLAY_HPP_
 #define LHAL_V2_VARIANTS_FRAMEWORKS_ESPIDF_HAL_DISPLAY_ESP_LCD_SPI_DISPLAY_HPP_
 
@@ -25,9 +29,12 @@
 
 #include "esp_lcd_display.hpp"
 
+#include <driver/gpio.h>
+#include <esp_attr.h>
 #include <esp_lcd_io_spi.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_vendor.h>
+#include <esp_memory_utils.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -46,10 +53,12 @@ public:
     EspLcdSpiDisplay(const EspLcdSpiDisplay&)            = delete;
     EspLcdSpiDisplay& operator=(const EspLcdSpiDisplay&) = delete;
 
-    lhal_if_v2_status_t begin(spi::BusHandle bus, const lhal::v2::display::SpiPanelConfig& cfg) noexcept
+    /// Returns 0 (LHAL_IF_V2_OK) on success or a negative status on failure.
+    [[nodiscard]] lhal_if_v2_status_t begin(spi::BusHandle bus, const lhal::v2::display::SpiPanelConfig& cfg) noexcept
     {
         const bool valid_dc = (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc >= 0) || (cfg.dc_mode == spi::DcMode::Bit);
-        if (!bus.valid() || !valid_dc || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u) {
+        if (!bus.valid() || !valid_dc || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u ||
+            !lhal::v2::display::detail::validPanelBounds(cfg)) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         // Unset GPIO group / allocator come from the bus's resource domain
@@ -103,23 +112,27 @@ public:
         // gets no reset pin and resets the panel with SWRESET instead.
         gpio::GPIOGroup* gg = resources.gpio;
         if (cfg.pin_rst >= 0 && gg != nullptr) {
-            auto pin = gg->tryGetPin(cfg.pin_rst);
-            if (pin.has_value() && pin->setMode(types::gpio_mode_t::Output).has_value()) {
-                (void)pin->write(false);
-                lhal::v2::runtime::delayMs(10u);
-                (void)pin->write(true);
-                lhal::v2::runtime::delayMs(120u);
+            auto pin = lhal::v2::display::detail::panelOutput(*gg, cfg.pin_rst);
+            if (!pin.has_value()) {
+                end();
+                return static_cast<lhal_if_v2_status_t>(pin.error());
             }
+            (void)pin->write(false);
+            lhal::v2::runtime::delayMs(10u);
+            (void)pin->write(true);
+            lhal::v2::runtime::delayMs(120u);
         }
         _bl_active_high = cfg.bl_active_high;
         _has_bl         = false;
         if (cfg.pin_bl >= 0 && gg != nullptr) {
-            auto pin = gg->tryGetPin(cfg.pin_bl);
-            if (pin.has_value() && pin->setMode(types::gpio_mode_t::Output).has_value()) {
-                _bl_pin = *pin;
-                _has_bl = true;
-                (void)_bl_pin.write(_bl_active_high);
+            auto pin = lhal::v2::display::detail::panelOutput(*gg, cfg.pin_bl);
+            if (!pin.has_value()) {
+                end();
+                return static_cast<lhal_if_v2_status_t>(pin.error());
             }
+            _bl_pin = *pin;
+            _has_bl = true;
+            (void)_bl_pin.write(_bl_active_high);
         }
 
         _done_sem = xSemaphoreCreateBinary();
@@ -138,7 +151,17 @@ public:
         io_cfg.user_ctx            = this;
         io_cfg.lcd_cmd_bits        = 8;
         io_cfg.lcd_param_bits      = 8;
+        // Before the call: a failed one may already have turned D/C off.
+        _pin_cs = cfg.pin_cs;
+        _pin_dc = cfg.pin_dc;
         if (esp_lcd_new_panel_io_spi(static_cast<esp_lcd_spi_bus_handle_t>(host), &io_cfg, &_io_handle) != ESP_OK) {
+            end();
+            return LHAL_IF_V2_IO_ERROR;
+        }
+        // A panel IO whose transfers the bus has to split could fail with part of
+        // a face queued and no completion to wait for: keep a face to one transfer.
+        size_t max_transfer = 0u;
+        if (spi_bus_get_max_transaction_len(host, &max_transfer) != ESP_OK || max_transfer < kStackFaceBytes) {
             end();
             return LHAL_IF_V2_IO_ERROR;
         }
@@ -146,7 +169,8 @@ public:
         esp_lcd_panel_dev_config_t panel_cfg{};
         panel_cfg.reset_gpio_num = static_cast<decltype(panel_cfg.reset_gpio_num)>(-1);
         panel_cfg.rgb_ele_order  = cfg.bgr_order ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB;
-        panel_cfg.bits_per_pixel = cfg.native_format->bits_per_pixel;
+        // The SDK driver calls a 3-byte pixel 18 bpp (RGB666, low bits ignored) and rejects 24.
+        panel_cfg.bits_per_pixel = (cfg.native_format->bits_per_pixel == 24u) ? 18u : 16u;
         if (esp_lcd_new_panel_st7789(_io_handle, &panel_cfg, &_panel_handle) != ESP_OK) {
             end();
             return LHAL_IF_V2_IO_ERROR;
@@ -165,12 +189,22 @@ public:
         EspLcdDisplayConfig ecfg{_panel_handle, cfg.width, cfg.height, cfg.native_format};
         ecfg.allocator            = resources.allocator;
         ecfg.temp_alloc_max_bytes = cfg.temp_alloc_max_bytes;
+        ecfg.allow_transform      = lhal::v2::display::detail::supportsPanelTransform(cfg);
         ecfg.wait_done_cb         = &EspLcdSpiDisplay::waitDone;
         ecfg.set_brightness_cb    = _has_bl ? &EspLcdSpiDisplay::setBrightness : nullptr;
+        ecfg.write_from_cb        = &EspLcdSpiDisplay::writeFrom;
+        ecfg.fill_from_cb         = &EspLcdSpiDisplay::fillFrom;
         ecfg.user_ctx             = this;
+        _allocator                = resources.allocator;
+        _max_face_bytes           = (cfg.temp_alloc_max_bytes < max_transfer) ? cfg.temp_alloc_max_bytes : max_transfer;
+        _offset_x                 = cfg.offset_x;
+        _offset_y                 = cfg.offset_y;
+        _pixel_bytes              = cfg.native_format->bytes_per_pixel;
 
         const lhal_if_v2_status_t st = _esp_disp.begin(ecfg);
         if (st != LHAL_IF_V2_OK) {
+            // The outer end() only drains the display once its mode is active.
+            _esp_disp.end();
             end();
             return st;
         }
@@ -195,6 +229,13 @@ public:
             (void)esp_lcd_panel_io_del(_io_handle);
             _io_handle = nullptr;
         }
+        // esp_lcd turned the D/C output off and reset the CS pin. The lhal bus
+        // configures a pin only once, so without this every later Access on it
+        // would succeed while the panel sees no D/C.
+        driveIdle(_pin_cs);
+        driveIdle(_pin_dc);
+        _pin_cs = -1;
+        _pin_dc = -1;
         if (_done_sem != nullptr) {
             vSemaphoreDelete(_done_sem);
             _done_sem = nullptr;
@@ -206,7 +247,8 @@ public:
         if (_has_bl) {
             (void)_bl_pin.write(!_bl_active_high);
         }
-        _has_bl = false;
+        _has_bl    = false;
+        _allocator = nullptr;
         _resources_lifetime.reset();
     }
 
@@ -223,6 +265,171 @@ public:
 
 private:
     enum class Mode : uint8_t { None, EspLcd, Portable };
+
+    static constexpr size_t kStackFaceBytes = 256u;
+
+    static void driveIdle(types::gpio_number_t pin) noexcept
+    {
+        if (pin < 0 || pin >= 64) {
+            return;
+        }
+        (void)::gpio_set_level(static_cast<::gpio_num_t>(pin), 1);
+        ::gpio_config_t io_conf = {};
+        io_conf.pin_bit_mask    = 1ULL << static_cast<unsigned>(pin);
+        io_conf.mode            = GPIO_MODE_INPUT_OUTPUT;
+        io_conf.pull_up_en      = GPIO_PULLUP_DISABLE;
+        io_conf.pull_down_en    = GPIO_PULLDOWN_DISABLE;
+        io_conf.intr_type       = GPIO_INTR_DISABLE;
+        (void)::gpio_config(&io_conf);
+    }
+
+    /// Two staging faces: the reader fills one while DMA sends the other. One
+    /// is enough to work, and without any the stack serves, waiting each time.
+    struct Faces {
+        Faces(memory::Allocator* allocator, size_t total, size_t max_bytes, size_t pixel_bytes) noexcept
+            : _allocator{allocator}
+        {
+            bytes = (total < max_bytes) ? total : max_bytes - max_bytes % (64u * pixel_bytes);
+            if (allocator != nullptr && bytes != 0u) {
+                data[0] = static_cast<uint8_t*>(allocator->allocate(bytes, memory::usage_t::Temp));
+                if (data[0] != nullptr && total > bytes) {
+                    data[1] = static_cast<uint8_t*>(allocator->allocate(bytes, memory::usage_t::Temp));
+                }
+            }
+            if (data[0] == nullptr) {
+                bytes = sizeof(_stack) - sizeof(_stack) % pixel_bytes;
+            }
+        }
+        ~Faces()
+        {
+            for (uint8_t* p : data) {
+                if (p != nullptr) {
+                    _allocator->deallocate(p);
+                }
+            }
+        }
+        Faces(const Faces&)            = delete;
+        Faces& operator=(const Faces&) = delete;
+
+        uint8_t* first() noexcept
+        {
+            return (data[0] == nullptr) ? _stack : data[0];
+        }
+
+        size_t bytes     = 0u;
+        uint8_t* data[2] = {nullptr, nullptr};
+
+    private:
+        memory::Allocator* _allocator;
+        alignas(4) uint8_t _stack[kStackFaceBytes];
+    };
+
+    /// Whether the SDK surely sends a face in place. It copies one that DMA
+    /// cannot read, or whose address or length misses the alignment it wants:
+    /// the cache line or that of the DMA channel, depending on the chip and
+    /// the SDK version. Neither exceeds 64 bytes, which `Temp` provides, as
+    /// long as the bus keeps the default DMA burst size.
+    static bool sentInPlace(const uint8_t* face, size_t n) noexcept
+    {
+        return ::esp_ptr_dma_capable(face) && ((reinterpret_cast<uintptr_t>(face) | n) & 63u) == 0u;
+    }
+
+    static lhal_if_v2_status_t writeFrom(void* user_ctx, const lhal_if_v2_image_rect_t* rect,
+                                         const lhal_if_v2_display_pixel_reader_t* reader, size_t total) noexcept
+    {
+        auto* self = static_cast<EspLcdSpiDisplay*>(user_ctx);
+        Faces faces{self->_allocator, total, self->_max_face_bytes, self->_pixel_bytes};
+        return self->sendWindow(*rect, total, faces.first(), faces.data[1], faces.bytes, reader);
+    }
+
+    static lhal_if_v2_status_t fillFrom(void* user_ctx, const lhal_if_v2_image_rect_t* rect, const uint8_t* pattern,
+                                        size_t pattern_bytes, size_t total) noexcept
+    {
+        auto* self         = static_cast<EspLcdSpiDisplay*>(user_ctx);
+        const size_t limit = (self->_max_face_bytes > kStackFaceBytes) ? self->_max_face_bytes : kStackFaceBytes;
+        size_t bytes       = (pattern_bytes < limit) ? pattern_bytes : limit;
+        if (bytes < total) {
+            // Whole pixels, and whole 64-byte lines where that leaves anything.
+            const size_t line = size_t{64} * self->_pixel_bytes;
+            bytes -= bytes % ((bytes >= line) ? line : self->_pixel_bytes);
+        }
+        // Without a reader the face is only sent, never written.
+        return self->sendWindow(*rect, total, const_cast<uint8_t*>(pattern), nullptr, bytes, nullptr);
+    }
+
+    /// One window for the whole rectangle, sent in faces of `bytes`. `face1`
+    /// is NULL when there is one face only. Without a `reader`, `face0` is
+    /// ready and goes out again and again. The first face goes out with RAMWR
+    /// and the others with no command (-1): the panel goes on writing where it
+    /// stopped although CS rises in between. RAMWRC (0x3C) is not an option,
+    /// as the ILI9342C ignores it.
+    lhal_if_v2_status_t sendWindow(const lhal_if_v2_image_rect_t& rect, size_t total, uint8_t* face0, uint8_t* face1,
+                                   size_t bytes, const lhal_if_v2_display_pixel_reader_t* reader) noexcept
+    {
+        const uint32_t x0      = static_cast<uint32_t>(rect.x) + _offset_x;
+        const uint32_t y0      = static_cast<uint32_t>(rect.y) + _offset_y;
+        const uint8_t caset[4] = {static_cast<uint8_t>(x0 >> 8), static_cast<uint8_t>(x0),
+                                  static_cast<uint8_t>((x0 + rect.w - 1u) >> 8),
+                                  static_cast<uint8_t>(x0 + rect.w - 1u)};
+        const uint8_t raset[4] = {static_cast<uint8_t>(y0 >> 8), static_cast<uint8_t>(y0),
+                                  static_cast<uint8_t>((y0 + rect.h - 1u) >> 8),
+                                  static_cast<uint8_t>(y0 + rect.h - 1u)};
+        esp_err_t err          = esp_lcd_panel_io_tx_param(_io_handle, 0x2A, caset, sizeof(caset));
+        if (err == ESP_OK) {
+            err = esp_lcd_panel_io_tx_param(_io_handle, 0x2B, raset, sizeof(raset));
+        }
+        if (err != ESP_OK) {
+            return LHAL_IF_V2_IO_ERROR;
+        }
+
+        bool sending      = false;
+        bool copied       = false;
+        const auto settle = [&](bool collect) noexcept -> lhal_if_v2_status_t {
+            if (!sending) {
+                return LHAL_IF_V2_OK;
+            }
+            sending                      = false;
+            const lhal_if_v2_status_t st = waitDone(this, UINT32_MAX);
+            if (st != LHAL_IF_V2_OK || !copied || !collect) {
+                return st;  // the SDK collects the result, and frees any copy, with a later call
+            }
+            // Sends nothing, only collects the finished transfer. Until then the
+            // SDK keeps its copy of the face, and tx_color(-1) alone would pile
+            // those up to the queue depth. The bus idles meanwhile, so a face
+            // sent in place skips this.
+            return (esp_lcd_panel_io_tx_param(_io_handle, -1, nullptr, 0u) == ESP_OK)
+                       ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK)
+                       : static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_IO_ERROR);
+        };
+        size_t index = 0u;
+        for (size_t done = 0u; done < total; ++index) {
+            const size_t n      = (total - done < bytes) ? total - done : bytes;
+            uint8_t* const face = (face1 != nullptr && (index & 1u) != 0u) ? face1 : face0;
+            lhal_if_v2_status_t st =
+                (face1 != nullptr) ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK) : settle(true);
+            if (st != LHAL_IF_V2_OK) {
+                return st;
+            }
+            const lhal_if_v2_status_t got = (reader != nullptr) ? reader->read(reader->ctx, face, n)
+                                                                : static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK);
+            st                            = settle(true);  // also after a failed read: DMA still uses the other face
+            if (got != LHAL_IF_V2_OK) {
+                return (got < 0) ? got : static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_IO_ERROR);
+            }
+            if (st != LHAL_IF_V2_OK) {
+                return st;
+            }
+            if (esp_lcd_panel_io_tx_color(_io_handle, (done == 0u) ? 0x2C : -1, face, n) != ESP_OK) {
+                return LHAL_IF_V2_IO_ERROR;
+            }
+            sending = true;
+            copied  = !sentInPlace(face, n);
+            done += n;
+        }
+        // At most one copy stays with the SDK until the next call, as after
+        // esp_lcd_panel_draw_bitmap(). Collecting it costs a bus round trip.
+        return settle(false);
+    }
 
     static bool IRAM_ATTR onColorTransDone(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*, void* user_ctx)
     {
@@ -269,7 +476,14 @@ private:
     bool _has_bl         = false;
     bool _bl_active_high = true;
     bus::BusHandleToken _wire_token{};
-    bool _wire_retained = false;
+    bool _wire_retained           = false;
+    memory::Allocator* _allocator = nullptr;
+    size_t _max_face_bytes        = 0u;
+    uint16_t _offset_x            = 0u;
+    uint16_t _offset_y            = 0u;
+    uint8_t _pixel_bytes          = 0u;
+    types::gpio_number_t _pin_cs  = -1;
+    types::gpio_number_t _pin_dc  = -1;
     std::shared_ptr<void> _resources_lifetime;  // the bus domain's resources, while held
 };
 

@@ -399,6 +399,22 @@ TEST(StreamingDrainPolicy, SourceAdvanceErrorAfterProgressKeepsTheSentPrefixVisi
     EXPECT_EQ(tx.partialWriteAccepted(), 2u);
 }
 
+TEST(StreamingDrainPolicy, RefusedCompositeWriteClearsThePreviousAcceptedCount)
+{
+    ScriptedStreamBus bus;
+    v2::uart::Accessor uart{bus, accessConfig()};
+    const uint8_t payload[] = {1, 2, 3, 4};
+    ChunkedSource source{payload, sizeof(payload), 2};
+    source.fail_advance_after = 1;
+    ASSERT_FALSE(uart.write(source, sizeof(payload)).has_value());
+    ASSERT_EQ(uart.tx().partialWriteAccepted(), 2u);
+
+    auto refused = uart.write(v2::data::ConstDataSpan{nullptr, 4});
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(uart.tx().partialWriteAccepted(), 0u);
+}
+
 TEST(StreamingDrainPolicy, ReadTransportErrorPropagatesEvenAfterProgress)
 {
     ScriptedStreamBus bus;

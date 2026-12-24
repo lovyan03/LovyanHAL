@@ -41,7 +41,19 @@ namespace lhal::v2::data {
     means "nothing arrived in time"; it does NOT distinguish a timeout
     from a peer hang-up.
   - `readableBytes()` returns the number of bytes that can be read
-    without blocking.
+    without blocking. The count may be a lower bound, but it must not
+    be zero while bytes have arrived: consumers (`StreamSource::peek`
+    and `readyBytes`, and the frame pump above them) size their reads
+    and decide whether to keep pumping from it: `peek` and
+    `readyBytes` treat an error the same as zero, so throttling
+    happens either way when arrived bytes are hidden, while the
+    non-blocking skip (`StreamSource::advance` draining through
+    `drainSkip`) returns the error as-is. A reader with no means of counting
+    without waiting reads without waiting instead, holds what it
+    got, and counts that (as `Bus_espidf_usb_jtag` and the
+    RemoteServer example's JTAG reader do). The remote backends
+    (UART, I2S, PDM) do not meet this contract yet: they cannot know
+    how much the remote device has received.
  */
 struct StreamReader {
     virtual ~StreamReader() = default;
@@ -111,7 +123,9 @@ struct StreamWriter {
   Blocking policy:
   - request not yet satisfied (`max_len` > buffered): one blocking
     `read` for the missing bytes, bounded by the reader's own timeout
-    policy (UART: first-byte / inter-byte timeouts). After the timeout
+    policy (UART: first-byte / inter-byte timeouts). Bytes that have
+    already arrived beyond them are taken along up to the scratch
+    capacity, but are never waited for. After the timeout
     the caller gets what did arrive - a short peek - and a still-empty
     buffer reports a successful zero-length span. That is a recoverable
     no-progress state, not end-of-stream.
@@ -166,6 +180,7 @@ public:
     void discardBuffered(void);
 
 private:
+    size_t readyBytes(size_t max_len) override;
     // Consume the skip reservation. `blocking` selects one reader-paced
     // blocking read per missing chunk (peek path) vs. draining only what
     // is already readable (advance path). The scratch buffer doubles as

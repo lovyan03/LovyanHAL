@@ -6,7 +6,7 @@ Examples are organized into three directories by scope:
 - **[`Advanced/`](Advanced/)** — multi-pattern and advanced API sketches (`ScopedAccess`, backend selection, bus registry, framed SPI, UART echo, dynamic `BytecodeEncoder` scripts).
 - **[`Remote/`](Remote/)** — PC host clients (`RemoteClient`, `RemoteI2S`), device-side firmware (`RemoteServer`, `RemoteServerTCP`), and protocol test harness (`RemoteTest`).
 
-For API contracts, start at the [specification map](../../spec/README.md).
+For API contracts, start at the [specification map](https://github.com/m5stack/M5HAL/blob/v2/spec/README.md) (written for M5HAL, which ships this same core).
 
 ## HowToUse (minimal starters)
 
@@ -16,9 +16,9 @@ For API contracts, start at the [specification map](../../spec/README.md).
 | [I2C](HowToUse/I2C/) | I2C device; ESP32 SDA=21, SCL=22 or ESP32-S3 SDA=8, SCL=9 | Scans the bus and reads register `0x00` from the first responder |
 | [SPI](HowToUse/SPI/) | ESP32 SCLK=18, MOSI=23, MISO=19, D/C=27, CS=14; ESP32-S3 12/11/13/9/10 | Sends a plain write and a command+data transfer |
 | [UART](HowToUse/UART/) | ESP32; jumper TX=17 to RX=16 | Writes a line and reads loopback bytes |
-| [I2SAudio](HowToUse/I2SAudio/) | M5Stack Core2 V1.1 / CoreS3 speaker | Plays a 440 Hz sine wave |
+| [I2SAudio](HowToUse/I2SAudio/) | M5Stack Core2 V1.1 / CoreS3 speaker (no sound confirmed on CoreS3 yet) | Plays a 440 Hz sine wave |
 | [Bytecode](HowToUse/Bytecode/) | ESP32 / ESP32-S3 (no external wiring) | Runs a `constexpr` ROM script (`cx::makeScript`) with `BytecodeRunner::run()` |
-| [Display](HowToUse/Display/) | ESP32 SPI LCD (SCLK=18, MOSI=23, MISO=19, CS=14, D/C=27, RST=33, BL=32) | Wraps `esp_lcd` with `EspLcdDisplay` and draws via `DisplayHandle` |
+| [Display](HowToUse/Display/) | ESP32 SPI LCD (SCLK=18, MOSI=23, MISO=19, CS=14, D/C=27, RST=33, BL=32) | Sets up `SpiDisplay` on a shared SPI bus (`esp_lcd` when its headers are available, portable SPI otherwise) and draws via `DisplayHandle` |
 
 ## Advanced (multi-pattern & advanced APIs)
 

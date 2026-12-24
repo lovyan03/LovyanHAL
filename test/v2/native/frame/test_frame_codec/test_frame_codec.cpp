@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Native gtest for the frame codec (hal/v2/frame/frame.hpp).
+// Native gtest for the frame codec (lhal/v2/hal/frame/frame.hpp).
 //
 // Wire format:
 //   checked frame: [LEN:1][KIND:1][CHECK8:1][B3:1][payload:0..252]

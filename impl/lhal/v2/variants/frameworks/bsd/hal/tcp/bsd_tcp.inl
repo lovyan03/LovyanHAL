@@ -61,6 +61,39 @@ inline void sleepPollTick()
 
 }  // namespace
 
+// Only these FIONREAD failures prove the query itself is unsupported;
+// anything else (EINTR, ...) is transient and must not latch the
+// peek fallback for the rest of the connection.
+bool fionreadUnsupported(int err)
+{
+#if defined(ENOSYS)
+    if (err == ENOSYS) {
+        return true;
+    }
+#endif
+#if defined(EINVAL)
+    if (err == EINVAL) {
+        return true;
+    }
+#endif
+#if defined(ENOTTY)
+    if (err == ENOTTY) {
+        return true;
+    }
+#endif
+#if defined(EOPNOTSUPP)
+    if (err == EOPNOTSUPP) {
+        return true;
+    }
+#endif
+#if defined(ENOTSUP) && (!defined(EOPNOTSUPP) || ENOTSUP != EOPNOTSUPP)
+    if (err == ENOTSUP) {
+        return true;
+    }
+#endif
+    return false;
+}
+
 int waitFd(int fd, bool for_write, uint32_t timeout_ms)
 {
     const uint64_t deadline = monotonicMs() + timeout_ms;
@@ -242,14 +275,23 @@ void BsdTcpStream::close()
     if (_owns_fd && _fd >= 0) {
         ::close(_fd);
     }
-    _fd      = -1;
-    _owns_fd = false;
+    _fd                 = -1;
+    _owns_fd            = false;
+    _fionread_broken    = false;
+    _latched_read_error = error_t::OK;
 }
 
 ::lhal::v2::result_t<size_t> BsdTcpStream::read(data::DataSpan dst)
 {
     if (_fd < 0) {
         return lhal::v2::make_unexpected(error_t::CLOSED);
+    }
+    if (_latched_read_error != error_t::OK) {
+        // The fallback peek already saw the close/error and may have
+        // consumed it (see readableBytes); report what it recorded.
+        const auto latched = _latched_read_error;
+        close();
+        return lhal::v2::make_unexpected(latched);
     }
     if (dst.data == nullptr || dst.size == 0) {
         return static_cast<size_t>(0);
@@ -287,11 +329,71 @@ void BsdTcpStream::close()
     if (_fd < 0) {
         return lhal::v2::make_unexpected(error_t::CLOSED);
     }
-    int avail = 0;
-    if (::ioctl(_fd, FIONREAD, &avail) != 0 || avail < 0) {
+    if (_latched_read_error != error_t::OK) {
+        // Report the record but keep it, and keep the fd: consumers
+        // call readableBytes() more than once before read() (readyBytes
+        // then peek), and closing here would clear the record so the
+        // later calls and read() would see only a closed fd and turn
+        // e.g. an IO_ERROR into CLOSED. read() is the one place that
+        // reports the record and closes.
+        return lhal::v2::make_unexpected(_latched_read_error);
+    }
+    bool use_peek = _fionread_broken;
+    if (!use_peek) {
+        for (;;) {
+            int avail = 0;
+            if (::ioctl(_fd, FIONREAD, &avail) == 0) {
+                if (avail >= 0) {
+                    return static_cast<size_t>(avail);
+                }
+                _fionread_broken = true;  // a negative count is no answer either
+                break;
+            }
+            const int err = errno;
+            if (err == EINTR) {
+                continue;
+            }
+            // Latch the fallback only when the query itself is
+            // unsupported; a transient failure falls back for this
+            // call alone and FIONREAD is asked again next time.
+            if (fionreadUnsupported(err)) {
+                _fionread_broken = true;
+            }
+            break;
+        }
+        use_peek = true;
+    }
+    // FIONREAD is unavailable (lwIP without CONFIG_LWIP_SO_RCVBUF
+    // fails the ioctl): count what a non-consuming peek can see.
+    // Where cost matters, CONFIG_LWIP_SO_RCVBUF=y keeps you on the
+    // FIONREAD path. The probe size caps the count, so it is a lower
+    // bound, which the readableBytes() contract allows.
+    // The peek is not always observationally free: on lwIP it can
+    // consume the FIN, and on POSIX it can clear a pending error, so
+    // what it sees is recorded in _latched_read_error instead of
+    // being dropped. That keeps the CLOSED/IO_ERROR split the same
+    // as on the FIONREAD path, where read() meets the close or the
+    // error itself; this call still answers zero and does not close.
+    uint8_t probe[kPeekProbeSize];
+    for (;;) {
+        const ssize_t n = ::recv(_fd, probe, sizeof(probe), MSG_PEEK | MSG_DONTWAIT);
+        if (n > 0) {
+            return static_cast<size_t>(n);
+        }
+        if (n == 0) {
+            _latched_read_error = error_t::CLOSED;  // orderly peer shutdown
+            return static_cast<size_t>(0);
+        }
+        const int err = errno;
+        if (err == EINTR) {
+            continue;
+        }
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            return static_cast<size_t>(0);  // nothing arrived yet
+        }
+        _latched_read_error = error_t::IO_ERROR;
         return static_cast<size_t>(0);
     }
-    return static_cast<size_t>(avail);
 }
 
 ::lhal::v2::result_t<size_t> BsdTcpStream::write(data::ConstDataSpan src)

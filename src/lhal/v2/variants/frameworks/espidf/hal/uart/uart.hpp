@@ -104,10 +104,13 @@ private:
                                uint32_t timeout_ms);
     // Actual ESP-IDF apply; assumes `_state_mutex` is already held.
     result_t<void> applyConfigLocked(const uart::AccessConfig& cfg);
+    // Whether a full TX buffer is certain to be sent within `timeout_ms`.
+    bool _txBufferDrainsWithin(uint32_t timeout_ms) const;
 
     ::uart_port_t _port             = UART_NUM_0;
     bool _installed                 = false;
     bool _configured                = false;
+    bool _cts_suspended             = false;
     uart::AccessConfig _applied_cfg = makeUnconfiguredAccessConfig<uart::AccessConfig>();
     // Leaf mutex (see uart::IBus class comment) guarding
     // _installed/_configured/_applied_cfg against concurrent TX/RX access.

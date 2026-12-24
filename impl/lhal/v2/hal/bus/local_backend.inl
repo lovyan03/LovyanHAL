@@ -82,7 +82,7 @@ result_t<void> LocalBackend::ensureKindRegistered(types::bus_kind_t kind, KindRe
         if (result.has_value()) {
             // Latch only a successful run: a failed registrar (OOM) leaves
             // the slot unlatched so a later use can retry once memory is
-            // available, instead of freezing the kind as NOT_IMPLEMENTED.
+            // available, instead of pinning the kind to NOT_IMPLEMENTED.
             slot.registration_attempted.store(true, std::memory_order_release);
         }
     }
@@ -234,6 +234,11 @@ result_t<int8_t> LocalBackend::claimController(types::bus_kind_t kind, const typ
     auto* core = slot.adapter->allocationCore();
     if (!core) {
         return lhal::v2::make_unexpected(error::error_t::NOT_IMPLEMENTED);
+    }
+    // As in commitBuses: id 0 is the one direct registry users share, and a
+    // claim reads the live buses of its domain too.
+    if (ownerDomainId() == 0) {
+        return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
     return core->claimController(intent);
 }

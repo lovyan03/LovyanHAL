@@ -13,10 +13,22 @@ namespace lhal::v2::remote {
 
 result_t<void> RemoteServerHandler::resetConnection()
 {
+    // The connection is gone: nobody is left to read a held request's reply.
+    clearPendingIncoming();
+    return resetSession();
+}
+
+result_t<void> RemoteServerHandler::resetSession()
+{
     if (_workers != nullptr && _workers->running()) {
         _epoch = _workers->advanceEpoch();
+    } else {
+        ++_epoch;
     }
     clearActiveSeqs();
+    // Requests still held belong to the session this reset opens; keep
+    // vouching for them in Pong.
+    registerPendingIncomingSeqs();
     if (server != nullptr) {
         const bool need_lock = _workers != nullptr && _workers->running();
         if (need_lock) {
@@ -50,11 +62,14 @@ RemoteServerHandler::handleHello(uint8_t seq, data::MuxFrameEncoder& enc)
     LHAL_DIAG("hello reset gpio=%d pool=%d", gpio != nullptr, pool != nullptr);
     if (!workerWorkOutstanding()) {
         _pending_reset_after_epoch = false;
-        (void)resetConnection();
+        (void)resetSession();
     } else {
         // Defer pool->releaseAll() until queued and active work from the old
         // epoch returns so we never free a bus before it observes cancellation.
         _pending_reset_after_epoch = true;
+        // Keep blocking active old-session streams for any held new-session TX
+        // request until the deferred reset actually destroys them.
+        syncHeldStreamMask();
     }
     clearGpioSubscriptions();
     clearGpioMonitorMasks();
@@ -107,8 +122,7 @@ RemoteServerHandler::handleHello(uint8_t seq, data::MuxFrameEncoder& enc)
     if (server != nullptr) {
         hello_body[hello_len++] = kHelloExtensionWaitAndOutcome;
         hello_body[hello_len++] = 4;
-        detail::bus_capabilities_wire::putU32LE(hello_body + hello_len,
-                                                bus::detail::waitMilliseconds(server->accessWaitLimit()));
+        ::lhal::v2::bus::wire::putU32(hello_body + hello_len, bus::detail::waitMilliseconds(server->accessWaitLimit()));
         hello_len += 4;
         flags |= kHelloFlagWaitAndOutcome;
     }
@@ -172,6 +186,8 @@ result_t<void> RemoteServerHandler::handler(void* ctx, frame::Kind kind, uint8_t
         return writeError(enc, seq, error::error_t::INVALID_STATE);
     }
 
+    // A bus callback can pump the wire before the script writes its reply.
+    const auto reserved = h->_running_request ? 1u : 0u;
     switch (kind) {
         case frame::Kind::Control:
             // Reset is fire-and-forget per spec/design/remote.md §Control:
@@ -181,7 +197,8 @@ result_t<void> RemoteServerHandler::handler(void* ctx, frame::Kind kind, uint8_t
             // Response and simply not restarting is within contract (already
             // the case for posix hosts, which have never called esp_restart
             // here either; RP2040/SAMD51 now share that same behavior).
-            if (!enc.writeFrame(frame::Kind::Response, seq, {}).has_value()) {
+            if (enc.output().blockCount() + reserved < data::BlockSource::kMaxBlocks &&
+                !enc.writeFrame(frame::Kind::Response, seq, {}).has_value()) {
                 // Fire-and-forget (see above): the host never reads this
                 // Response, so a saturated encoder only costs a breadcrumb.
                 LHAL_DIAG("control response dropped, encoder full seq=%u", static_cast<unsigned>(seq));
@@ -197,6 +214,9 @@ result_t<void> RemoteServerHandler::handler(void* ctx, frame::Kind kind, uint8_t
             return {};
 
         case frame::Kind::Ping: {
+            // A later Ping can refresh liveness. A full queue must not
+            // turn transient backpressure into a connection failure.
+            if (enc.output().blockCount() + reserved >= data::BlockSource::kMaxBlocks) return {};
             uint8_t active_seqs[128];
             const size_t n = h->encodeActiveSeqs(active_seqs, sizeof(active_seqs));
             if (auto queued = enc.writeFrame(frame::Kind::Pong, seq, {active_seqs, n}); !queued.has_value()) {
@@ -207,159 +227,474 @@ result_t<void> RemoteServerHandler::handler(void* ctx, frame::Kind kind, uint8_t
         }
 
         case frame::Kind::HelloReq:
+            // The old session ends here even when the reply has to wait:
+            // nothing queued for it may still run or be answered.
             if (h->_workers != nullptr && h->_workers->running()) {
                 h->_epoch = h->_workers->advanceEpoch();
             } else {
                 ++h->_epoch;
             }
             h->clearActiveSeqs();
+            h->clearPendingIncoming();
+            // A Hello that arrives from inside a running script (a wire
+            // service pumped by the bus transfer) also waits: its reset
+            // releases dynamic buses and takes the server lock, and the
+            // script is still using both.
+            if (h->_running_request || enc.output().blockCount() >= data::BlockSource::kMaxBlocks) {
+                return h->pushPendingIncoming(kind, seq, {}, 0, dec);
+            }
             return h->handleHello(seq, enc);
 
         case frame::Kind::Request: {
-            if (h->server == nullptr) {
-                return writeError(enc, seq, error::error_t::INVALID_STATE);
-            }
-            const bool wants_response = (seq & 0x80) == 0;
-            auto rejectRequest        = [&](error::error_t code) -> result_t<void> {
-                if (!wants_response) {
-                    return {};
-                }
-                const auto response = h->server->_scratch.first(frame::kMaxPayload);
-                data::MemorySink sink{response};
-                ResponseEncoder response_encoder;
-                const auto outcome = bus::TransferResult<void>::failure(code, bus::EndState::NotRun);
-                auto encoded       = response_encoder.encode(sink, code, 0, &outcome);
-                if (!encoded.has_value()) {
-                    return lhal::v2::make_unexpected(encoded.error());
-                }
-                return enc.writeFrame(frame::Kind::Response, seq, {response.data, sink.written()});
-            };
-            if (payload.size < 1 || payload.data == nullptr) {
-                return rejectRequest(error::error_t::PROTOCOL_ERROR);
-            }
-            const uint8_t request_flags = payload.data[0];
-            if ((request_flags & static_cast<uint8_t>(~kReqFlagHasWait)) != 0) {
-                return rejectRequest(error::error_t::PROTOCOL_ERROR);
-            }
-            size_t envelope_size = 1;
-            bus::Wait request_wait{h->server->accessWaitLimit()};
-            if ((request_flags & kReqFlagHasWait) != 0) {
-                if (payload.size < 5) {
-                    return rejectRequest(error::error_t::PROTOCOL_ERROR);
-                }
-                uint32_t wait_us =
-                    static_cast<uint32_t>(payload.data[1]) | (static_cast<uint32_t>(payload.data[2]) << 8) |
-                    (static_cast<uint32_t>(payload.data[3]) << 16) | (static_cast<uint32_t>(payload.data[4]) << 24);
-                const uint64_t limit_us = h->server->accessWaitLimit().microseconds();
-                if (wait_us > limit_us) {
-                    wait_us = static_cast<uint32_t>(limit_us);
-                }
-                request_wait  = bus::Wait{bus::WaitFor::us(wait_us)};
-                envelope_size = 5;
-            }
-            const data::ConstDataSpan script{payload.data + envelope_size, payload.size - envelope_size};
+            // Taken on arrival: a held request spends its wait budget
+            // while it waits, like one queued for a worker.
             const uint64_t request_received_us = service::sharedNowUs();
-            // A reset deferred by Hello must land before this session's
-            // first request registers its seq, enqueues worker work, or
-            // creates a bus: resetConnection() releases every dynamic bus
-            // and clears active seqs, so running it later (from poll)
-            // would destroy resources this session already owns.
-            if (auto reset = h->applyPendingReset(); !reset.has_value()) {
-                if (wants_response) {
-                    return writeError(enc, seq, reset.error());
+            if (!h->_running_request && h->_pending_incoming_count == 0) {
+                auto ran = h->runRequest(seq, payload, request_received_us, enc, dec);
+                if (!ran.has_value()) {
+                    return lhal::v2::make_unexpected(ran.error());
                 }
-                return {};
-            }
-            if (wants_response) {
-                h->registerActiveSeq(seq);
-            }
-            if (h->_workers != nullptr && h->_workers->running() && !h->server->shouldRunOnWireThread(script)) {
-                auto queued =
-                    h->_workers->enqueuePayload(h->_epoch, seq, wants_response, script, request_wait.microseconds(),
-                                                request_received_us, h->server->scriptOrderKey(script));
-                if (!queued.has_value()) {
-                    if (wants_response) {
-                        auto err_sent = writeError(enc, seq, queued.error());
-                        // Unregister regardless: the work item was never
-                        // accepted, so keeping seq active would stall host.
-                        h->unregisterActiveSeq(seq);
-                        return err_sent;
-                    }
-                    return {};
-                }
-                return {};
-            }
-            const bool need_server_lock = h->_workers != nullptr && h->_workers->running();
-            if (need_server_lock) {
-                auto locked = h->lockWireExclusive();
-                if (!locked.has_value()) {
-                    if (wants_response) {
-                        h->unregisterActiveSeq(seq);
-                        return writeError(enc, seq, locked.error());
-                    }
+                if (ran.value()) {
                     return {};
                 }
             }
-            struct ServerUnlockGuard {
-                Server* srv;
-                bool active;
-                ~ServerUnlockGuard()
-                {
-                    if (active) srv->unlockExclusive();
-                }
-            } server_unlock{h->server, need_server_lock};
-            h->clearGpioSnapshot();
-            h->server->beginFrameRequest(seq, enc, dec);
-            // The caller provides response storage so the bus runs without
-            // a frame-sized buffer on its task stack.
-            const auto scratch = h->server->_scratch.first(frame::kMaxPayload);
-            data::MemorySink resp_sink{scratch};
-            auto status         = h->server->processScript(script, resp_sink, request_wait, request_received_us);
-            const bool deferred = h->server->responseDeferred();
-            h->server->endFrameRequest();
-
-            if (status.has_value() && (deferred || !wants_response)) {
-                // A deferred terminal Response owns the final encoder slot.
-                // Its snapshot remains best-effort and must not consume that
-                // reservation. Fire-and-forget requests have no such frame.
-                const bool response_slot_available = enc.output().blockCount() + 1 < data::BlockSource::kMaxBlocks;
-                auto snapshot =
-                    (!deferred || response_slot_available) ? h->writeGpioSnapshotEvent(enc) : result_t<void>{};
-                h->clearGpioSnapshot();
-                // Best-effort in this branch too: whether the response
-                // is deferred or was never requested (NORESP), failing
-                // the whole handler for a snapshot write would let the
-                // adapter latch the error and suppress the rest of the
-                // pump batch even though the script itself succeeded.
-                (void)snapshot;
-            } else if (!status.has_value()) {
-                h->clearGpioSnapshot();
-            }
-
-            if (deferred) {
-                return {};
-            }
-            if (!wants_response) {
-                return {};
-            }
-            if (!status.has_value()) {
-                auto err_sent = writeError(enc, seq, status.error());
-                // Unregister even when the error frame could not be
-                // written: this synchronous attempt is the only one, and
-                // keeping the seq active would make every later Pong
-                // vouch for a response that will never arrive.
-                h->unregisterActiveSeq(seq);
-                return err_sent;
-            }
-            auto response = h->writeGpioSnapshotThenResponse(enc, seq, {scratch.data, resp_sink.written()});
-            h->clearGpioSnapshot();
-            h->unregisterActiveSeq(seq);
-            return response;
+            // An earlier request may still own the server or be waiting
+            // for output space. Preserve arrival order (this holds
+            // for worker and no-response requests too).
+            return h->pushPendingIncoming(kind, seq, payload, request_received_us, dec);
         }
 
         default:
             return {};
     }
+}
+
+result_t<bool> RemoteServerHandler::runRequest(uint8_t seq, data::ConstDataSpan payload, uint64_t received_us,
+                                               data::MuxFrameEncoder& enc, data::MuxFrameDecoder& dec)
+{
+    // The last output block is enough: the two reserved control blocks
+    // exist for replies like this one, so a queue held at its Data/Credit
+    // ceiling cannot starve a request.
+    const bool no_reply_block = enc.output().blockCount() >= data::BlockSource::kMaxBlocks;
+    const bool wants_response = (seq & 0x80) == 0;
+    // Each "return false" below comes before anything runs: a script that
+    // is not idempotent must never execute and then lose its reply. It also
+    // comes before this call touches the active seqs, so the caller can
+    // hold the request, or refuse it, without undoing anything here.
+    if (server == nullptr) {
+        if (!wants_response) {
+            return true;
+        }
+        if (no_reply_block) {
+            return false;
+        }
+        // A request that was held is registered; this reply retires it.
+        unregisterActiveSeq(seq);
+        if (auto sent = writeError(enc, seq, error::error_t::INVALID_STATE); !sent.has_value()) {
+            return lhal::v2::make_unexpected(sent.error());
+        }
+        return true;
+    }
+    auto rejectRequest = [&](error::error_t code) -> result_t<bool> {
+        if (!wants_response) {
+            return true;
+        }
+        if (no_reply_block) {
+            return false;
+        }
+        // A request that was held is registered; this reply retires it.
+        unregisterActiveSeq(seq);
+        const auto response = server->_scratch.first(frame::kMaxPayload);
+        data::MemorySink sink{response};
+        ResponseEncoder response_encoder;
+        const auto outcome = bus::TransferResult<void>::failure(code, bus::EndState::NotRun);
+        auto encoded       = response_encoder.encode(sink, code, 0, &outcome);
+        if (!encoded.has_value()) {
+            return lhal::v2::make_unexpected(encoded.error());
+        }
+        if (auto sent = enc.writeFrame(frame::Kind::Response, seq, {response.data, sink.written()});
+            !sent.has_value()) {
+            return lhal::v2::make_unexpected(sent.error());
+        }
+        return true;
+    };
+    if (payload.size < 1 || payload.data == nullptr) {
+        return rejectRequest(error::error_t::PROTOCOL_ERROR);
+    }
+    const uint8_t request_flags = payload.data[0];
+    if ((request_flags & static_cast<uint8_t>(~kReqFlagHasWait)) != 0) {
+        return rejectRequest(error::error_t::PROTOCOL_ERROR);
+    }
+    size_t envelope_size = 1;
+    bus::Wait request_wait{server->accessWaitLimit()};
+    if ((request_flags & kReqFlagHasWait) != 0) {
+        if (payload.size < 5) {
+            return rejectRequest(error::error_t::PROTOCOL_ERROR);
+        }
+        uint32_t wait_us = static_cast<uint32_t>(payload.data[1]) | (static_cast<uint32_t>(payload.data[2]) << 8) |
+                           (static_cast<uint32_t>(payload.data[3]) << 16) |
+                           (static_cast<uint32_t>(payload.data[4]) << 24);
+        const uint64_t limit_us = server->accessWaitLimit().microseconds();
+        if (wait_us > limit_us) {
+            wait_us = static_cast<uint32_t>(limit_us);
+        }
+        request_wait  = bus::Wait{bus::WaitFor::us(wait_us)};
+        envelope_size = 5;
+    }
+    const data::ConstDataSpan script{payload.data + envelope_size, payload.size - envelope_size};
+    // A reset deferred by Hello must land before this session's
+    // first request registers its seq, enqueues worker work, or
+    // creates a bus: resetConnection() releases every dynamic bus
+    // and clears active seqs, so running it later (from poll)
+    // would destroy resources this session already owns.
+    if (_pending_reset_after_epoch && wants_response && no_reply_block) {
+        // A failed reset is reported to the host; wait for the block first.
+        return false;
+    }
+    if (auto reset = applyPendingReset(); !reset.has_value()) {
+        if (wants_response) {
+            unregisterActiveSeq(seq);
+            if (auto sent = writeError(enc, seq, reset.error()); !sent.has_value()) {
+                return lhal::v2::make_unexpected(sent.error());
+            }
+        }
+        return true;
+    }
+    if (_workers != nullptr && _workers->running() && !server->shouldRunOnWireThread(script)) {
+        // Handing work to a worker needs no output block: its completion
+        // waits for room on its own.
+        auto queued = _workers->enqueuePayload(_epoch, seq, wants_response, script, request_wait.microseconds(),
+                                               received_us, server->scriptOrderKey(script));
+        if (!queued.has_value()) {
+            if (wants_response) {
+                if (no_reply_block) {
+                    // Nothing was accepted, so the request can be offered
+                    // again once the error (if still needed) has a block.
+                    return false;
+                }
+                // The work item was never accepted, so a seq registered
+                // while the request was held must not stay active.
+                unregisterActiveSeq(seq);
+                if (auto err_sent = writeError(enc, seq, queued.error()); !err_sent.has_value()) {
+                    return lhal::v2::make_unexpected(err_sent.error());
+                }
+            }
+            return true;
+        }
+        // Only the wire task retires a seq (from poll), so registering
+        // after the hand-off cannot miss the worker's completion.
+        if (wants_response) {
+            registerActiveSeq(seq);
+        }
+        return true;
+    }
+    if (wants_response && no_reply_block) {
+        return false;
+    }
+    if (wants_response) {
+        registerActiveSeq(seq);
+    }
+    const bool need_server_lock = _workers != nullptr && _workers->running();
+    if (need_server_lock) {
+        auto locked = lockWireExclusive();
+        if (!locked.has_value()) {
+            if (wants_response) {
+                unregisterActiveSeq(seq);
+                if (auto sent = writeError(enc, seq, locked.error()); !sent.has_value()) {
+                    return lhal::v2::make_unexpected(sent.error());
+                }
+            }
+            return true;
+        }
+    }
+    struct ServerUnlockGuard {
+        Server* srv;
+        bool active;
+        ~ServerUnlockGuard()
+        {
+            if (active) srv->unlockExclusive();
+        }
+    } server_unlock{server, need_server_lock};
+    clearGpioSnapshot();
+    server->beginFrameRequest(seq, enc, dec);
+    // The caller provides response storage so the bus runs without
+    // a frame-sized buffer on its task stack.
+    const auto scratch = server->_scratch.first(frame::kMaxPayload);
+    data::MemorySink resp_sink{scratch};
+    // A HelloReq delivered while the script runs ends this session: it
+    // advances the epoch and waits in the queue for the script to return.
+    const uint32_t start_epoch = _epoch;
+    struct RunningGuard {
+        bool& flag;
+        bool before;
+        ~RunningGuard()
+        {
+            flag = before;
+        }
+    };
+    result_t<error::error_t> status = error::error_t::OK;
+    {
+        RunningGuard running{_running_request, _running_request};
+        _running_request = true;
+        status           = server->processScript(script, resp_sink, request_wait, received_us);
+    }
+    const bool deferred = server->responseDeferred();
+    server->endFrameRequest();
+    if (_epoch != start_epoch) {
+        // The host that sent this request has moved on to a new session.
+        // A reply would land in it, and the seq may already belong to one
+        // of its requests: write nothing and leave the active seqs alone.
+        clearGpioSnapshot();
+        return true;
+    }
+
+    if (status.has_value() && (deferred || !wants_response)) {
+        // Keep the last control slot free for deferred requests.
+        // The terminal Response can wait for the queue to drain.
+        const bool response_slot_available = enc.output().blockCount() + 1 < data::BlockSource::kMaxBlocks;
+        auto snapshot = (!deferred || response_slot_available) ? writeGpioSnapshotEvent(enc) : result_t<void>{};
+        clearGpioSnapshot();
+        // Best-effort in this branch too: whether the response
+        // is deferred or was never requested (NORESP), failing
+        // the whole handler for a snapshot write would let the
+        // adapter latch the error and suppress the rest of the
+        // pump batch even though the script itself succeeded.
+        (void)snapshot;
+    } else if (!status.has_value()) {
+        clearGpioSnapshot();
+    }
+
+    if (deferred) {
+        return true;
+    }
+    if (!wants_response) {
+        return true;
+    }
+    if (!status.has_value()) {
+        auto err_sent = writeError(enc, seq, status.error());
+        // Unregister even when the error frame could not be
+        // written: this synchronous attempt is the only one, and
+        // keeping the seq active would make every later Pong
+        // vouch for a response that will never arrive.
+        unregisterActiveSeq(seq);
+        if (!err_sent.has_value()) {
+            return lhal::v2::make_unexpected(err_sent.error());
+        }
+        return true;
+    }
+    auto response = writeGpioSnapshotThenResponse(enc, seq, {scratch.data, resp_sink.written()});
+    clearGpioSnapshot();
+    unregisterActiveSeq(seq);
+    if (!response.has_value()) {
+        return lhal::v2::make_unexpected(response.error());
+    }
+    return true;
+}
+
+result_t<void> RemoteServerHandler::pushPendingIncoming(frame::Kind kind, uint8_t seq, data::ConstDataSpan payload,
+                                                        uint64_t received_us, data::MuxFrameDecoder& dec)
+{
+    const bool is_request = kind == frame::Kind::Request;
+    if (_pending_incoming_count >= kMaxPendingIncoming || payload.size > sizeof(PendingIncomingRequest::payload) ||
+        (payload.size != 0 && payload.data == nullptr)) {
+        // Nothing to undo: runRequest() leaves the active seqs alone when
+        // it asks for a hold, and a seq that is active here belongs to an
+        // earlier request with the same number.
+        LHAL_DIAG("held request dropped, queue full seq=%u", static_cast<unsigned>(seq));
+        return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+    }
+    auto& slot       = _pending_incoming[(_pending_incoming_head + _pending_incoming_count) % kMaxPendingIncoming];
+    slot.kind        = kind;
+    slot.seq         = seq;
+    slot.payload_len = payload.size;
+    slot.received_us = received_us;
+    slot.dec         = &dec;
+    if (is_request) {
+        slot.stream_tx_mask = streamTxMask(payload);
+    } else {
+        slot.stream_tx_mask = 0;
+    }
+    if (payload.size != 0) {
+        ::memcpy(slot.payload, payload.data, payload.size);
+    }
+    ++_pending_incoming_count;
+    if (is_request && (seq & 0x80) == 0) {
+        // Held is not lost: Pong keeps listing the seq so the host waits.
+        registerActiveSeq(seq);
+    }
+    syncHeldStreamMask();
+    return {};
+}
+
+uint16_t RemoteServerHandler::streamTxMask(data::ConstDataSpan request_payload)
+{
+    // Request payload: [flags][wait_us:4LE when kReqFlagHasWait] script.
+    // A payload that does not parse holds nothing; runRequest() rejects it.
+    if (request_payload.data == nullptr || request_payload.size < 1) {
+        return 0;
+    }
+    if ((request_payload.data[0] & static_cast<uint8_t>(~kReqFlagHasWait)) != 0) {
+        return 0;
+    }
+    const size_t envelope_size = (request_payload.data[0] & kReqFlagHasWait) != 0 ? 5u : 1u;
+    if (request_payload.size < envelope_size) {
+        return 0;
+    }
+    const data::ConstDataSpan script{request_payload.data + envelope_size, request_payload.size - envelope_size};
+    uint16_t mask = 0;
+    size_t at     = 0;
+    while (at < script.size) {
+        const auto lv = bytecode::decodeLenVar(data::ConstDataSpan{script.data + at, script.size - at});
+        if (lv.consumed == 0 || !lv.valid || lv.value == 0) {
+            break;
+        }
+        at += lv.consumed;
+        if (lv.value > script.size - at) {
+            break;
+        }
+        const uint8_t* instr = script.data + at;
+        at += lv.value;
+        // [opcode][kind][bus_id][stream_id][meta_size][tx_len:4LE][rx_len:4LE]
+        if (instr[0] != static_cast<uint8_t>(bytecode::OpCode::BusStreamTransfer) || lv.value < 1u + 12u) {
+            continue;
+        }
+        const uint8_t stream_id = instr[3];
+        const bool sends        = (instr[5] | instr[6] | instr[7] | instr[8]) != 0;
+        if (sends && stream_id < data::MuxFrameDecoder::kMaxStreams) {
+            mask = static_cast<uint16_t>(mask | (uint16_t{1} << stream_id));
+        }
+    }
+    return mask;
+}
+
+void RemoteServerHandler::syncHeldStreamMask()
+{
+    uint16_t mask              = 0;
+    data::MuxFrameDecoder* dec = nullptr;
+    for (size_t i = 0; i < _pending_incoming_count; ++i) {
+        const auto& held = _pending_incoming[(_pending_incoming_head + i) % kMaxPendingIncoming];
+        // A running entry can precede Hello. Only later requests own
+        // Data arriving for the new session.
+        if (held.kind == frame::Kind::HelloReq) {
+            mask = 0;
+        } else {
+            mask = static_cast<uint16_t>(mask | held.stream_tx_mask);
+        }
+        if (dec == nullptr) {
+            dec = held.dec;
+        }
+    }
+    if (_held_mask_dec != nullptr && _held_mask_dec != dec) {
+        _held_mask_dec->setHeldStreamMask(0);
+        _held_mask_dec = nullptr;
+    }
+    if (dec == nullptr) {
+        return;
+    }
+    if (mask != 0 || _held_mask_dec == dec) {
+        dec->setHeldStreamMask(mask, helloPending() || _pending_reset_after_epoch);
+    }
+    // Keep the pointer only while a bit is set, so an emptied queue never
+    // reaches back into a decoder that may be gone by then.
+    if (mask != 0) {
+        _held_mask_dec = dec;
+    } else {
+        _held_mask_dec = nullptr;
+    }
+}
+
+void RemoteServerHandler::popPendingIncoming()
+{
+    if (_pending_incoming_count == 0) {
+        return;
+    }
+    _pending_incoming[_pending_incoming_head].dec            = nullptr;
+    _pending_incoming[_pending_incoming_head].stream_tx_mask = 0;
+    _pending_incoming_head                                   = (_pending_incoming_head + 1) % kMaxPendingIncoming;
+    --_pending_incoming_count;
+    // The front entry keeps its bits until here: while it runs, Data for
+    // its stream waits until the script has created the stream.
+    syncHeldStreamMask();
+}
+
+void RemoteServerHandler::clearPendingIncoming()
+{
+    // A wire service running inside a bus transfer can deliver a HelloReq
+    // while drainPendingIncoming() is still executing the front entry.
+    // That entry keeps its slot (its payload is the running script) and
+    // is popped by the drain itself; everything behind it is dropped.
+    const size_t keep = (_pending_incoming_running && _pending_incoming_count != 0) ? 1u : 0u;
+    while (_pending_incoming_count > keep) {
+        auto& last = _pending_incoming[(_pending_incoming_head + _pending_incoming_count - 1) % kMaxPendingIncoming];
+        const auto kind     = last.kind;
+        const uint8_t seq   = last.seq;
+        last.dec            = nullptr;
+        last.stream_tx_mask = 0;
+        --_pending_incoming_count;
+        if (kind == frame::Kind::Request && (seq & 0x80) == 0) {
+            unregisterActiveSeq(seq);
+        }
+    }
+    if (_pending_incoming_count == 0) {
+        _pending_incoming_head = 0;
+    }
+    syncHeldStreamMask();
+}
+
+void RemoteServerHandler::registerPendingIncomingSeqs()
+{
+    // An entry that is being run was kept through the Hello that ended its
+    // session; it is not part of the session this reset opens.
+    const size_t start = _pending_incoming_running ? 1u : 0u;
+    for (size_t i = start; i < _pending_incoming_count; ++i) {
+        const auto& held = _pending_incoming[(_pending_incoming_head + i) % kMaxPendingIncoming];
+        if (held.kind == frame::Kind::Request && (held.seq & 0x80) == 0) {
+            registerActiveSeq(held.seq);
+        }
+    }
+}
+
+result_t<void> RemoteServerHandler::drainPendingIncoming(data::MuxFrameEncoder& enc)
+{
+    if (_running_request || _pending_incoming_running) {
+        // poll() was reached from inside a running script. The outer call
+        // owns the queue: running or popping here would execute an entry
+        // twice, or run a Hello reset under the script.
+        return {};
+    }
+    while (_pending_incoming_count != 0) {
+        auto& front = _pending_incoming[_pending_incoming_head];
+        if (front.kind == frame::Kind::HelloReq) {
+            if (enc.output().blockCount() >= data::BlockSource::kMaxBlocks) {
+                break;
+            }
+            const uint8_t seq = front.seq;
+            popPendingIncoming();
+            if (auto hello = handleHello(seq, enc); !hello.has_value()) {
+                return lhal::v2::make_unexpected(hello.error());
+            }
+            continue;
+        }
+        if (front.dec == nullptr) {
+            popPendingIncoming();
+            continue;
+        }
+        // The entry stays at the front while it runs, so a request that
+        // still has to wait keeps its place and one that arrives during
+        // the run (see clearPendingIncoming) queues behind it.
+        _pending_incoming_running = true;
+        auto ran = runRequest(front.seq, {front.payload, front.payload_len}, front.received_us, enc, *front.dec);
+        _pending_incoming_running = false;
+        if (!ran.has_value()) {
+            popPendingIncoming();
+            return lhal::v2::make_unexpected(ran.error());
+        }
+        if (!ran.value()) {
+            break;
+        }
+        popPendingIncoming();
+    }
+    return {};
 }
 
 result_t<void> RemoteServerHandler::gpioSubscribe(void* ctx, bool subscribe, const types::gpio_number_t* pins,
@@ -540,6 +875,9 @@ void RemoteServerHandler::stopWorkers()
     worker_count               = 0;
     _pending_reset_after_epoch = false;
     clearActiveSeqs();
+    // A held request with no active seq would still run and reply while
+    // Pong denies it exists.
+    clearPendingIncoming();
 }
 
 bool RemoteServerHandler::workerWorkOutstanding() const
@@ -556,7 +894,9 @@ result_t<void> RemoteServerHandler::applyPendingReset()
     // active seqs even if taking the wire lock then fails, so retrying on
     // the next request could not restore the old session either way.
     _pending_reset_after_epoch = false;
-    return resetConnection();
+    auto reset                 = resetSession();
+    syncHeldStreamMask();
+    return reset;
 }
 
 result_t<void> RemoteServerHandler::lockWireExclusive()
@@ -613,7 +953,7 @@ result_t<void> RemoteServerHandler::drainWorkerCompletions(data::MuxFrameEncoder
             _workers->consumeDone();
             continue;
         }
-        if (enc.output().blockCount() + 1 >= data::BlockSource::kMaxBlocks) {
+        if (!data::detail::hasMuxOutputRoom(enc.output())) {
             break;
         }
         result_t<void> sent;
@@ -638,12 +978,25 @@ result_t<void> RemoteServerHandler::poll(void* ctx, data::MuxFrameEncoder& enc)
     if (h == nullptr) {
         return {};
     }
+    // The outer script still owns the server lock and execution state.
+    if (h->_running_request) {
+        return {};
+    }
     if (h->_pending_reset_after_epoch && !h->workerWorkOutstanding()) {
         (void)h->applyPendingReset();
     }
     auto drained = h->drainWorkerCompletions(enc);
     if (!drained.has_value()) {
         return lhal::v2::make_unexpected(drained.error());
+    }
+    if (auto held = h->drainPendingIncoming(enc); !held.has_value()) {
+        return lhal::v2::make_unexpected(held.error());
+    }
+    if (h->helloPending()) {
+        // The Hello that ended the old session has not run yet, so its
+        // streams and GPIO subscriptions are still in place. Servicing
+        // them would emit old-session frames ahead of the HelloResp.
+        return {};
     }
     const bool workers_on = h->_workers != nullptr && h->_workers->running();
     // While a Hello reset is still deferred, pending streams belong to the
@@ -653,6 +1006,18 @@ result_t<void> RemoteServerHandler::poll(void* ctx, data::MuxFrameEncoder& enc)
     if (h->server != nullptr && !h->_pending_reset_after_epoch &&
         (!workers_on || h->server->hasPendingStreams() || h->server->hasCompletedDeferredSeq())) {
         if (workers_on) {
+            // Only the wire thread changes pending streams. Do not wait for
+            // a busy worker when every stream can only retry a blocked reply.
+            if (!data::detail::hasMuxOutputRoom(enc.output()) && !h->server->hasCompletedDeferredSeq()) {
+                bool blocked = true;
+                for (const auto& stream : h->server->_pending_streams) {
+                    if (stream.active && (!stream.response_pending || (stream.seq & 0x80) != 0)) {
+                        blocked = false;
+                        break;
+                    }
+                }
+                if (blocked) return {};
+            }
             auto locked = h->server->lockExclusive();
             if (!locked.has_value()) {
                 return lhal::v2::make_unexpected(locked.error());
@@ -680,7 +1045,8 @@ result_t<void> RemoteServerHandler::poll(void* ctx, data::MuxFrameEncoder& enc)
             return {};
         }
     }
-    if (h->gpio_group == nullptr) {
+    // Retry from the last reported levels without spending a control slot.
+    if (h->gpio_group == nullptr || !data::detail::hasMuxOutputRoom(enc.output())) {
         return {};
     }
 

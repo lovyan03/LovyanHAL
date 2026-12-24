@@ -187,7 +187,7 @@ __attribute__((noinline)) result_t<TransferTiming> prepareTransferTiming(const M
             return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
         }
     } else {
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 2)
+#if LHAL_DETAIL_ESPIDF_VERSION_HAS_I2C_DEVICE_SCL_WAIT_(ESP_IDF_VERSION)
         const auto requested = cfg.stall_limit ? cfg.stall_limit : stall_detail::defaultRequest(limits);
         auto setting         = stall_detail::vendorSetting(limits, requested);
         if (!setting.has_value()) {
@@ -251,7 +251,7 @@ inline int8_t resolvePortOf(::i2c_master_bus_handle_t handle)
 result_t<bus::WaitFor> Bus_espidf::maxStallLimit() const
 {
     const auto limits = impl_espidf_gen5::stallLimits(_stall_source_hz);
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 2)
+#if LHAL_DETAIL_ESPIDF_VERSION_HAS_I2C_DEVICE_SCL_WAIT_(ESP_IDF_VERSION)
     auto setting = stall_detail::vendorSetting(limits, std::nullopt);
     if (!setting.has_value()) {
         return lhal::v2::make_unexpected(setting.error());
@@ -625,9 +625,7 @@ result_t<void> Bus_espidf::ensureDevice(const i2c::MasterAccessConfig& cfg, uint
     dev_config.dev_addr_length       = impl_espidf_gen5::addressBitLen(cfg.address_is_10bit);
     dev_config.device_address        = cfg.address;
     dev_config.scl_speed_hz          = freq;
-    // i2c_device_config_t::scl_wait_us was added to the bus-device API in IDF
-    // v5.2.2 (backported into the v5.2 line); skip it on older patches.
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 2)
+#if LHAL_DETAIL_ESPIDF_VERSION_HAS_I2C_DEVICE_SCL_WAIT_(ESP_IDF_VERSION)
     dev_config.scl_wait_us = scl_wait_us;
 #endif
 

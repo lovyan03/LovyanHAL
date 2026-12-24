@@ -15,6 +15,59 @@
 #include <new>
 #include <utility>
 
+// Internal switches of the Access gate (see GlobalBusRegistry). Not public
+// configuration: they are not part of the documented contract.
+// - LHAL_REGISTRY_GATE_FREERTOS_CRITICAL_: the short lock is a FreeRTOS
+//   critical section (ESP targets, same detection as the memory pool).
+// - LHAL_REGISTRY_GATE_SHORTLOCK: enterAccess/leaveAccess use the managing
+//   flag and the short lock instead of the registry mutex. On by default only
+//   where the short lock is a FreeRTOS critical section; other targets keep
+//   the mutex. Host tests may set it to 1 to run the flag and the slow path
+//   with an atomic_flag short lock.
+#if defined(ESP_PLATFORM)
+#if __has_include(<freertos/FreeRTOS.h>)
+#include <freertos/FreeRTOS.h>
+#define LHAL_REGISTRY_GATE_FREERTOS_CRITICAL_ 1
+#endif
+#endif
+#ifndef LHAL_REGISTRY_GATE_FREERTOS_CRITICAL_
+#define LHAL_REGISTRY_GATE_FREERTOS_CRITICAL_ 0
+#endif
+#ifndef LHAL_REGISTRY_GATE_SHORTLOCK
+#define LHAL_REGISTRY_GATE_SHORTLOCK LHAL_REGISTRY_GATE_FREERTOS_CRITICAL_
+#endif
+#if LHAL_REGISTRY_GATE_SHORTLOCK && !LHAL_REGISTRY_GATE_FREERTOS_CRITICAL_
+#include <atomic>
+#endif
+
+// Test-only observation points of the gate, compiled in only when a host test
+// defines LHAL_TEST_REGISTRY_GATE_HOOKS (never in default or target builds).
+// A test installs `registry_gate_test_point` before starting its threads and
+// learns that a thread reached a step, or holds it there.
+#if defined(LHAL_TEST_REGISTRY_GATE_HOOKS)
+namespace lhal::v2::bus::detail {
+enum class RegistryGatePoint : uint8_t {
+    EnterSlow,        ///< enterAccess saw the flag up and goes for the mutex.
+    EnterSlowLocked,  ///< enterAccess holds the mutex, before the short lock.
+    LeaveSlow,        ///< leaveAccess saw the flag up and goes for the mutex.
+    LeaveSlowLocked,  ///< leaveAccess holds the mutex, before the short lock.
+    ManageArrive,     ///< A registry operation is about to take the mutex.
+    ManageRaise,      ///< It holds the mutex, before raising the flag.
+    ManageLower,      ///< It still holds the mutex, before lowering the flag.
+    CountChange,      ///< The gate is about to check a slot and change its count.
+};
+inline void (*registry_gate_test_point)(RegistryGatePoint) = nullptr;
+}  // namespace lhal::v2::bus::detail
+#define LHAL_REGISTRY_GATE_TEST_POINT_(point)                                        \
+    do {                                                                             \
+        if (auto* const hook_ = ::lhal::v2::bus::detail::registry_gate_test_point) { \
+            hook_(::lhal::v2::bus::detail::RegistryGatePoint::point);                \
+        }                                                                            \
+    } while (0)
+#else
+#define LHAL_REGISTRY_GATE_TEST_POINT_(point) ((void)0)
+#endif
+
 /*!
   @def LHAL_CONFIG_BUS_REGISTRY_CAPACITY
   @brief Total number of bus slots in the process-wide bus registry (all kinds, all domains).
@@ -156,9 +209,27 @@ private:
   remote session still holds wire IDs on the bus. A dormant accessor that
   stays bound does not block closing.
 
+  Gate cost: on ESP targets `enterAccess` / `leaveAccess` do not take the
+  registry mutex while no other registry operation is running. Every other
+  operation holds the mutex and, inside that, a "managing" flag that is
+  raised after the mutex is taken and lowered before it is released; it
+  keeps gate calls out only while its flag is up. The gate reads the flag
+  and changes an in-flight count only inside a short lock (a FreeRTOS
+  critical section); an operation whose flag is up reads and writes slots,
+  counts included, without it. With the flag down, the gate checks the slot
+  and changes its count inside the short lock alone; with the flag up, it
+  waits for the mutex and checks the slot again, so a close that ran
+  meanwhile is reported as `CLOSED`. Results, check order, and when `close` /
+  `closeDomain` return `BUSY` are the same as with the mutex, and so is the
+  priority inheritance of a waiting gate call. Inside the short lock there
+  is no loop, no wait, and no call out; its length does not depend on the
+  number of slots. Other targets keep the mutex for the gate.
+
   Concurrency: every operation may be called from any task or core, but not
-  from an ISR. The registry mutex is held only for slot bookkeeping; `make`,
-  waits for the bus lock, `closeBackend()`, and `~IBus()` all run outside it.
+  from an ISR (neither the mutex nor the gate's task-level critical section
+  may be taken there). The registry mutex is held only for slot bookkeeping;
+  `make`, waits for the bus lock, `closeBackend()`, and `~IBus()` all run
+  outside it, and no registry operation calls the gate while holding it.
   Handles are taken by value so that teardown, which may destroy whatever
   object held the caller's handle, cannot change which slot is finished.
  */
@@ -251,7 +322,7 @@ public:
         size_t reserved = kCapacity;
         uint32_t generation;
         {
-            Guard guard{_mutex};
+            ManageGuard guard{*this};
             if (domainClosing(owner_domain_id)) {
                 return lhal::v2::make_unexpected(error::error_t::BUSY);
             }
@@ -334,7 +405,7 @@ public:
             }
             // Declared before the Guard: the claim is returned after the mutex is released.
             NativeClaim released;
-            Guard guard{_mutex};
+            ManageGuard guard{*this};
             Slot& s = _slots[reserved];
             if (s.state == SlotState::Constructing && s.generation == generation) {
                 released = releaseSlot(s);
@@ -345,7 +416,7 @@ public:
         // A registry-owned bus must not be closed around the registry.
         made.value()->markRegistryBound();
 
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         Slot& s = _slots[reserved];
         // Constructing slots are touched only by their reserving caller:
         // close/closeDomain report BUSY and never change them.
@@ -392,27 +463,46 @@ public:
      */
     result_t<IBus*> enterAccess(BusHandleToken token, types::bus_kind_t expected_kind, BusRole expected_role)
     {
+        return enterForDomain(token, expected_kind, expected_role, 0);
+    }
+
+private:
+    result_t<IBus*> enterForDomain(BusHandleToken token, types::bus_kind_t expected_kind, BusRole expected_role,
+                                   uint8_t expected_domain_id)
+    {
         if (!token.valid() || token.slot >= kCapacity) {
             return lhal::v2::make_unexpected(error::error_t::CLOSED);
         }
         if (token.busKind() != expected_kind || token.busRole() != expected_role) {
             return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
-        Guard guard{_mutex};
-        Slot& s = _slots[token.slot];
-        if (s.state != SlotState::Live || s.generation != token.generation) {
-            return lhal::v2::make_unexpected(error::error_t::CLOSED);
+        IBus* bus = nullptr;
+        error::error_t err;
+#if LHAL_REGISTRY_GATE_SHORTLOCK
+        // Fast path: the managing flag is down (no registry operation is
+        // between raising and lowering it), so the check and the count change
+        // are done inside the short lock alone.
+        _gate.lock();
+        if (!_managing) {
+            err = admitGated(token, expected_kind, expected_role, expected_domain_id, bus);
+            _gate.unlock();
+        } else {
+            _gate.unlock();
+            err = enterSlow(token, expected_kind, expected_role, expected_domain_id, bus);
         }
-        if (s.kind != expected_kind || s.role != expected_role) {
-            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+#else
+        {
+            Guard guard{_mutex};
+            err = admitGated(token, expected_kind, expected_role, expected_domain_id, bus);
         }
-        if (s.inflight_count == std::numeric_limits<uint32_t>::max()) {
-            return lhal::v2::make_unexpected(error::error_t::BUSY);
+#endif
+        if (err != error::error_t::OK) {
+            return lhal::v2::make_unexpected(err);
         }
-        ++s.inflight_count;
-        return s.bus.get();
+        return bus;
     }
 
+public:
     /*!
       @brief Leave the lifetime gate entered by a successful `enterAccess`.
 
@@ -425,13 +515,25 @@ public:
         if (!token.valid() || token.slot >= kCapacity) {
             return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
         }
-        Guard guard{_mutex};
-        Slot& s = _slots[token.slot];
-        // An outstanding entry keeps the slot Live with this generation.
-        if (!namedBy(s, token) || s.inflight_count == 0) {
-            return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
+        error::error_t err;
+#if LHAL_REGISTRY_GATE_SHORTLOCK
+        _gate.lock();
+        if (!_managing) {
+            err = dismissGated(token);
+            _gate.unlock();
+        } else {
+            _gate.unlock();
+            err = leaveSlow(token);
         }
-        --s.inflight_count;
+#else
+        {
+            Guard guard{_mutex};
+            err = dismissGated(token);
+        }
+#endif
+        if (err != error::error_t::OK) {
+            return lhal::v2::make_unexpected(err);
+        }
         return {};
     }
 
@@ -442,59 +544,63 @@ public:
       `INVALID_ARGUMENT` if kind or role mismatches, otherwise the bus's
       unified broken state (`IBus::isBroken()`).
      */
-    result_t<bool> isBroken(BusHandleToken token, types::bus_kind_t expected_kind, BusRole expected_role)
+    result_t<bool> isBroken(BusHandleToken token, types::bus_kind_t expected_kind, BusRole expected_role,
+                            uint8_t expected_domain_id = 0)
     {
-        return queryLiveBus(token, expected_kind, expected_role, [](const IBus& b) { return b.isBroken(); });
+        return queryLiveBus(token, expected_kind, expected_role, expected_domain_id,
+                            [](const IBus& b) { return b.isBroken(); });
     }
 
     /*! @brief Query the static-storage backend name of a live bus. */
-    result_t<const char*> backendName(BusHandleToken token, types::bus_kind_t expected_kind, BusRole expected_role)
+    result_t<const char*> backendName(BusHandleToken token, types::bus_kind_t expected_kind, BusRole expected_role,
+                                      uint8_t expected_domain_id = 0)
     {
-        return queryLiveBus(token, expected_kind, expected_role, [](const IBus& b) { return b.backendName(); });
+        return queryLiveBus(token, expected_kind, expected_role, expected_domain_id,
+                            [](const IBus& b) { return b.backendName(); });
     }
 
     /*! @brief Query the backend kind (Hardware / Software) of a live bus. */
     result_t<types::backend_kind_t> backendKind(BusHandleToken token, types::bus_kind_t expected_kind,
-                                                BusRole expected_role)
+                                                BusRole expected_role, uint8_t expected_domain_id = 0)
     {
-        return queryLiveBus(token, expected_kind, expected_role, [](const IBus& b) { return b.backendKind(); });
+        return queryLiveBus(token, expected_kind, expected_role, expected_domain_id,
+                            [](const IBus& b) { return b.backendKind(); });
     }
 
     /*! @brief Query the upper frequency ceiling (Hz, 0 = unknown) of a live bus. */
-    result_t<uint32_t> maxFrequency(BusHandleToken token, types::bus_kind_t expected_kind, BusRole expected_role)
+    result_t<uint32_t> maxFrequency(BusHandleToken token, types::bus_kind_t expected_kind, BusRole expected_role,
+                                    uint8_t expected_domain_id = 0)
     {
-        return queryLiveBus(token, expected_kind, expected_role, [](const IBus& b) { return b.maxFrequency(); });
+        return queryLiveBus(token, expected_kind, expected_role, expected_domain_id,
+                            [](const IBus& b) { return b.maxFrequency(); });
     }
 
     /*! @brief Query the most recently applied effective frequency (Hz, 0 = unset/unknown) of a live bus. */
-    result_t<uint32_t> effectiveFrequency(BusHandleToken token, types::bus_kind_t expected_kind, BusRole expected_role)
+    result_t<uint32_t> effectiveFrequency(BusHandleToken token, types::bus_kind_t expected_kind, BusRole expected_role,
+                                          uint8_t expected_domain_id = 0)
     {
-        return queryLiveBus(token, expected_kind, expected_role, [](const IBus& b) { return b.effectiveFrequency(); });
+        return queryLiveBus(token, expected_kind, expected_role, expected_domain_id,
+                            [](const IBus& b) { return b.effectiveFrequency(); });
     }
 
 private:
     template <class Fn>
     auto queryLiveBus(BusHandleToken token, types::bus_kind_t expected_kind, BusRole expected_role,
-                      Fn&& fn) -> result_t<decltype(fn(*static_cast<const IBus*>(nullptr)))>
+                      uint8_t expected_domain_id, Fn&& fn) -> result_t<decltype(fn(*static_cast<const IBus*>(nullptr)))>
     {
-        if (!token.valid() || token.slot >= kCapacity) {
-            return lhal::v2::make_unexpected(error::error_t::CLOSED);
-        }
-        if (token.busKind() != expected_kind || token.busRole() != expected_role) {
-            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
-        }
-        Guard guard{_mutex};
-        Slot& s = _slots[token.slot];
-        if (s.state != SlotState::Live || s.generation != token.generation) {
-            return lhal::v2::make_unexpected(error::error_t::CLOSED);
-        }
-        if (s.kind != expected_kind || s.role != expected_role) {
-            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
-        }
-        if (s.bus == nullptr) {
-            return lhal::v2::make_unexpected(error::error_t::CLOSED);
-        }
-        return fn(*s.bus);
+        auto entered = enterForDomain(token, expected_kind, expected_role, expected_domain_id);
+        if (!entered.has_value()) return lhal::v2::make_unexpected(entered.error());
+        // A counted reader keeps the bus and its owner stable through the virtual call.
+        struct Reader {
+            GlobalBusRegistry& registry;
+            BusHandleToken token;
+            ~Reader()
+            {
+                (void)registry.leaveAccess(token);
+            }
+        } reader{*this, token};
+        if (*entered == nullptr) return lhal::v2::make_unexpected(error::error_t::CLOSED);
+        return fn(static_cast<const IBus&>(**entered));
     }
 
 public:
@@ -513,7 +619,7 @@ public:
         if (!token.valid() || token.slot >= kCapacity) {
             return lhal::v2::make_unexpected(error::error_t::CLOSED);
         }
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         Slot& s = _slots[token.slot];
         if (s.state != SlotState::Live || s.generation != token.generation) {
             return lhal::v2::make_unexpected(error::error_t::CLOSED);
@@ -539,7 +645,7 @@ public:
         if (!token.valid() || token.slot >= kCapacity) {
             return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
         }
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         Slot& s = _slots[token.slot];
         if (!namedBy(s, token) || s.remote_wire_refs == 0) {
             return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
@@ -672,7 +778,7 @@ public:
      */
     result_t<uint8_t> allocateDomainId(void)
     {
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         for (unsigned id = 1; id < 256u; ++id) {
             const auto domain = static_cast<uint8_t>(id);
             if (testBit(_allocated_domains, domain) || domainClosing(domain) || occupiedLocked(domain) != 0) {
@@ -698,7 +804,7 @@ public:
         if (owner_domain_id == 0) {
             return;
         }
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         if (!testBit(_allocated_domains, owner_domain_id)) {
             return;
         }
@@ -733,7 +839,7 @@ public:
         LiveSnapshot(GlobalBusRegistry& registry, uint8_t owner_domain_id, types::bus_kind_t kind, BusRole role)
             : _registry{registry}
         {
-            Guard guard{registry._mutex};
+            ManageGuard guard{registry};
             for (size_t i = 0; i < kCapacity; ++i) {
                 Slot& s = registry._slots[i];
                 if (s.state == SlotState::Empty || s.owner_domain_id != owner_domain_id || s.kind != kind ||
@@ -786,7 +892,7 @@ public:
     bool isLive(BusHandleToken token) const
     {
         if (!token.valid() || token.slot >= kCapacity) return false;
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         return namedBy(_slots[token.slot], token);
     }
 
@@ -794,7 +900,7 @@ public:
     bool contains(BusHandleToken token) const
     {
         if (!token.valid() || token.slot >= kCapacity) return false;
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         const Slot& slot = _slots[token.slot];
         return namedBy(slot, token) ||
                ((slot.state == SlotState::Closing || slot.state == SlotState::Quarantined) && closedBy(slot, token));
@@ -803,7 +909,7 @@ public:
     /*! @brief Number of slots that are not `Empty` (live, in transition, or quarantined). */
     size_t occupiedCount(void) const
     {
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         size_t n = 0;
         for (size_t i = 0; i < kCapacity; ++i) {
             if (_slots[i].state != SlotState::Empty) {
@@ -816,7 +922,7 @@ public:
     /*! @brief Number of non-`Empty` slots owned by `owner_domain_id`. */
     size_t occupiedCount(uint8_t owner_domain_id) const
     {
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         return occupiedLocked(owner_domain_id);
     }
 
@@ -843,7 +949,7 @@ public:
     DomainUsage domainUsage(uint8_t owner_domain_id) const
     {
         DomainUsage usage;
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         for (size_t i = 0; i < kCapacity; ++i) {
             const Slot& s = _slots[i];
             if (s.state == SlotState::Empty || s.owner_domain_id != owner_domain_id) {
@@ -869,7 +975,7 @@ public:
     /*! @brief Whether `owner_domain_id` is currently issued by `allocateDomainId` (release may be pending). */
     bool domainIdAllocated(uint8_t owner_domain_id) const
     {
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         return testBit(_allocated_domains, owner_domain_id);
     }
 
@@ -877,6 +983,165 @@ private:
     friend struct GlobalBusRegistryTestAccess;
 
     using Guard = runtime::MutexGuard;
+
+#if LHAL_REGISTRY_GATE_SHORTLOCK
+    // Short lock around the managing flag and the in-flight counts. On ESP
+    // targets it is a FreeRTOS critical section (interrupts masked on this
+    // core, spinlock against the other), so what runs inside must not loop,
+    // wait, or call out: one flag test and one slot's check and count change.
+    class GateLock {
+    public:
+        void lock(void) const
+        {
+#if LHAL_REGISTRY_GATE_FREERTOS_CRITICAL_
+            portENTER_CRITICAL(&_mux);
+#else
+            while (_flag.test_and_set(std::memory_order_acquire)) {
+            }
+#endif
+        }
+        void unlock(void) const
+        {
+#if LHAL_REGISTRY_GATE_FREERTOS_CRITICAL_
+            portEXIT_CRITICAL(&_mux);
+#else
+            _flag.clear(std::memory_order_release);
+#endif
+        }
+
+    private:
+        friend struct GlobalBusRegistryTestAccess;
+#if LHAL_REGISTRY_GATE_FREERTOS_CRITICAL_
+        mutable ::portMUX_TYPE _mux = portMUX_INITIALIZER_UNLOCKED;
+#else
+        mutable std::atomic_flag _flag = ATOMIC_FLAG_INIT;
+#endif
+    };
+#endif
+
+    // The managing flag held up for the lifetime of the object (no-op where
+    // the gate has no short lock).
+    class ManagingFlag {
+    public:
+        explicit ManagingFlag(const GlobalBusRegistry& registry) : _registry{registry}
+        {
+#if LHAL_REGISTRY_GATE_SHORTLOCK
+            LHAL_REGISTRY_GATE_TEST_POINT_(ManageRaise);
+            _registry._gate.lock();
+            _registry._managing = true;
+            _registry._gate.unlock();
+#endif
+        }
+        ~ManagingFlag()
+        {
+#if LHAL_REGISTRY_GATE_SHORTLOCK
+            LHAL_REGISTRY_GATE_TEST_POINT_(ManageLower);
+            _registry._gate.lock();
+            _registry._managing = false;
+            _registry._gate.unlock();
+#endif
+        }
+        ManagingFlag(const ManagingFlag&)            = delete;
+        ManagingFlag& operator=(const ManagingFlag&) = delete;
+
+    private:
+        [[maybe_unused]] const GlobalBusRegistry& _registry;
+    };
+
+    // Held by every registry operation other than the Access gate itself.
+    // Takes the mutex, then raises the managing flag so that enterAccess /
+    // leaveAccess fall back to the mutex until the flag is lowered. While the
+    // flag is up no gate call reads a slot or changes a count, so the holder
+    // may read and write slots (counts included) without the short lock.
+    // Between two holders (after one lowers the flag, before the next raises
+    // it) gate calls pass again; each holder keeps them out only while its
+    // own flag is up.
+    class ManageGuard {
+    public:
+        explicit ManageGuard(const GlobalBusRegistry& registry) : _guard{registry._mutex}, _flag{registry}
+        {
+        }
+        ManageGuard(const ManageGuard&)            = delete;
+        ManageGuard& operator=(const ManageGuard&) = delete;
+
+    private:
+#if defined(LHAL_TEST_REGISTRY_GATE_HOOKS)
+        struct Arrive {
+            Arrive(void)
+            {
+                LHAL_REGISTRY_GATE_TEST_POINT_(ManageArrive);
+            }
+        } _arrive;
+#endif
+        // Member order is the protocol: the mutex is taken before the flag is
+        // raised and released only after the flag is lowered. Releasing it
+        // first would let the next holder run with the flag down.
+        Guard _guard;
+        ManagingFlag _flag;
+    };
+
+    // Check and count one entry. Called with the short lock held (with the
+    // mutex where the gate has no short lock).
+    [[gnu::always_inline]] inline error::error_t admitGated(const BusHandleToken& token,
+                                                            types::bus_kind_t expected_kind, BusRole expected_role,
+                                                            uint8_t expected_domain_id, IBus*& bus)
+    {
+        LHAL_REGISTRY_GATE_TEST_POINT_(CountChange);
+        Slot& s = _slots[token.slot];
+        if (s.state != SlotState::Live || s.generation != token.generation) {
+            return error::error_t::CLOSED;
+        }
+        // Reject foreign queries before checking or changing the reader count.
+        if (s.kind != expected_kind || s.role != expected_role ||
+            (expected_domain_id && s.owner_domain_id != expected_domain_id)) {
+            return error::error_t::INVALID_ARGUMENT;
+        }
+        if (s.inflight_count == std::numeric_limits<uint32_t>::max()) {
+            return error::error_t::BUSY;
+        }
+        ++s.inflight_count;
+        bus = s.bus.get();
+        return error::error_t::OK;
+    }
+    // Check and uncount one entry. Same lock as admitGated.
+    [[gnu::always_inline]] inline error::error_t dismissGated(const BusHandleToken& token)
+    {
+        LHAL_REGISTRY_GATE_TEST_POINT_(CountChange);
+        Slot& s = _slots[token.slot];
+        // An outstanding entry keeps the slot Live with this generation.
+        if (!namedBy(s, token) || s.inflight_count == 0) {
+            return error::error_t::INVALID_STATE;
+        }
+        --s.inflight_count;
+        return error::error_t::OK;
+    }
+#if LHAL_REGISTRY_GATE_SHORTLOCK
+    // A management operation held the flag: wait for it on the mutex, then
+    // check again (the slot may have been closed meanwhile). The flag is not
+    // raised here, so fast-path calls may run alongside: the count still
+    // changes only under the short lock.
+    [[gnu::noinline]] error::error_t enterSlow(const BusHandleToken& token, types::bus_kind_t expected_kind,
+                                               BusRole expected_role, uint8_t expected_domain_id, IBus*& bus)
+    {
+        LHAL_REGISTRY_GATE_TEST_POINT_(EnterSlow);
+        Guard guard{_mutex};
+        LHAL_REGISTRY_GATE_TEST_POINT_(EnterSlowLocked);
+        _gate.lock();
+        const auto err = admitGated(token, expected_kind, expected_role, expected_domain_id, bus);
+        _gate.unlock();
+        return err;
+    }
+    [[gnu::noinline]] error::error_t leaveSlow(const BusHandleToken& token)
+    {
+        LHAL_REGISTRY_GATE_TEST_POINT_(LeaveSlow);
+        Guard guard{_mutex};
+        LHAL_REGISTRY_GATE_TEST_POINT_(LeaveSlowLocked);
+        _gate.lock();
+        const auto err = dismissGated(token);
+        _gate.unlock();
+        return err;
+    }
+#endif
 
     struct Slot {
         std::unique_ptr<IBus> bus;
@@ -912,7 +1177,7 @@ private:
         TeardownGuard teardown_guard{*this, token.slot, taken};
         bool retry = false;
         {
-            Guard guard{_mutex};
+            ManageGuard guard{*this};
             Slot& s                 = _slots[token.slot];
             const bool live         = s.state == SlotState::Live && s.generation == token.generation;
             const bool quarantined  = s.state == SlotState::Quarantined && closedBy(s, token);
@@ -955,14 +1220,21 @@ private:
             // Closing.
             taken.reset();
             NativeClaim released;
-            Guard guard{_mutex};
+            ManageGuard guard{*this};
             released = releaseSlot(_slots[token.slot]);
             return {};
         }
 
-        Guard guard{_mutex};
+        ManageGuard guard{*this};
         Slot& s = _slots[token.slot];
         s.bus   = std::move(taken);
+        // Single-bus close restores on NoMutation alone (!retry only:
+        // a retry started from Quarantined, whose generation was not
+        // advanced when taken, so restoring it to Live would resurrect a
+        // quarantined bus and corrupt the generation). Unlike
+        // closeDomainImpl(), peer_unconfirmed does not quarantine here:
+        // this caller owns the one handle, gets the outcome as its
+        // return value, and retries the same close explicitly.
         if (outcome.disposition == CloseDisposition::NoMutation && !retry) {
             // Nothing changed: the handles issued for this bus stay valid.
             --s.generation;
@@ -985,7 +1257,7 @@ private:
         DomainTeardownGuard teardown_guard{*this, owner_domain_id, taken};
         bool skipped = false;
         {
-            Guard guard{_mutex};
+            ManageGuard guard{*this};
             if (domainClosing(owner_domain_id)) {
                 result.error = error::error_t::BUSY;
                 return result;
@@ -1033,7 +1305,7 @@ private:
                 taken[i].reset();
                 result.mutated = true;
                 NativeClaim released;
-                Guard guard{_mutex};
+                ManageGuard guard{*this};
                 released = releaseSlot(_slots[i]);
                 continue;
             }
@@ -1043,7 +1315,7 @@ private:
             if (outcome.peer_unconfirmed) {
                 result.peer_unconfirmed = true;
             }
-            if (outcome.disposition == CloseDisposition::NoMutation && !outcome.peer_unconfirmed) {
+            if (teardownUnchanged(outcome)) {
                 if (was_live[i]) {
                     // Kept in `taken` (the slot stays Closing) until every
                     // teardown has run. If one of those throws, the guard
@@ -1054,12 +1326,12 @@ private:
             } else {
                 result.mutated = true;
             }
-            Guard guard{_mutex};
+            ManageGuard guard{*this};
             _slots[i].bus   = std::move(taken[i]);
             _slots[i].state = SlotState::Quarantined;
         }
         {
-            Guard guard{_mutex};
+            ManageGuard guard{*this};
             for (size_t i = 0; i < kCapacity; ++i) {
                 if (!unchanged[i]) {
                     continue;
@@ -1084,6 +1356,15 @@ private:
         return result;
     }
 
+    // Restore test for closeDomainImpl() only: the teardown changed
+    // nothing and no peer state is left unconfirmed, so the bus may go
+    // back to Live with its handles still valid. closeInternal() uses
+    // the plainer NoMutation test instead (see there for why).
+    static bool teardownUnchanged(const CloseOutcome& outcome)
+    {
+        return outcome.disposition == CloseDisposition::NoMutation && !outcome.peer_unconfirmed;
+    }
+
     // A bus whose teardown succeeded, or whose lifecycle state is already Closed,
     // has no teardown left. A barrier/backend NoMutation(CLOSED) on an Open bus
     // did not close the bus and must not destroy it.
@@ -1104,7 +1385,7 @@ private:
         ~TeardownGuard()
         {
             if (_taken) {
-                Guard guard{_registry._mutex};
+                ManageGuard guard{_registry};
                 _registry._slots[_index].bus   = std::move(_taken);
                 _registry._slots[_index].state = SlotState::Quarantined;
             }
@@ -1131,7 +1412,7 @@ private:
             if (!_armed) {
                 return;
             }
-            Guard guard{_registry._mutex};
+            ManageGuard guard{_registry};
             for (size_t i = 0; i < kCapacity; ++i) {
                 if (_taken[i]) {
                     _registry._slots[i].bus   = std::move(_taken[i]);
@@ -1221,7 +1502,7 @@ private:
         {
             if (_registry != nullptr) {
                 NativeClaim released;
-                Guard guard{_registry->_mutex};
+                ManageGuard guard{*_registry};
                 Slot& s = _registry->_slots[_index];
                 if (s.state == SlotState::Constructing && s.generation == _generation) {
                     released = _registry->releaseSlot(s);
@@ -1249,14 +1530,6 @@ private:
         return s.generation == std::numeric_limits<uint32_t>::max();
     }
 
-    // Whether a binding names a native resource (an interned identity of the
-    // domain: the same resource always yields the same token while it is held).
-    static bool namesNative(const BindingDescriptor& binding)
-    {
-        return (binding.native_kind == NativeBindingKind::Native ||
-                binding.native_kind == NativeBindingKind::NativeAndPath) &&
-               binding.native.valid();
-    }
     // Whether the slot holds the native resource `claim` asks for.
     static bool holdsNative(const Slot& slot, const NativeClaim& claim)
     {
@@ -1310,6 +1583,11 @@ private:
     DomainBits _allocated_domains       = {};
     DomainBits _release_pending_domains = {};
     mutable runtime::Mutex _mutex;
+#if LHAL_REGISTRY_GATE_SHORTLOCK
+    // Guarded by _gate. Raised only by a holder of _mutex (ManageGuard).
+    mutable GateLock _gate;
+    mutable bool _managing = false;
+#endif
 };
 
 }  // namespace lhal::v2::bus

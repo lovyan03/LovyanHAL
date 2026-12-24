@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <type_traits>
 
@@ -66,6 +67,17 @@ lhal_if_v2_status_t stridedWrite(PortableSpiDisplay& disp)
 
 }  // namespace
 
+TEST(SpiPanelResources, PanelGapBoundsAndTransforms)
+{
+    auto cfg = panel();
+    EXPECT_TRUE(v2::display::detail::supportsPanelTransform(cfg));
+    cfg.setOffset(65531u, 65531u);
+    EXPECT_TRUE(v2::display::detail::validPanelBounds(cfg));
+    EXPECT_FALSE(v2::display::detail::supportsPanelTransform(cfg));
+    EXPECT_FALSE(v2::display::detail::validPanelBounds(cfg.setOffset(65532u, 0u)));
+    EXPECT_FALSE(v2::display::detail::validPanelBounds(cfg.setOffset(0u, 65532u)));
+}
+
 TEST(SpiPanelResources, UnsetGpioAndAllocatorComeFromTheBusDomain)
 {
     v2::ResourceDomain domain;
@@ -83,10 +95,12 @@ TEST(SpiPanelResources, UnsetGpioAndAllocatorComeFromTheBusDomain)
 
     const size_t default_before = v2::getLovyan_Hal().Memory.tempReleaseCount();
     ASSERT_EQ(stridedWrite(disp), LHAL_IF_V2_OK);
-    EXPECT_GT(domain.memory().tempReleaseCount(), releases_before);
-    EXPECT_EQ(v2::getLovyan_Hal().Memory.tempReleaseCount(), default_before);
-
+    EXPECT_EQ(domain.memory().tempReleaseCount(), releases_before + 1);
+    ASSERT_EQ(stridedWrite(disp), LHAL_IF_V2_OK);
+    EXPECT_EQ(domain.memory().tempReleaseCount(), releases_before + 2);
     disp.end();
+    EXPECT_EQ(domain.memory().tempReleaseCount(), releases_before + 2);
+    EXPECT_EQ(v2::getLovyan_Hal().Memory.tempReleaseCount(), default_before);
     EXPECT_FALSE(level(domain.gpio(), kBl));
     EXPECT_TRUE(hal.SPI.close(bus.value()).has_value());
     EXPECT_TRUE(hal.end().has_value());
@@ -111,16 +125,52 @@ TEST(SpiPanelResources, ExplicitAllocatorIsKept)
     PortableSpiDisplay disp;
     ASSERT_EQ(disp.begin(bus.value(), cfg), LHAL_IF_V2_OK);
     ASSERT_EQ(stridedWrite(disp), LHAL_IF_V2_OK);
-    EXPECT_GT(other.memory().tempReleaseCount(), other_before);
-    EXPECT_EQ(domain.memory().tempReleaseCount(), bus_before);
-
+    EXPECT_EQ(other.memory().tempReleaseCount(), other_before + 1);
     disp.end();
+    EXPECT_EQ(other.memory().tempReleaseCount(), other_before + 1);
+    EXPECT_EQ(domain.memory().tempReleaseCount(), bus_before);
     EXPECT_TRUE(hal.SPI.close(bus.value()).has_value());
     EXPECT_TRUE(hal.end().has_value());
     EXPECT_TRUE(other_hal.end().has_value());
 }
 
-TEST(SpiPanelResources, ZeroTempCapStagesOnTheStackOnly)
+TEST(SpiPanelResources, FallbackStageReusedUntilEnd)
+{
+    static size_t allocated, freed;
+    allocated = freed = 0;
+    v2::memory::Allocator alloc{v2::memory::FallbackOps{[](size_t size, v2::memory::usage_t) {
+                                                            ++allocated;
+                                                            return std::malloc(size);
+                                                        },
+                                                        [](void* p) {
+                                                            if (p) ++freed;
+                                                            std::free(p);
+                                                        }}};
+    v2::memory::TempBuffer held{alloc, alloc.tempPoolSize()};
+    ASSERT_TRUE(alloc.isTempPoolAllocation(held.data()));
+    v2::ResourceDomain domain;
+    v2::Hal hal{domain};
+    auto begun = hal.begin();
+    ASSERT_TRUE(begun.has_value()) << v2::error::toString(begun.error());
+    auto bus = hal.SPI.acquire(busPins());
+    ASSERT_TRUE(bus.has_value()) << v2::error::toString(bus.error());
+    auto cfg      = panel();
+    cfg.allocator = &alloc;
+    PortableSpiDisplay disp;
+    ASSERT_EQ(disp.begin(bus.value(), cfg), LHAL_IF_V2_OK);
+    ASSERT_EQ(stridedWrite(disp), LHAL_IF_V2_OK);
+    ASSERT_EQ(stridedWrite(disp), LHAL_IF_V2_OK);
+    EXPECT_EQ(allocated, 1u);
+    EXPECT_EQ(freed, 0u);
+    disp.end();
+    EXPECT_EQ(freed, 1u);
+    auto closed = hal.SPI.close(bus.value());
+    EXPECT_TRUE(closed.has_value()) << v2::error::toString(closed.error());
+    auto ended = hal.end();
+    EXPECT_TRUE(ended.has_value()) << v2::error::toString(ended.error());
+}
+
+TEST(SpiPanelResources, SubRowCapsBorrowOnlyForWholePixels)
 {
     v2::ResourceDomain domain;
     v2::Hal hal{domain};
@@ -129,12 +179,20 @@ TEST(SpiPanelResources, ZeroTempCapStagesOnTheStackOnly)
     ASSERT_TRUE(bus.has_value());
 
     SpiPanelConfig cfg           = panel();
-    cfg.temp_alloc_max_bytes     = 0u;
     const size_t releases_before = domain.memory().tempReleaseCount();
     PortableSpiDisplay disp;
-    ASSERT_EQ(disp.begin(bus.value(), cfg), LHAL_IF_V2_OK);
-    ASSERT_EQ(stridedWrite(disp), LHAL_IF_V2_OK);
-    EXPECT_EQ(domain.memory().tempReleaseCount(), releases_before);
+    for (size_t cap : {0u, 1u, 3u}) {
+        cfg.temp_alloc_max_bytes = cap;
+        ASSERT_EQ(disp.begin(bus.value(), cfg), LHAL_IF_V2_OK);
+        ASSERT_EQ(stridedWrite(disp), LHAL_IF_V2_OK);
+        ASSERT_EQ(disp.handle().fillRect({0, 0, 4, 4}, 0x00F8u), LHAL_IF_V2_OK);
+        disp.end();
+        if (cap < 2u) {
+            EXPECT_EQ(domain.memory().tempReleaseCount(), releases_before);
+        } else {
+            EXPECT_GT(domain.memory().tempReleaseCount(), releases_before);
+        }
+    }
 
     disp.end();
     EXPECT_TRUE(hal.SPI.close(bus.value()).has_value());
@@ -149,12 +207,17 @@ TEST(SpiPanelResources, ExplicitGpioGroupIsKept)
     auto bus = hal.SPI.acquire(busPins());
     ASSERT_TRUE(bus.has_value());
 
-    // A group with no device resolves no pin: BL stays low if it is used,
-    // and goes high if the bus domain's group replaced it.
+    // Neither requested pin can be resolved through the explicit group.
     v2::gpio::GPIOGroup empty{nullptr};
     SpiPanelConfig cfg = panel();
     cfg.gpio           = &empty;
     PortableSpiDisplay disp;
+    cfg.pin_bl = -1;
+    EXPECT_LT(disp.begin(bus.value(), cfg), 0);
+    cfg.pin_rst = -1;
+    cfg.pin_bl  = kBl;
+    EXPECT_LT(disp.begin(bus.value(), cfg), 0);
+    cfg.pin_bl = -1;
     ASSERT_EQ(disp.begin(bus.value(), cfg), LHAL_IF_V2_OK);
     EXPECT_FALSE(level(domain.gpio(), kBl));
 

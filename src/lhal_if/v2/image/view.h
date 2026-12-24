@@ -4,7 +4,7 @@
  *
  * Rules:
  * - Header-only, zero external dependencies (C11 / C++17 compatible).
- * - Byte-frozen for a given LHAL_IF_V2_IMAGE_VIEW_ABI_ID per target ABI.
+ * - Byte-fixed for a given LHAL_IF_V2_IMAGE_VIEW_ABI_ID per target ABI.
  * - `stride_bytes` MUST be non-zero for any non-empty view (0 is rejected as
  *   LHAL_IF_V2_INVALID_ARGUMENT to avoid sub-view pitch ambiguity).
  * - For negative `stride_bytes` (bottom-up buffers), `data` MUST point to the

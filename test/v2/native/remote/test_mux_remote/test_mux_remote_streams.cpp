@@ -5,6 +5,360 @@ using namespace test_mux_remote;
 
 namespace {
 
+class StreamRxDeadline : public ::testing::Test {
+protected:
+    static constexpr size_t bytes    = 10 * frame::kMaxDataPayload;
+    static constexpr uint32_t budget = 350;
+    SessionPair pair;
+    EchoUARTBus device;
+    uart::Accessor accessor;
+    uint8_t scratch[remote::kMaxScriptSize];
+    remote::Server server{{scratch, sizeof(scratch)}};
+    remote::RemoteServerHandler handler{};
+    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    uint8_t other_bytes[32]{};
+    data::MemorySink other{other_bytes, sizeof(other_bytes)};
+    uint8_t other_id = 0xFF;
+    size_t polls     = 0;
+    size_t chunks    = 10;
+    size_t pings     = 0;
+    bool drop_pong   = false;
+    bool fail_last   = false;
+
+    struct TimedSink : data::MemorySink {
+        using MemorySink::MemorySink;
+        std::optional<uint32_t> last_rx_ms;
+        size_t fail_at  = SIZE_MAX;
+        size_t accepted = 0;
+        result_t<void> commit(size_t n) override
+        {
+            auto r = MemorySink::commit(n);
+            if (r.has_value() && n) last_rx_ms = static_cast<uint32_t>(lhal::v2::runtime::millis());
+            accepted = r.has_value() ? n : 0;
+            // Keeps the bytes and still fails, like a writer whose flush fails.
+            if (written() == fail_at) return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+            return r;
+        }
+        size_t partialCommitAccepted() const override
+        {
+            return accepted;
+        }
+        bool commitNeverFails() const override
+        {
+            return false;
+        }
+    };
+
+    void pump()
+    {
+        auto serviced = adapter.service();
+        ASSERT_TRUE(serviced.has_value()) << error::toString(serviced.error());
+        if (!server.hasPendingStreams()) return;
+        // One real UART chunk per tick. Ten ticks exceed the call budget
+        // while each gap stays well below it. Keep servicing Ping throughout.
+        std::this_thread::sleep_for(std::chrono::milliseconds(65));
+        ++polls;
+        if (polls <= chunks || polls > 16) {
+            auto polled = remote::RemoteServerHandler::poll(&handler, pair.enc_b);
+            ASSERT_TRUE(polled.has_value()) << error::toString(polled.error());
+        } else if (other_id != 0xFF) {
+            const uint8_t value = 42;
+            auto sent           = pair.enc_b.writeFrame(frame::Kind::Data, other_id, {&value, 1});
+            ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
+        }
+        serviced = adapter.service();
+        ASSERT_TRUE(serviced.has_value()) << error::toString(serviced.error());
+    }
+
+    void run(bool live, bool concurrent)
+    {
+        uart::AccessConfig cfg{};
+        cfg.baud_rate          = 921600;
+        cfg.first_byte_timeout = bus::WaitFor::ms(100);
+        auto bound             = accessor.bind(device);
+        ASSERT_TRUE(bound.has_value()) << error::toString(bound.error());
+        auto configured = accessor.setConfig(cfg);
+        ASSERT_TRUE(configured.has_value()) << error::toString(configured.error());
+        auto registered = server.registerUART(0, accessor);
+        ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
+        device.rx_queue.assign(bytes, 0x53);
+        handler.server             = &server;
+        handler.advertise_liveness = live;
+        handler.max_inflight       = concurrent ? 2 : 1;
+        adapter.setHandler(
+            [](void* ctx, frame::Kind kind, uint8_t seq, data::ConstDataSpan payload, data::MuxFrameEncoder& enc,
+               data::MuxFrameDecoder& dec) -> result_t<void> {
+                auto& self = *static_cast<StreamRxDeadline*>(ctx);
+                if (kind == frame::Kind::Ping) {
+                    ++self.pings;
+                    if (self.drop_pong) return {};
+                }
+                return remote::RemoteServerHandler::handler(&self.handler, kind, seq, payload, enc, dec);
+            },
+            this);
+        session.setPeerPoll([](void* ctx) { static_cast<StreamRxDeadline*>(ctx)->pump(); }, this);
+        auto config                = session.getConfig();
+        config.response_timeout_ms = 160;
+        session.setConfig(config);
+        auto hello = session.hello();
+        ASSERT_TRUE(hello.has_value()) << error::toString(hello.error());
+        ASSERT_EQ(session.peerSupportsLiveness(), live);
+        ASSERT_EQ(session.peerSupportsConcurrent(), live && concurrent);
+        if (chunks < 10) {
+            other_id = session.attachStream(nullptr, &other);
+            ASSERT_NE(other_id, 0xFF);
+        }
+        uint8_t buf[bytes]{};
+        TimedSink dst{buf, sizeof(buf)};
+        if (fail_last) dst.fail_at = bytes;
+        const uint32_t start = static_cast<uint32_t>(lhal::v2::runtime::millis());
+        if (concurrent && !live) {
+            // The transfer helper negotiates concurrency only with live peers.
+            // Exercise the unmonitored session branch directly.
+            auto encode = [](void*, uint8_t id, data::DataSpan out) -> result_t<size_t> {
+                data::MemorySink script{out};
+                bytecode::BytecodeEncoder encoder{script};
+                auto r = encoder.streamTransfer(types::bus_kind_t::UART, 0, id, 0, bytes, {});
+                if (r.has_value()) r = encoder.end();
+                if (!r.has_value()) return lhal::v2::make_unexpected(r.error());
+                return script.written();
+            };
+            uint8_t response[frame::kMaxPayload];
+            auto r = session.requestStreamConcurrent(encode, nullptr, nullptr, &dst, {response, sizeof(response)},
+                                                     budget, nullptr, nullptr, nullptr, nullptr,
+                                                     types::bus_kind_t::UART, 0, nullptr, &dst.last_rx_ms);
+            ASSERT_TRUE(r.has_value()) << error::toString(r.error());
+        } else {
+            auto r = remote::remoteTransferWire(session.sharedHandle(), types::bus_kind_t::UART, 0, {}, {}, nullptr, 0,
+                                                &dst, bytes, 100);
+            if (chunks < 10 || drop_pong) {
+                ASSERT_FALSE(r.has_value());
+                EXPECT_EQ(r.error(), error::error_t::TIMEOUT_ERROR);
+            } else if (fail_last) {
+                ASSERT_FALSE(r.has_value());
+                EXPECT_EQ(r.error(), error::error_t::IO_ERROR);
+            } else {
+                ASSERT_TRUE(r.has_value()) << error::toString(r.error());
+                EXPECT_EQ(r->rx, bytes);
+            }
+        }
+        const uint32_t now = static_cast<uint32_t>(lhal::v2::runtime::millis());
+        if (live) EXPECT_GT(pings, 0u);
+        if (drop_pong) {
+            EXPECT_GT(dst.written(), 0u);
+            EXPECT_LT(dst.written(), bytes);
+        } else if (chunks < 10) {
+            EXPECT_EQ(dst.written(), chunks * frame::kMaxDataPayload);
+            EXPECT_GT(other.written(), 0u);
+            const auto idle = now - dst.last_rx_ms.value_or(start);
+            EXPECT_GE(idle, budget - 2);
+            // No upper bound: a slow machine only stretches it. Were other
+            // traffic to extend the deadline, the transfer would resume and
+            // succeed, which the checks above reject.
+            session.detachStream(other_id);
+        } else {
+            EXPECT_GT(now - start, budget);
+            EXPECT_EQ(dst.written(), bytes);
+            EXPECT_TRUE(std::all_of(buf, buf + bytes, [](uint8_t b) { return b == 0x53; }));
+        }
+    }
+};
+
+TEST_F(StreamRxDeadline, Unmonitored)
+{
+    run(false, false);
+}
+
+TEST_F(StreamRxDeadline, Monitored)
+{
+    run(true, false);
+}
+
+TEST_F(StreamRxDeadline, ConcurrentMonitored)
+{
+    run(true, true);
+}
+
+TEST_F(StreamRxDeadline, ConcurrentUnmonitored)
+{
+    run(false, true);
+}
+
+TEST_F(StreamRxDeadline, StalledAfterProgress)
+{
+    chunks = 4;
+    run(true, true);
+}
+
+TEST_F(StreamRxDeadline, OtherDataAndPongCannotExtendFirstByteWait)
+{
+    chunks = 0;
+    run(true, false);
+}
+
+TEST_F(StreamRxDeadline, MissingPongStillTimesOut)
+{
+    drop_pong = true;
+    run(true, true);
+}
+
+TEST_F(StreamRxDeadline, SinkFailureAfterTakingTheLastBytesIsReported)
+{
+    fail_last = true;
+    run(true, true);
+}
+
+class BlockedServerOutput : public ::testing::Test {
+protected:
+    SessionPair pair;
+    EchoUARTBus device;
+    uart::AccessConfig cfg{};
+    uart::Accessor accessor;
+    uint8_t scratch[remote::kMaxScriptSize];
+    remote::Server server{{scratch, sizeof(scratch)}};
+    remote::RemoteServerHandler handler{};
+    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
+    MuxFrameCapture capture;
+    uint8_t received[4]{};
+    data::MemorySink rx{received, sizeof(received)};
+
+    void SetUp() override
+    {
+        handler.server = &server;
+        adapter.setHandler(&remote::RemoteServerHandler::handler, &handler);
+        adapter.setPollHandler(&remote::RemoteServerHandler::poll, &handler);
+        pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
+        ASSERT_TRUE(pair.dec_a.setSink(2, rx));
+        auto full = pair.wire_ba.sink().reserve(pair.wire_ba.free());
+        ASSERT_TRUE(full.has_value()) << error::toString(full.error());
+        auto committed = pair.wire_ba.sink().commit(full->size);
+        ASSERT_TRUE(committed.has_value()) << error::toString(committed.error());
+        ASSERT_EQ(pair.wire_ba.free(), 0u);
+    }
+
+    void fill(size_t free)
+    {
+        for (size_t i = free; i < data::BlockSource::kMaxBlocks; ++i) {
+            auto queued = pair.enc_b.writeDelimiter();
+            ASSERT_TRUE(queued.has_value()) << error::toString(queued.error());
+        }
+    }
+
+    void ping(uint8_t seq)
+    {
+        auto queued = pair.enc_a.writeFrame(frame::Kind::Ping, seq, {});
+        ASSERT_TRUE(queued.has_value()) << error::toString(queued.error());
+        SessionPair::transfer(pair.enc_a.output(), pair.wire_ab.sink());
+        auto serviced = adapter.service();
+        ASSERT_TRUE(serviced.has_value()) << error::toString(serviced.error());
+        EXPECT_EQ(pair.wire_ab.buffered(), 0u);
+    }
+
+    void drain()
+    {
+        for (int i = 0; i < 2; ++i) {
+            auto serviced = adapter.service();
+            ASSERT_TRUE(serviced.has_value()) << error::toString(serviced.error());
+            pumpValue(pair.dec_a, pair.wire_ba.source());
+        }
+        EXPECT_EQ(pair.enc_b.output().blockCount(), 0u);
+    }
+
+    void receiveUnderPressure(size_t free)
+    {
+        cfg.baud_rate          = 921600;
+        cfg.first_byte_timeout = bus::WaitFor::ms(100);
+        auto bound             = accessor.bind(device);
+        ASSERT_TRUE(bound.has_value()) << error::toString(bound.error());
+        auto configured = accessor.setConfig(cfg);
+        ASSERT_TRUE(configured.has_value()) << error::toString(configured.error());
+        auto registered = server.registerUART(0, accessor);
+        ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
+        device.rx_queue = {0x53};
+        uint8_t buf[remote::kMaxScriptSize];
+        data::MemorySink script{buf, sizeof(buf)};
+        bytecode::BytecodeEncoder encoder{script};
+        auto encoded = encoder.streamTransfer(types::bus_kind_t::UART, 0, 2, 0, 1, {});
+        if (encoded.has_value()) encoded = encoder.end();
+        ASSERT_TRUE(encoded.has_value()) << error::toString(encoded.error());
+        auto handled = handleScript(handler, 7, {buf, script.written()}, pair.enc_b, pair.dec_b);
+        ASSERT_TRUE(handled.has_value()) << error::toString(handled.error());
+        fill(free);
+        ping(9);
+        EXPECT_EQ(device.read_calls, free == 3 ? 1u : 0u);
+        EXPECT_TRUE(server.hasPendingStreams());
+        pair.wire_ba.reset();
+        drain();
+        EXPECT_FALSE(server.hasPendingStreams());
+        uint8_t seq;
+        EXPECT_EQ(handler.encodeActiveSeqs(&seq, 1), 0u);
+        EXPECT_EQ(device.read_calls, 1u);
+        ASSERT_EQ(rx.written(), 1u);
+        EXPECT_EQ(received[0], 0x53);
+        size_t pongs = 0, responses = 0;
+        for (const auto& f : capture.frames) {
+            if (f.kind == frame::Kind::Pong) {
+                ++pongs;
+                EXPECT_EQ(f.seq, 9);
+                EXPECT_EQ(f.payload, (std::vector<uint8_t>{7}));
+            } else if (f.kind == frame::Kind::Response) {
+                ++responses;
+                EXPECT_EQ(f.seq, 7);
+                remote::ResponseDecoder decoder;
+                auto decoded = decoder.decode({f.payload.data(), f.payload.size()});
+                ASSERT_TRUE(decoded.has_value()) << error::toString(decoded.error());
+                EXPECT_EQ(decoder.reportedStatus(), error::error_t::OK);
+            }
+        }
+        EXPECT_EQ(pongs, 1u);
+        EXPECT_EQ(responses, 1u);
+    }
+};
+
+TEST_F(BlockedServerOutput, DataWaitsBeforeReading)
+{
+    receiveUnderPressure(2);
+}
+
+TEST_F(BlockedServerOutput, CompletedReadDefersResponseAcrossPing)
+{
+    receiveUnderPressure(3);
+}
+
+TEST_F(BlockedServerOutput, PongCanUseEitherControlSlot)
+{
+    fill(2);
+    ping(8);
+    // Credit must leave the last slot for the next Pong.
+    ASSERT_EQ(pair.enc_b.output().blockCount(), data::BlockSource::kMaxBlocks - 1);
+    ping(9);
+    pair.wire_ba.reset();
+    drain();
+    std::vector<uint8_t> pongs;
+    for (const auto& f : capture.frames) {
+        if (f.kind == frame::Kind::Pong) pongs.push_back(f.seq);
+    }
+    EXPECT_EQ(pongs, (std::vector<uint8_t>{8, 9}));
+}
+
+TEST_F(BlockedServerOutput, FullQueueDropsOnlyCurrentPong)
+{
+    fill(0);
+    ping(8);
+    pair.wire_ba.reset();
+    drain();
+    ping(9);
+    drain();
+    size_t pongs = 0;
+    for (const auto& f : capture.frames) {
+        if (f.kind != frame::Kind::Pong) continue;
+        ++pongs;
+        EXPECT_EQ(f.seq, 9);
+    }
+    EXPECT_EQ(pongs, 1u);
+}
+
 TEST(RemoteServerStreamTransfer, I2SWriteReachesRegisteredBusAndCompletes)
 {
     SessionPair pair;
@@ -786,11 +1140,17 @@ public:
 };
 class RemoteSpiContext : public spi::MasterAccessor {
 public:
-    using spi::MasterAccessor::MasterAccessor;
+    RemoteSpiContext(spi::IBus& bus, const spi::MasterAccessConfig& cfg)
+        : spi::MasterAccessor{bus, cfg}, _probe_context{makeOperationContext(cfg)}
+    {
+    }
     auto& context()
     {
-        return _context;
+        return _probe_context;
     }
+
+private:
+    bus::OperationContext<spi::MasterAccessConfig> _probe_context;
 };
 TEST(RemoteAtomicTransfer, UnopenedSpiCloseOwnsNoTermination)
 {
@@ -1143,6 +1503,87 @@ TEST(RemoteTransferWire, IndependentI2cProbeIgnoresUnrepresentableStallLimit)
     EXPECT_EQ(empty.error(), error::error_t::UNSUPPORTED);
     ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
     EXPECT_EQ(device_bus.probe_calls, 1u);
+}
+
+// Reading a full output queue before returning would leave the wire idle for
+// as long as the bus takes to deliver it.
+TEST(RemoteServerStreamTransfer, ReceivedDataIsHandedOverInSmallBatches)
+{
+    RecordingI2SBus device{64};
+    device.read_available = SIZE_MAX;
+    i2s::AccessConfig cfg{};
+    cfg.sample_rate_hz  = 16000;
+    cfg.bits_per_sample = 16;
+    cfg.channels        = 1;
+    i2s::RxAccessor accessor{device, cfg};
+
+    SessionPair pair;
+    uint8_t scratch[remote::kMaxScriptSize];
+    remote::Server server{{scratch, sizeof(scratch)}};
+    remote::RemoteServerHandler handler{};
+    handler.server = &server;
+    ASSERT_TRUE(server.registerI2S(0, accessor).has_value());
+
+    constexpr size_t kChunks = 14;
+    uint8_t script_buf[remote::kMaxScriptSize];
+    data::MemorySink script{script_buf, sizeof(script_buf)};
+    bytecode::BytecodeEncoder encoder{script};
+    ASSERT_TRUE(
+        encoder.streamTransfer(types::bus_kind_t::I2S, 0, 1, 0, kChunks * frame::kMaxDataPayload, {}).has_value());
+    ASSERT_TRUE(encoder.end().has_value());
+    ASSERT_TRUE(handleScript(handler, 21, {script_buf, script.written()}, pair.enc_b, pair.dec_b).has_value());
+
+    for (const size_t chunks_so_far : {size_t{6}, size_t{12}, kChunks}) {
+        EXPECT_TRUE(server.hasPendingStreams());
+        ASSERT_TRUE(server.poll(pair.enc_b, 1).has_value());
+        EXPECT_EQ(device.read_calls, chunks_so_far);
+    }
+    EXPECT_FALSE(server.hasPendingStreams());
+}
+
+// Streams sharing the link take turns in smaller batches than a lone one.
+TEST(RemoteServerStreamTransfer, ConcurrentReceivesTakeTurnsEveryFourFrames)
+{
+    RecordingI2SBus device_a{64};
+    RecordingI2SBus device_b{64};
+    device_a.read_available = SIZE_MAX;
+    device_b.read_available = SIZE_MAX;
+    i2s::AccessConfig cfg{};
+    cfg.sample_rate_hz  = 16000;
+    cfg.bits_per_sample = 16;
+    cfg.channels        = 1;
+    i2s::RxAccessor accessor_a{device_a, cfg};
+    i2s::RxAccessor accessor_b{device_b, cfg};
+
+    SessionPair pair;
+    uint8_t scratch[remote::kMaxScriptSize];
+    remote::Server server{{scratch, sizeof(scratch)}};
+    remote::RemoteServerHandler handler{};
+    handler.server = &server;
+    ASSERT_TRUE(server.registerI2S(0, accessor_a).has_value());
+    ASSERT_TRUE(server.registerI2S(1, accessor_b).has_value());
+
+    constexpr size_t kChunks = 8;
+    for (uint8_t id = 0; id < 2; ++id) {
+        uint8_t script_buf[remote::kMaxScriptSize];
+        data::MemorySink script{script_buf, sizeof(script_buf)};
+        bytecode::BytecodeEncoder encoder{script};
+        ASSERT_TRUE(encoder
+                        .streamTransfer(types::bus_kind_t::I2S, id, static_cast<uint8_t>(id + 1), 0,
+                                        kChunks * frame::kMaxDataPayload, {})
+                        .has_value());
+        ASSERT_TRUE(encoder.end().has_value());
+        ASSERT_TRUE(
+            handleScript(handler, static_cast<uint8_t>(21 + id), {script_buf, script.written()}, pair.enc_b, pair.dec_b)
+                .has_value());
+    }
+
+    for (const size_t chunks_so_far : {size_t{4}, kChunks}) {
+        ASSERT_TRUE(server.poll(pair.enc_b, 1).has_value());
+        EXPECT_EQ(device_a.read_calls, chunks_so_far);
+        EXPECT_EQ(device_b.read_calls, chunks_so_far);
+    }
+    EXPECT_FALSE(server.hasPendingStreams());
 }
 
 TEST(RemoteServerStreamTransfer, HelloAbortsPendingStream)

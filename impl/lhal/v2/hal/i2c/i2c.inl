@@ -41,6 +41,9 @@ result_t<void> detail::StreamTx::start(MasterAccessor& accessor, const TransferD
     if (!supported(accessor.getBus())) {
         return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
     }
+    if (desc.prefix_len > TransferDesc::PREFIX_CAPACITY) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     ++accessor._next_transfer_id;
     if (accessor._next_transfer_id == 0) {
         ++accessor._next_transfer_id;
@@ -281,6 +284,9 @@ lhal::v2::result_t<bus::TransferStatus> MasterAccessor::getLastTransferStatus(vo
 result_t<bus::TransferTotals> MasterAccessor::transfer(const TransferDesc& desc, data::ConstDataSpan src_bytes,
                                                        data::DataSpan dst_bytes)
 {
+    if ((src_bytes.size != 0 && src_bytes.data == nullptr) || (dst_bytes.size != 0 && dst_bytes.data == nullptr)) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     if (!_inOperationAccess()) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -350,6 +356,9 @@ result_t<bus::TransferTotals> MasterAccessor::startTransfer(const TransferDesc& 
 result_t<bus::TransferTotals> MasterAccessor::transferSync(const TransferDesc& desc, data::ConstDataSpan src_bytes,
                                                            data::DataSpan dst_bytes)
 {
+    if ((src_bytes.size != 0 && src_bytes.data == nullptr) || (dst_bytes.size != 0 && dst_bytes.data == nullptr)) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     data::MemorySource tx_src{src_bytes};
     data::MemorySink rx_dst{dst_bytes};
     return transferSync(desc, (src_bytes.size > 0) ? &tx_src : nullptr, src_bytes.size,
@@ -496,6 +505,14 @@ lhal::v2::result_t<void> IBus::transfer(bus::OperationContext<MasterAccessConfig
 {
     if (!_operation_slot.valid(context, this, _lock_owner)) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    if (desc.prefix_len > TransferDesc::PREFIX_CAPACITY) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    // Refuse an out-of-range target address for every backend alike, so a
+    // remote backend never puts one on its wire.
+    if (context.config.address > (context.config.address_is_10bit ? 0x03FFu : 0x007Fu)) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     // The caller may still hold an explicit Access from a failed transfer.
     // Check the current wire state before issuing another START there too.

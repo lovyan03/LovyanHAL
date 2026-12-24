@@ -255,7 +255,12 @@ public:
 
 private:
     static uintptr_t ownerCookie(const SlaveQueue* queue);
-    static uint32_t used(uint32_t producer, uint32_t consumer);
+    // Counters run modulo 2 * capacity (0 when capacity is 0), never modulo
+    // 2^32: for a non-power-of-two capacity the 2^32 wrap would make
+    // offset % capacity jump, while 2 * capacity is always a multiple of
+    // capacity, so ring indices stay continuous across the counter wrap.
+    static uint32_t used(uint32_t producer, uint32_t consumer, uint32_t capacity);
+    static uint32_t advanceCounter(uint32_t counter, uint32_t amount, uint32_t capacity);
     static void copyInto(uint8_t* storage, uint32_t capacity, uint32_t offset, const uint8_t* src, uint32_t size);
     static void copyOut(const uint8_t* storage, uint32_t capacity, uint32_t offset, uint8_t* dst, uint32_t size);
     static uint32_t saturatingAdd(std::atomic<uint32_t>& target, uint32_t increment);

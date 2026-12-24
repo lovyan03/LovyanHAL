@@ -3,7 +3,7 @@
 #define LHAL_PLATFORM_CHECKER_HPP
 
 // v2 platform detection. All macros carry the LHAL_V2_ prefix so that a
-// translation unit may include both generation entries: the frozen v0 tree
+// translation unit may include both generation entries: the legacy v0 tree
 // owns the unprefixed LHAL_TARGET_PLATFORM_* / LHAL_PLATFORM_NUMBER_*
 // names (hal/v0/platform_checker.hpp) and must keep seeing its own values
 // (only the NAMES are generation-shared concerns; v2 ids deliberately do

@@ -48,6 +48,9 @@ constexpr OperationStateFlags& operator|=(OperationStateFlags& lhs, OperationSta
 }
 
 struct OperationRuntime {
+    // Start of the current budget. It can stay 0 while the budget is
+    // unbounded and on a failed begin, so never subtract it directly: take
+    // elapsed and remaining time from remainingWait() / remainingTimeout().
     uint64_t started_us = 0;
     Wait budget{WaitFor::us(0)};
     // A one-shot call can carry its local acquisition deadline up to the

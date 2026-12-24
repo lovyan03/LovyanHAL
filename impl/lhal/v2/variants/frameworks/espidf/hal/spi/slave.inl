@@ -85,23 +85,9 @@ result_t<void> SpiSlaveBus_espidf::init(const spi::SlaveBusConfig& cfg)
         return reset;
     }
 
-    // Classic ESP32 DMA may overwrite the final word for a non-word-sized
-    // receive. Keep the public wire bound at 32767 while reserving its padded
-    // storage extent so that documented driver behavior stays in-bounds.
-    // Bus-lifetime storage must leave the pool available to shorter allocations.
-    decltype(_tx_bounce) tx{static_cast<uint8_t*>(memory::detail::allocateEspidfTemp(kBounceStorageCapacity))};
-    if (!tx) {
-        return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-    }
-    decltype(_rx_bounce) rx{static_cast<uint8_t*>(memory::detail::allocateEspidfTemp(kBounceStorageCapacity))};
-    if (!rx) {
-        return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-    }
-    _tx_bounce = std::move(tx);
-    _rx_bounce = std::move(rx);
-
     _config     = cfg;
     _host       = host;
+    _controller = static_cast<int8_t>(static_cast<int>(host) - static_cast<int>(SPI2_HOST));
     _configured = true;
     _driver_broken.store(false, std::memory_order_release);
     auto initialized = markInitializationSucceeded(false);
@@ -127,7 +113,9 @@ bus::CloseOutcome SpiSlaveBus_espidf::teardownBackend(void)
     deleteStoppedWorker();
     _tx_bounce.reset();
     _rx_bounce.reset();
-    _configured = false;
+    _bounce_capacity = 0;
+    _configured      = false;
+    _controller      = -1;
     _driver_broken.store(false, std::memory_order_release);
     return bus::CloseOutcome::success();
 }
@@ -151,6 +139,26 @@ result_t<void> SpiSlaveBus_espidf::beginOperationBackend(bus::OperationContext<s
     }
     if (context.config.transaction_bytes == 0 || context.config.transaction_bytes > kBounceCapacity) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    // Cover both the SDK descriptor and the final word written by classic ESP32 DMA.
+    const size_t required = (descriptorBytes(context.config.transaction_bytes) + 3u) & ~size_t{3u};
+    if (required > _bounce_capacity) {
+        // No driver or worker owns these buffers. Avoid holding two pairs during growth.
+        _tx_bounce.reset();
+        _rx_bounce.reset();
+        _bounce_capacity = 0;
+        decltype(_tx_bounce) tx{static_cast<uint8_t*>(memory::detail::allocateEspidfTemp(required))};
+        if (!tx) {
+            return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+        decltype(_rx_bounce) rx{static_cast<uint8_t*>(memory::detail::allocateEspidfTemp(required))};
+        if (!rx) {
+            return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+        _tx_bounce = std::move(tx);
+        _rx_bounce = std::move(rx);
+
+        _bounce_capacity = required;
     }
     _callback_state = new (std::nothrow) OperationState;
     if (_callback_state == nullptr) {

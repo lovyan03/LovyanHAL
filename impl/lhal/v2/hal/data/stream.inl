@@ -80,7 +80,19 @@ lhal::v2::result_t<ConstDataSpan> StreamSource::peek(size_t max_len)
     // `readableBytes()` first.
     const size_t want = std::min(max_len, _scratch.size);
     if (want > buffered() && _filled < _scratch.size) {
-        const size_t capacity = _scratch.size - _filled;
+        // Ask for the missing bytes plus whatever has already arrived, never
+        // for the whole free scratch: a reader that collects until its
+        // request is filled (UART) would otherwise hold complete frames back
+        // while a steady stream fills the buffer. `_head` is 0 here, so the
+        // missing part always fits. A count of zero while bytes have
+        // arrived is not harmless: this read then asks only for the
+        // missing bytes, so throttling happens (see the contract in
+        // stream.hpp). A failed count is treated as zero here; a real
+        // stream error is reported by the read itself.
+        const size_t missing  = want - buffered();
+        auto readable         = _reader->readableBytes();
+        const size_t arrived  = readable.has_value() ? readable.value() : size_t{0};
+        const size_t capacity = std::min(_scratch.size - _filled, std::max(missing, arrived));
         auto got              = _reader->read(DataSpan{_scratch.data + _filled, capacity});
         if (!got.has_value()) {
             return lhal::v2::make_unexpected(got.error());
@@ -125,6 +137,23 @@ lhal::v2::result_t<void> StreamSource::advance(size_t N)
         return drainSkip(false);
     }
     return {};
+}
+
+size_t StreamSource::readyBytes(size_t max_len)
+{
+    if (_faulted || _reader == nullptr) {
+        return max_len;  // peek() answers at once
+    }
+    if (_pending_skip > 0) {
+        return 0;
+    }
+    const size_t limit = std::min(max_len, _scratch.size);
+    if (buffered() >= limit) {
+        return limit;
+    }
+    auto readable = _reader->readableBytes();
+    // A failed count is left for the next read to report.
+    return readable.has_value() ? std::min(limit, buffered() + std::min(limit, readable.value())) : buffered();
 }
 
 bool StreamSource::eof() const

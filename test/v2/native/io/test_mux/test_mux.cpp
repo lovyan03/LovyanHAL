@@ -4,7 +4,9 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <LovyanHAL_remote.hpp>
+#include <lhal/v2/hal/data/waiting_fifo.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -968,6 +970,35 @@ private:
     std::vector<uint8_t> _bytes;
 };
 
+// Accepts every byte and still reports a failure, as a buffered writer does
+// when its flush fails.
+class FailAfterAcceptSink : public PartialCommitSink {
+public:
+    using PartialCommitSink::PartialCommitSink;
+    lhal::v2::result_t<void> commit(size_t N) override
+    {
+        (void)PartialCommitSink::commit(N);
+        return lhal::v2::make_unexpected(lhal::v2::error::error_t::IO_ERROR);
+    }
+};
+
+TEST(MuxFrameDecoder, FullyAcceptedFrameIsNotWrittenAgainAfterCommitError)
+{
+    data::MuxFrameDecoder dec{memory::defaultAllocator()};
+    FailAfterAcceptSink sink{64};
+    ASSERT_TRUE(dec.setSink(3, sink));
+    const uint8_t payload[4] = {1, 2, 3, 4};
+    uint8_t wire[frame::kMaxFrameSize];
+    auto encoded = frame::encodeData({wire, sizeof(wire)}, 3, {payload, sizeof(payload)});
+    ASSERT_TRUE(encoded.has_value());
+    data::MemorySource wire_src{wire, encoded.value()};
+    for (int i = 0; i < 4; ++i) {
+        pumpValue(dec, wire_src);
+    }
+    EXPECT_EQ(sink.bytes(), (std::vector<uint8_t>{1, 2, 3, 4}));
+    EXPECT_EQ(dec.dataFramesConsumedTotal(), 1u);
+}
+
 TEST(MuxFrameDecoder, DeliverDataCountsPartiallyAcceptedCommitPrefix)
 {
     auto& alloc = memory::defaultAllocator();
@@ -1136,6 +1167,159 @@ TEST(MuxFrameDecoder, LonePaddingBeforeAFrameInTheNextReadStaysPadding)
     }
     EXPECT_EQ(counter.pongs, 2u);
     EXPECT_EQ(counter.last_seq, 4u);
+}
+
+// A byte stream that, like a UART, waits whenever a read asks for more than
+// has arrived. The decoder's caller does nothing else during such a wait.
+class WaitingReader : public data::StreamReader {
+public:
+    void feed(const uint8_t* bytes, size_t len)
+    {
+        _pending.insert(_pending.end(), bytes, bytes + len);
+    }
+    lhal::v2::result_t<size_t> read(data::DataSpan dst) override
+    {
+        const size_t n = std::min(dst.size, _pending.size());
+        if (n < dst.size) {
+            ++waits;
+            last_missing = dst.size - n;
+        }
+        std::memcpy(dst.data, _pending.data(), n);
+        _pending.erase(_pending.begin(), _pending.begin() + static_cast<ptrdiff_t>(n));
+        return n;
+    }
+    lhal::v2::result_t<size_t> readableBytes() override
+    {
+        return _pending.size();
+    }
+
+    size_t waits        = 0;
+    size_t last_missing = 0;
+
+private:
+    std::vector<uint8_t> _pending;
+};
+
+class MuxDecoderOnWaitingStream : public ::testing::Test {
+protected:
+    MuxDecoderOnWaitingStream()
+    {
+        dec.setFrameHandler(
+            [](void* ctx, const frame::View& view) { static_cast<std::vector<uint8_t>*>(ctx)->push_back(view.b3); },
+            &seen);
+    }
+    static std::vector<uint8_t> ping(uint8_t seq, size_t payload_size = 0)
+    {
+        std::vector<uint8_t> payload(payload_size, 0xA5);
+        std::vector<uint8_t> wire(frame::kMaxFrameSize);
+        auto len =
+            frame::encodeChecked({wire.data(), wire.size()}, frame::Kind::Ping, seq, {payload.data(), payload.size()});
+        EXPECT_TRUE(len.has_value());
+        wire.resize(len.has_value() ? len.value() : 0);
+        return wire;
+    }
+    void feed(const std::vector<uint8_t>& bytes)
+    {
+        reader.feed(bytes.data(), bytes.size());
+    }
+
+    WaitingReader reader;
+    std::array<uint8_t, 1024> scratch{};
+    data::StreamSource wire{reader, data::DataSpan{scratch.data(), scratch.size()}};
+    data::MuxFrameDecoder dec;
+    std::vector<uint8_t> seen;
+};
+
+// Short frames queue up behind one another while the caller is busy. Waiting
+// for a longest-possible frame each time would add a read timeout to each.
+TEST_F(MuxDecoderOnWaitingStream, FramesThatHaveArrivedAreHandledWithoutWaiting)
+{
+    for (uint8_t i = 1; i <= 5; ++i) feed(ping(i, 2));
+
+    EXPECT_EQ(pumpValue(dec, wire), 5u);
+    EXPECT_EQ(seen, (std::vector<uint8_t>{1, 2, 3, 4, 5}));
+    EXPECT_EQ(reader.waits, 0u);
+}
+
+// Under a steady stream the next frame has usually arrived in part. Waiting for
+// it would keep the caller from answering the one it already has.
+TEST_F(MuxDecoderOnWaitingStream, PumpReturnsRatherThanWaitForTheRestOfTheNextFrame)
+{
+    const auto second = ping(2, 200);
+    for (size_t arrived : {size_t{1}, size_t{2}, size_t{100}, second.size() - 1}) {
+        seen.clear();
+        reader.waits = 0;
+        feed(ping(1, 200));
+        reader.feed(second.data(), arrived);
+        EXPECT_EQ(pumpValue(dec, wire), 1u) << arrived;
+        EXPECT_EQ(reader.waits, 0u) << arrived;
+
+        reader.feed(second.data() + arrived, second.size() - arrived);
+        EXPECT_EQ(pumpValue(dec, wire), 1u) << arrived;
+        EXPECT_EQ(seen, (std::vector<uint8_t>{1, 2})) << arrived;
+        EXPECT_EQ(reader.waits, 0u) << arrived;
+    }
+}
+
+TEST_F(MuxDecoderOnWaitingStream, FirstWaitAsksOnlyForTheMissingPartOfTheFrame)
+{
+    const auto wire_bytes = ping(7, 20);
+    reader.feed(wire_bytes.data(), 5);
+    EXPECT_EQ(pumpValue(dec, wire), 0u);
+    EXPECT_EQ(reader.last_missing, wire_bytes.size() - 5);
+
+    reader.feed(wire_bytes.data() + 5, wire_bytes.size() - 5);
+    EXPECT_EQ(pumpValue(dec, wire), 1u);
+    EXPECT_EQ(seen, (std::vector<uint8_t>{7}));
+}
+
+TEST_F(MuxDecoderOnWaitingStream, ScratchSmallerThanTheFrameDoesNotWaitAgainAfterProgress)
+{
+    std::array<uint8_t, 64> small{};
+    data::StreamSource narrow{reader, data::DataSpan{small.data(), small.size()}};
+    const auto bytes = ping(9, 200);
+    for (size_t i = 0; i < 2; ++i) {
+        seen.clear();
+        reader.waits = 0;
+        feed(ping(1));
+        reader.feed(bytes.data(), small.size() + 1);
+        while (pumpValue(dec, narrow) != 0) {
+        }
+        EXPECT_LE(reader.waits, 1u);
+        reader.feed(bytes.data() + small.size() + 1, bytes.size() - small.size() - 1);
+        while (seen.size() < 2 && pumpValue(dec, narrow) != 0) {
+        }
+        EXPECT_EQ(seen, (std::vector<uint8_t>{1, 9}));
+    }
+}
+
+TEST_F(MuxDecoderOnWaitingStream, LimitedSourcePassesOnWhatHasArrived)
+{
+    data::LimitedSource limited{wire, 1000};
+    feed(ping(3, 2));
+    EXPECT_EQ(pumpValue(dec, limited), 1u);
+    EXPECT_EQ(seen, (std::vector<uint8_t>{3}));
+    EXPECT_EQ(reader.waits, 0u);
+}
+
+// The frame has been handled; an error from waiting for the next one would hide it.
+TEST_F(MuxDecoderOnWaitingStream, WaitingFifoIsNotWaitedOnAfterProgress)
+{
+    std::array<uint8_t, 64> buf{};
+    data::WaitingFIFO fifo{buf.data(), buf.size(), 1};
+    auto in          = fifo.reader();
+    auto out         = fifo.writer();
+    const auto bytes = ping(5, 2);
+    ASSERT_TRUE(out.write(bytes.data(), bytes.size()).has_value());
+    EXPECT_EQ(pumpValue(dec, in), 1u);
+    EXPECT_EQ(seen, (std::vector<uint8_t>{5}));
+    out.close();
+}
+
+TEST_F(MuxDecoderOnWaitingStream, AnIdleWireIsStillWaitedForOnce)
+{
+    EXPECT_EQ(pumpValue(dec, wire), 0u);
+    EXPECT_EQ(reader.waits, 1u);
 }
 
 TEST(MuxFrameDecoder, MultipleStreams)

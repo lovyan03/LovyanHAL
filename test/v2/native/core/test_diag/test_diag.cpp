@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 //
-// Native gtest for the LHAL_DIAG event-trace macro (hal/v2/diag.hpp):
+// Native gtest for the LHAL_DIAG event-trace macro (exposed via <LovyanHAL_v2.hpp>):
 // the default build (LHAL_CONFIG_DIAG undefined -> 0) compiles a call
 // site to a no-op, and detail::diagLog / setSink work independently of
 // the flag (so this suite never needs a rebuild with the flag on).
+// Including only <LovyanHAL_v2.hpp> (without <lhal/v2/hal/diag.hpp>) also
+// verifies that the normal v2 entry header exposes LHAL_DIAG and diag::setSink.
 
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
-#include <LovyanHAL.hpp>
-#include <lhal/v2/hal/diag.hpp>
+#include <LovyanHAL_v2.hpp>
 
 #include <cstdarg>
 #include <cstdio>

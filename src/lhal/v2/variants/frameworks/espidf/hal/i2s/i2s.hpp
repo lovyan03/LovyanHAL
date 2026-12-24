@@ -45,6 +45,10 @@ public:
     {
         return "espidf";
     }
+    int8_t controllerId(void) const override
+    {
+        return _controller;
+    }
     bus::BusCapabilities capabilities(void) const override
     {
         return bus::detail::BusCapabilitiesBuilder{i2s::IBus::capabilities()}

@@ -106,7 +106,10 @@ public:
 
 private:
     static uintptr_t ownerCookie(const I2cSegmentQueue* queue);
-    static uint32_t used(uint32_t producer, uint32_t consumer);
+    // Same wrap discipline as slave::SlaveQueue: counters run modulo
+    // 2 * capacity so ring indices stay continuous at the counter wrap.
+    static uint32_t used(uint32_t producer, uint32_t consumer, uint32_t capacity);
+    static uint32_t advanceCounter(uint32_t counter, uint32_t amount, uint32_t capacity);
     bool bound() const;
     bool tokenMatches(const I2cSegmentToken& token) const;
     uint32_t nextSequence();

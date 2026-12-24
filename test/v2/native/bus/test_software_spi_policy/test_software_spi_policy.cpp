@@ -398,6 +398,21 @@ TEST_F(SoftwareSpiPolicy, CommitErrorStillAdvancesClockedTx)
     EXPECT_EQ(source.consumed(), 2u);
 }
 
+TEST_F(SoftwareSpiPolicy, ZeroFreqRejectedBeforeLoweringCs)
+{
+    auto zero_cfg = _mcfg;
+    zero_cfg.freq = 0;
+    v2::spi::MasterAccessor dev{_bus, zero_cfg};
+
+    _log.clear();
+    auto begun = dev.beginAccess(v2::bus::WaitFor::ms(0));
+    ASSERT_FALSE(begun.has_value());
+    EXPECT_EQ(begun.error(), error::error_t::INVALID_ARGUMENT);
+    for (const auto& ev : _log) {
+        EXPECT_FALSE(ev.pin == kPinCs && !ev.level) << "CS was lowered despite freq == 0";
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv)

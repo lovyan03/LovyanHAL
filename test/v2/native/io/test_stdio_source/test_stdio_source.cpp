@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <unistd.h>
 
 namespace {
 
@@ -76,6 +77,51 @@ TEST(StdioSource, AdvancePastUnreadRemainderDoesNotOverrunCursor)
     // No bytes were skipped past the file's actual content, so the
     // compacted buffer is simply empty (file already at EOF).
     EXPECT_EQ(peeked2.value().size, 0u);
+}
+
+TEST(StdioSource, ZeroLengthPeekDoesNotSignalEof)
+{
+    TmpFile tmp;
+    ASSERT_NE(tmp.file(), nullptr);
+    const uint8_t bytes[] = {9, 8, 7};
+    tmp.seed(bytes, sizeof bytes);
+    StdioSource src{tmp.file()};
+
+    auto empty = src.peek(0);
+    ASSERT_TRUE(empty.has_value()) << lhal::v2::error::toString(empty.error());
+    EXPECT_EQ(empty->size, 0u);
+    EXPECT_FALSE(src.eof());
+
+    auto peeked = src.peek(64);
+    ASSERT_TRUE(peeked.has_value()) << lhal::v2::error::toString(peeked.error());
+    ASSERT_EQ(peeked->size, sizeof bytes);
+    EXPECT_EQ(peeked->data[0], 9u);
+}
+
+TEST(StdioSource, NullFilePeekIsInvalidArgumentNotCrash)
+{
+    StdioSource src{nullptr};
+    auto peeked = src.peek(64);
+    ASSERT_FALSE(peeked.has_value());
+    EXPECT_EQ(peeked.error(), lhal::v2::error::error_t::INVALID_ARGUMENT);
+}
+
+TEST(StdioSource, ClosedFilePeekReportsIoError)
+{
+    TmpFile tmp;
+    ASSERT_NE(tmp.file(), nullptr);
+    const uint8_t bytes[] = {1, 2, 3};
+    tmp.seed(bytes, sizeof bytes);
+    // Read from a descriptor closed behind the FILE*'s back: ::read fails
+    // with EBADF, which peek() must surface instead of "no data yet".
+    const int fd = fileno(tmp.file());
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::close(fd), 0);
+    StdioSource src{tmp.file()};
+    auto peeked = src.peek(64);
+    ASSERT_FALSE(peeked.has_value());
+    EXPECT_EQ(peeked.error(), lhal::v2::error::error_t::IO_ERROR);
+    EXPECT_TRUE(src.readError());
 }
 
 }  // namespace

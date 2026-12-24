@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// Header-only C++17 sugar over the frozen C-ABI in <lhal_if/v2/bus/i2c.h>.
+// Header-only C++17 sugar over the fixed C-ABI in <lhal_if/v2/bus/i2c.h>.
 // Shared byte-identically across all HAL distributions; vendor namespaces
 // re-export these types via `using lhal_if::v2::I2cHandle;` etc. so handles
 // are the exact same C++ type across brands with zero conversion overhead.
@@ -61,13 +61,14 @@ struct I2cHandle {
 };
 
 /// Lightweight HAL-agnostic C++ helper for I2C sensor/peripheral drivers.
-/// All methods inline directly to the frozen C-ABI table.
+/// All methods inline directly to the fixed C-ABI table.
 class I2cDevice {
 public:
     constexpr I2cDevice() noexcept = default;
 
+    /// `lock_wait_us`: 0 = single try-lock attempt, UINT32_MAX = wait indefinitely (default).
     inline lhal_if_v2_status_t begin(I2cHandle bus, uint16_t addr, uint32_t freq_hz = 100000u, bool addr_10bit = false,
-                                     uint32_t lock_wait_us = 0u) noexcept
+                                     uint32_t lock_wait_us = UINT32_MAX) noexcept
     {
         if (!bus.valid()) {
             return LHAL_IF_V2_INVALID_ARGUMENT;

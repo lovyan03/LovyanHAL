@@ -75,7 +75,7 @@ inline const SlaveAccessConfig& SpiSlaveAccessor::getConfig() const
 
 inline result_t<void> SpiSlaveAccessor::setConfig(const SlaveAccessConfig& config)
 {
-    if (isListening() || tx_queue_.hasReservation()) {
+    if (isListening() || tx_queue_.hasReservation() || rx_queue_.hasReservation()) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
     auto tx_mode = tx_queue_.setMode(config.tx_mode);
@@ -101,7 +101,7 @@ inline result_t<void> SpiSlaveAccessor::startListening()
     if (error::isError(queue_bind_error_)) {
         return lhal::v2::make_unexpected(queue_bind_error_);
     }
-    if (context_.config.transaction_bytes == 0 || tx_queue_.hasReservation()) {
+    if (context_.config.transaction_bytes == 0 || tx_queue_.hasReservation() || rx_queue_.hasReservation()) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
     auto gate = _enterHandleGate(types::bus_kind_t::SPI, bus::BusRole::Slave);
@@ -152,13 +152,23 @@ inline bus::EndResult SpiSlaveAccessor::stopListening(bus::Wait frame_grace)
         (void)tx_queue_.cancelReservation();
         context_.runtime.state |= bus::OperationStateFlags::ReservationCancelled;
     }
-    auto ended = _endSlaveOperationAccess(context_, frame_grace,
-                                          [&](bus::OperationContext<SlaveAccessConfig>& context,
-                                              const bus::OperationRuntime& close_budget) -> bus::EndResult {
-                                              auto backend = getBus().endOperation(context, close_budget);
-                                              events_.end(context.runtime.generation);
-                                              return backend;
-                                          });
+    bool leaked_backend_reservation = false;
+    auto ended                      = _endSlaveOperationAccess(
+        context_, frame_grace,
+        [&](bus::OperationContext<SlaveAccessConfig>& context,
+            const bus::OperationRuntime& close_budget) -> bus::EndResult {
+            auto backend               = getBus().endOperation(context, close_budget);
+            leaked_backend_reservation = rx_queue_.hasReservation();
+            if (leaked_backend_reservation) {
+                (void)rx_queue_.cancelReservation();
+                context.runtime.state |= bus::OperationStateFlags::ReservationCancelled;
+            }
+            events_.end(context.runtime.generation);
+            if (leaked_backend_reservation && backend.operation() == error::error_t::OK) {
+                return bus::detail::observedEnd(error::error_t::INVALID_STATE, backend.ending(), backend.endingError());
+            }
+            return backend;
+        });
     _leaveHandleGateAfterAccess();
     if (leaked_reservation && ended.operation() == error::error_t::OK) {
         return bus::detail::observedEnd(error::error_t::INVALID_STATE, ended.ending(), ended.endingError());
@@ -283,6 +293,9 @@ inline slave::SlaveEventInfo SpiSlaveAccessor::probeEventLevel(void* user, uint3
     info.tx_available = accessor.tx_queue_.writable();
     if (info.rx_available != 0) {
         info.events |= slave::SlaveEvent::RxAvailable;
+    }
+    if (accessor.rx_queue_.readableFrames() != 0) {
+        info.events |= slave::SlaveEvent::FrameCompleted;
     }
     if (info.tx_available != 0) {
         info.events |= slave::SlaveEvent::TxSpace;

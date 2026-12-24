@@ -44,6 +44,8 @@ constexpr ::lhal::v2::error::error_t mapEspErrCommon(
             return error_t::TIMEOUT_ERROR;
         case ESP_ERR_NO_MEM:
             return error_t::OUT_OF_RESOURCE;
+        case ESP_ERR_NOT_SUPPORTED:
+            return error_t::UNSUPPORTED;
         default:
             return fallback;
     }

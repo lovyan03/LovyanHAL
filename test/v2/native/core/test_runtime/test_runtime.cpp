@@ -465,6 +465,19 @@ TEST(BusLock, ContendedLockWaitsForHolderAcrossTasks)
     holder.join();
 }
 
+TEST(RuntimeStubTaskId, EachHostThreadGetsItsOwnId)
+{
+    void* main_id = stub_rt::currentTaskId();
+    ASSERT_NE(main_id, nullptr);
+    EXPECT_EQ(stub_rt::currentTaskId(), main_id);
+
+    void* worker_id = nullptr;
+    std::thread worker([&] { worker_id = stub_rt::currentTaskId(); });
+    worker.join();
+    ASSERT_NE(worker_id, nullptr);
+    EXPECT_NE(worker_id, main_id);
+}
+
 }  // namespace
 
 int main(int argc, char** argv)

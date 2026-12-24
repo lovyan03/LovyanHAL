@@ -489,7 +489,7 @@ TEST(EspidfI2cSlaveQueuedHostHarness, RxBackpressureStillResumesTimedOutRepeated
         TickType_t ticks;
     };
     lhal_hostharness::onNotifyWait = [](TickType_t ticks) { throw SchedulerWait{ticks}; };
-    auto task                       = lhal_hostharness::capturedTask();
+    auto task                      = lhal_hostharness::capturedTask();
     try {
         task.function(task.arg);
         ADD_FAILURE() << "worker exited before waiting";
@@ -1434,6 +1434,22 @@ TEST(EspidfI2cSlaveLlRegMapHostHarness, PointerReportsWireValueBetweenAccesses)
     EXPECT_EQ(fakeHw().txfifo[0], 0x55) << "the pure read serves from the persisted pointer";
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/true);
     ASSERT_TRUE(acc.stopListening(lhal::v2::bus::WaitFor::ms(100)).completed());
+}
+
+TEST(EspidfI2cSlaveHostHarness, ControllerIdTracksActivePortAcrossInitAndClose)
+{
+    SlaveBus_espidf bus;
+    EXPECT_EQ(bus.controllerId(), -1);
+
+    auto cfg       = makeConfig();
+    cfg.controller = -1;
+    auto init_res  = bus.init(cfg);
+    ASSERT_TRUE(init_res.has_value()) << lhal::v2::error::toString(init_res.error());
+    EXPECT_EQ(bus.controllerId(), 0);
+
+    auto close_res = bus.close();
+    ASSERT_TRUE(close_res.has_value()) << lhal::v2::error::toString(close_res.error());
+    EXPECT_EQ(bus.controllerId(), -1);
 }
 
 int main(int argc, char** argv)

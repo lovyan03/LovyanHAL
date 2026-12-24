@@ -28,8 +28,8 @@
   Buses are obtained from a `Hal` facade instance — `DefaultHal` (the local
   device) or a user-constructed remote `Hal` — never by naming a concrete
   backend type yourself. A `Hal` hands out buses once it is bound:
-  `begin()` binds it to the local device, `begin(endpoint)` to a remote
-  one; see hal_core.hpp.
+  `begin()` binds it to the local device, `remote::connect(hal, endpoint)`
+  to a remote one; see hal_core.hpp.
 
   @code
   auto begun = lhal::v2::DefaultHal.begin();  // once, before the first acquire
@@ -42,8 +42,9 @@
 
   Acquiring the same wiring twice returns a handle to the same bus (identity
   acquire; see spec/design/bus_accessor.md). The bus stays open until
-  `DefaultHal.I2S.close(handle)`. The concrete backend is
-  selected by the build variant through the config type. Direct
+  `DefaultHal.I2S.close(handle)`. `BusConfig` is portable: it
+  names the wiring only, and the build variant selects the concrete backend
+  for it. Direct
   construction (`i2s::Bus bus; bus.init(cfg);`) remains the advanced path.
  */
 namespace lhal::v2::i2s {
@@ -624,7 +625,7 @@ public:
     {
         return _inOperationAccess();
     }
-    result_t<bus::TransferStatus> getLastTransferStatus(void) const;
+    [[nodiscard]] result_t<bus::TransferStatus> getLastTransferStatus(void) const;
 
     result_t<size_t> write(data::ConstDataSpan src_bytes) override;
     size_t partialWriteAccepted() const override
@@ -746,7 +747,7 @@ public:
     {
         return _inOperationAccess();
     }
-    result_t<bus::TransferStatus> getLastTransferStatus(void) const;
+    [[nodiscard]] result_t<bus::TransferStatus> getLastTransferStatus(void) const;
 
     [[nodiscard]] result_t<size_t> read(data::DataSpan dst_bytes) override;
     [[nodiscard]] result_t<size_t> read(data::Sink& dst, size_t len);
@@ -795,9 +796,13 @@ struct Accessor {
     Accessor(const BusHandle& bus, const AccessConfig& access_config);
 
     /*! @name Unbound construction + typed bind (delegates to both channels). @{ */
-    Accessor(void) = default;
+    Accessor(void)
+    {
+        wireLockPeers();
+    }
     explicit Accessor(const AccessConfig& access_config) : _tx{access_config}, _rx{access_config}
     {
+        wireLockPeers();
     }
     /*! @brief Bind (or rebind) both channel accessors; rejected while either window is open. */
     [[nodiscard]] result_t<void> bind(IBus& bus);
@@ -854,9 +859,11 @@ private:
     bus::EndResult endAccessInternal();
 
 public:
+    // Like uart::Accessor: the channels report their own Access, and a
+    // combined Access holds both, so _combined_active adds nothing here.
     bool inAccess(void) const
     {
-        return _combined_active || _tx.inAccess() || _rx.inAccess();
+        return _tx.inAccess() || _rx.inAccess();
     }
 
     result_t<size_t> write(data::ConstDataSpan src_bytes);
@@ -870,7 +877,7 @@ public:
     [[nodiscard]] result_t<bus::TransferTotals> transfer(data::Source& src, size_t tx_len, data::Sink& dst,
                                                          size_t rx_len);
     [[nodiscard]] result_t<bus::TransferTotals> transfer(data::ConstDataSpan src_bytes, data::DataSpan dst_bytes);
-    result_t<bus::TransferStatus> getLastTransferStatus(void) const;
+    [[nodiscard]] result_t<bus::TransferStatus> getLastTransferStatus(void) const;
     [[nodiscard]] result_t<size_t> readableBytes(void);
 
 protected:
@@ -880,6 +887,14 @@ protected:
 private:
     void adoptTransferStatus(const result_t<bus::TransferStatus>& before, const result_t<bus::TransferStatus>& after);
     void recordTransferResult(const result_t<bus::TransferTotals>& result, size_t requested_tx, size_t requested_rx);
+
+    // Cross-wire _tx / _rx as each other's lock peer, as in uart::Accessor,
+    // so the reconfiguration gate can recognize a peer hold.
+    void wireLockPeers(void)
+    {
+        _tx.setLockPeer(&_rx);
+        _rx.setLockPeer(&_tx);
+    }
 
     bus::TransferStatus _last_transfer_status{};
     uint32_t _next_transfer_id = 0;
@@ -987,8 +1002,10 @@ protected:
     // non-recursive, task context only.
     runtime::Mutex _tx_mutex;
     runtime::Mutex _rx_mutex;
-    bus::IAccessor* _tx_lock_owner = nullptr;
-    bus::IAccessor* _rx_lock_owner = nullptr;
+    // Bookkeeping only (which accessor currently holds each channel);
+    // atomic for the same reason as uart::IBus (see spec/design/i2s.md).
+    std::atomic<bus::IAccessor*> _tx_lock_owner{nullptr};
+    std::atomic<bus::IAccessor*> _rx_lock_owner{nullptr};
     std::atomic<void*> _tx_lock_task{nullptr};
     std::atomic<void*> _rx_lock_task{nullptr};
     bus::OperationSlot _tx_operation_slot;

@@ -7,6 +7,7 @@
 #include "lhal/v2/hal/data/limited.hpp"
 #include "lhal/v2/hal/data/memory.hpp"
 #include "lhal/v2/hal/remote/remote.hpp"
+#include "lhal/v2/hal/runtime/runtime.hpp"
 #include "lhal/v2/variants/frameworks/remote/detail_helpers.hpp"
 
 #include <algorithm>
@@ -409,12 +410,13 @@ static result_t<bus::TransferTotals> remoteTransferWireChunk(
         }
         result_t<void> commit(size_t n) override
         {
-            auto r = _inner->commit(n);
-            if (r.has_value()) {
-                committed += n;
-            } else {
-                committed += _inner->partialCommitAccepted();
-            }
+            auto r                = _inner->commit(n);
+            const size_t accepted = r.has_value() ? n : _inner->partialCommitAccepted();
+            committed += accepted;
+            if (accepted != 0) last_rx_ms = static_cast<uint32_t>(runtime::millis());
+            // The decoder retries what is left of a failed commit. With
+            // nothing left there is no retry to report the failure again.
+            if (!r.has_value() && accepted >= n) unretried_error = r.error();
             return r;
         }
         size_t partialCommitAccepted() const override
@@ -430,6 +432,8 @@ static result_t<bus::TransferTotals> remoteTransferWireChunk(
             return _inner->commitNeverFails();
         }
         size_t committed = 0;
+        std::optional<uint32_t> last_rx_ms;
+        error::error_t unretried_error = error::error_t::OK;
 
     private:
         data::Sink* _inner = nullptr;
@@ -439,6 +443,7 @@ static result_t<bus::TransferTotals> remoteTransferWireChunk(
     if (rx_len > 0 && dst != nullptr) {
         attach_dst = &counting_dst;
     }
+    const auto* last_rx_ms = attach_dst ? &counting_dst.last_rx_ms : nullptr;
 
     auto remaining = [&]() -> bus::Wait {
         if (interval != nullptr) return bus::remainingWait(*interval, service::sharedNowUs());
@@ -533,7 +538,7 @@ static result_t<bus::TransferTotals> remoteTransferWireChunk(
                 auto creq        = session->requestStreamConcurrent(
                     encode_fn, &encode_ctx, attach_src, attach_dst, {concurrent_resp_buf, sizeof(concurrent_resp_buf)},
                     call_timeout_ms, &seq, &enqueued, paced_tx ? &limited_src : nullptr, interval, kind, bus_id,
-                    &target_busy);
+                    &target_busy, last_rx_ms);
                 if (interval != nullptr && enqueued) {
                     interval->ending = bus::EndState::Unknown;
                     interval->noteRequestEnqueued();
@@ -622,11 +627,11 @@ static result_t<bus::TransferTotals> remoteTransferWireChunk(
             session->detachStream(stream_id);
             return lhal::v2::make_unexpected(response_timeout.error());
         }
-        // The bus-computed wire estimate caps the whole stream transfer.
+        // The wire estimate restarts when this stream accepts more RX bytes.
         // For a liveness peer it must not widen the session response
         // timeout: the monitoring Ping cadence and silence detection stay
         // on the saved session value, and the estimate is passed as a
-        // separate whole-call cap. Non-liveness peers keep the legacy
+        // separate call budget. Non-liveness peers keep the legacy
         // single-timeout behavior.
         uint32_t total_timeout_ms = 0;
         if (session->peerSupportsLiveness()) {
@@ -657,7 +662,7 @@ static result_t<bus::TransferTotals> remoteTransferWireChunk(
         if (interval != nullptr) interval->ending = bus::EndState::Unknown;
         const auto request_wait = remaining();
         req      = session->request({script_buf, script.written()}, &seq, paced_tx ? &limited_src : nullptr,
-                                    total_timeout_ms, &request_wait);
+                                    total_timeout_ms, &request_wait, last_rx_ms);
         enqueued = session->lastRequestEnqueued();
         if (interval != nullptr && enqueued) interval->noteRequestEnqueued();
         // Any failure after the Request frame left the local encoder queue
@@ -751,6 +756,10 @@ static result_t<bus::TransferTotals> remoteTransferWireChunk(
     }
     if (pending_cfg.size != 0 && config_cache != nullptr && exclusive_lease) {
         config_cache->rememberSent(&exclusive_lease->session(), pending_cfg);
+    }
+    if (error::isError(counting_dst.unretried_error)) {
+        // The peer completed the transfer, but the caller's Sink did not.
+        return lhal::v2::make_unexpected(counting_dst.unretried_error);
     }
     return totals;
 }

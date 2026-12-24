@@ -43,7 +43,7 @@ public:
 #if defined(ESP_PLATFORM)
     ~FixedBlockPool()
     {
-        ::heap_caps_free(storage_);
+        if (auto* p = storage_.load(std::memory_order_relaxed)) ::heap_caps_free(p);
     }
 #endif
 
@@ -66,7 +66,20 @@ public:
     bool hasStorage() const
     {
 #if defined(ESP_PLATFORM)
-        return storage_ != nullptr;
+        // A capacity probe must back advertised receive credit with real storage.
+        if (storage_.load(std::memory_order_acquire)) return true;
+        // Allocation and disposal can take heap locks. Only publish under the pool lock.
+        auto* candidate = static_cast<uint8_t*>(allocateEspidfTemp(kPoolSize));
+        lockPool();
+        auto* installed = storage_.load(std::memory_order_relaxed);
+        if (!installed && candidate) {
+            installed = candidate;
+            storage_.store(installed, std::memory_order_release);
+            candidate = nullptr;
+        }
+        unlockPool();
+        if (candidate) ::heap_caps_free(candidate);
+        return installed != nullptr;
 #else
         return true;
 #endif
@@ -112,7 +125,7 @@ private:
 #if defined(ESP_PLATFORM)
     // Each domain owns its pool. Place the backing in DMA-capable internal
     // RAM independently of where the containing domain or allocator lives.
-    uint8_t* const storage_ = static_cast<uint8_t*>(allocateEspidfTemp(kPoolSize));
+    mutable std::atomic<uint8_t*> storage_{nullptr};
 #else
     alignas(kTempAlignment) uint8_t storage_[kPoolSize]{};
 #endif

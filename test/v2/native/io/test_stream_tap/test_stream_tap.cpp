@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Native gtest for TapReader / TapWriter (hal/v2/data/tap.hpp).
+// Native gtest for TapReader / TapWriter (lhal/v2/hal/data/tap.hpp).
 //
 // Mechanically verifies the mirror contract on top of scripted fake
 // streams: only bytes that actually flowed through the primary path are

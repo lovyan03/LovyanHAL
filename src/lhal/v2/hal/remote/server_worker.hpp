@@ -240,6 +240,12 @@ public:
         if (!_running || _stopping.load(std::memory_order_acquire)) {
             return lhal::v2::make_unexpected(error::error_t::CLOSED);
         }
+        // Same validation as enqueuePayload(): an oversize payload_len or
+        // an order_key above 32 would otherwise reach the 1u << (key - 1)
+        // bookkeeping as an out-of-range shift.
+        if (item.payload_len > sizeof(WorkItem::payload)) {
+            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
         int wake_idx = -1;
         {
             runtime::MutexGuard lk(_mu);
@@ -248,7 +254,10 @@ public:
                 return lhal::v2::make_unexpected(error::error_t::BUSY);
             }
             _work_q[_work_tail] = item;
-            _work_tail          = (_work_tail + 1) % kQueueCap;
+            if (_work_q[_work_tail].order_key > 32) {
+                _work_q[_work_tail].order_key = 0;
+            }
+            _work_tail = (_work_tail + 1) % kQueueCap;
             ++_work_count;
             _outstanding_work.fetch_add(1, std::memory_order_acq_rel);
             wake_idx = claimIdleWorkerLocked();

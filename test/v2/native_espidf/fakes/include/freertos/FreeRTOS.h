@@ -50,14 +50,15 @@ inline TickType_t pdMS_TO_TICKS(uint32_t ms)
 // Real FreeRTOS portMUX_TYPE is a spinlock record. The default harness is
 // single-threaded (no task ever runs -- see freertos/task.h), so the
 // critical-section primitives are no-ops there; when a multi-threaded host
-// harness is enabled (SPI master/slave), back them with a real recursive mutex
+// harness is enabled (SPI master/slave, bus registry gate), back them with a real recursive mutex
 // so concurrent task/callback tests still serialize critical sections.
 struct portMUX_TYPE {
     int unused = 0;
 };
 inline constexpr portMUX_TYPE portMUX_INITIALIZER_UNLOCKED{};
 
-#if defined(LHAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(LHAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
+#if defined(LHAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(LHAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS) || \
+    defined(LHAL_TEST_ESPIDF_REGISTRY_GATE_HOST_HARNESS)
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -91,6 +92,15 @@ inline void portEXIT_CRITICAL_ISR(portMUX_TYPE* mux)
 {
     lhal_hostharness::criticalSectionMutex(mux).unlock();
 }
+// Task-level critical section (the bus registry's gate uses it).
+inline void portENTER_CRITICAL(portMUX_TYPE* mux)
+{
+    lhal_hostharness::criticalSectionMutex(mux).lock();
+}
+inline void portEXIT_CRITICAL(portMUX_TYPE* mux)
+{
+    lhal_hostharness::criticalSectionMutex(mux).unlock();
+}
 #else
 inline void portENTER_CRITICAL_SAFE(portMUX_TYPE*)
 {
@@ -102,6 +112,12 @@ inline void portENTER_CRITICAL_ISR(portMUX_TYPE*)
 {
 }
 inline void portEXIT_CRITICAL_ISR(portMUX_TYPE*)
+{
+}
+inline void portENTER_CRITICAL(portMUX_TYPE*)
+{
+}
+inline void portEXIT_CRITICAL(portMUX_TYPE*)
 {
 }
 #endif
@@ -123,7 +139,7 @@ inline thread_local TaskYieldHook nextTaskYield{};
 
 inline void taskYIELD()
 {
-    const auto hook                  = lhal_hostharness::nextTaskYield;
+    const auto hook                 = lhal_hostharness::nextTaskYield;
     lhal_hostharness::nextTaskYield = {};
     if (hook.callback != nullptr) {
         hook.callback(hook.arg);

@@ -116,9 +116,13 @@ public:
             const uint32_t in_reg = *reinterpret_cast<volatile uint32_t*>(GPIO_FUNC0_IN_SEL_CFG_REG + (func_num * 4));
             const bool hit        = detail::inputRouteSelectsPin(pin, in_reg, GPIO_FUNC0_IN_SEL_S, GPIO_FUNC0_IN_SEL_V);
 #else
+            // Without FUNC0, input routing starts at FUNC1: func_num 0 has
+            // no register here, and (func_num - 1) would underflow.
             const uint32_t in_reg =
-                *reinterpret_cast<volatile uint32_t*>(GPIO_FUNC1_IN_SEL_CFG_REG + ((func_num - 1) * 4));
-            const bool hit = detail::inputRouteSelectsPin(pin, in_reg, GPIO_FUNC1_IN_SEL_S, GPIO_FUNC1_IN_SEL_V);
+                func_num > 0 ? *reinterpret_cast<volatile uint32_t*>(GPIO_FUNC1_IN_SEL_CFG_REG + ((func_num - 1) * 4))
+                             : 0;
+            const bool hit =
+                func_num > 0 && detail::inputRouteSelectsPin(pin, in_reg, GPIO_FUNC1_IN_SEL_S, GPIO_FUNC1_IN_SEL_V);
 #endif
             if (hit) {
                 _gpio_func_in_reg = in_reg;
@@ -151,17 +155,37 @@ public:
         *reinterpret_cast<volatile uint32_t*>(GPIO_PIN0_REG + (pin * 4))              = _gpio_pin_reg;
         *reinterpret_cast<volatile uint32_t*>(GPIO_FUNC0_OUT_SEL_CFG_REG + (pin * 4)) = _gpio_func_out_reg;
 
+        // Single-store set/clear registers: a read-modify-write of
+        // GPIO_ENABLE_REG could drop another task's concurrent enable change.
+        const uint32_t mask = 1u << (pin & 31);
+#if defined(GPIO_ENABLE1_REG) && defined(GPIO_ENABLE1_W1TS_REG) && defined(GPIO_ENABLE1_W1TC_REG) && \
+    defined(GPIO_ENABLE_W1TS_REG) && defined(GPIO_ENABLE_W1TC_REG)
+        auto set_reg = reinterpret_cast<volatile uint32_t*>((pin & 32) ? GPIO_ENABLE1_W1TS_REG : GPIO_ENABLE_W1TS_REG);
+        auto clear_reg =
+            reinterpret_cast<volatile uint32_t*>((pin & 32) ? GPIO_ENABLE1_W1TC_REG : GPIO_ENABLE_W1TC_REG);
+        if (_gpio_enable) {
+            *set_reg = mask;
+        } else {
+            *clear_reg = mask;
+        }
+#elif !defined(GPIO_ENABLE1_REG) && defined(GPIO_ENABLE_W1TS_REG) && defined(GPIO_ENABLE_W1TC_REG)
+        if (_gpio_enable) {
+            *reinterpret_cast<volatile uint32_t*>(GPIO_ENABLE_W1TS_REG) = mask;
+        } else {
+            *reinterpret_cast<volatile uint32_t*>(GPIO_ENABLE_W1TC_REG) = mask;
+        }
+#else
 #if defined(GPIO_ENABLE1_REG)
         auto enable_reg = reinterpret_cast<volatile uint32_t*>((pin & 32) ? GPIO_ENABLE1_REG : GPIO_ENABLE_REG);
 #else
         auto enable_reg = reinterpret_cast<volatile uint32_t*>(GPIO_ENABLE_REG);
 #endif
-        const uint32_t mask = 1u << (pin & 31);
         if (_gpio_enable) {
             *enable_reg |= mask;
         } else {
             *enable_reg &= ~mask;
         }
+#endif
     }
     bool captured() const
     {

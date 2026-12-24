@@ -7,7 +7,25 @@
 #include "server_bus_pool.hpp"
 #include "server_handler.hpp"
 
+#include <new>
+
 namespace lhal::v2::remote {
+
+namespace detail {
+
+// Returns a pool or handler to its initial state where it stands. Assigning a
+// fresh temporary would put a second copy, several KiB, on the caller's stack,
+// and wiring runs on whatever task the application uses (3584 bytes for the
+// ESP-IDF main task by default). The constructors only set member values; noexcept
+// keeps a throwing one from leaving the object destroyed.
+template <class T>
+void resetInPlace(T& object) noexcept
+{
+    object.~T();
+    ::new (static_cast<void*>(&object)) T();
+}
+
+}  // namespace detail
 
 /*!
   @brief Transport-independent per-connection wiring shared by every server

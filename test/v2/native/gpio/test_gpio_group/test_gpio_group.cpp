@@ -20,6 +20,9 @@
 #include "support/gtest_watchdog.hpp"
 #include <LovyanHAL.hpp>
 
+#include <atomic>
+#include <thread>
+
 namespace {
 
 using ::lhal::v2::types::extractLocalPin;
@@ -795,18 +798,18 @@ using ServiceRunner = ::lhal::v2::service::ServiceRunner;
 // intra-call spins, so a purely virtual local_tick (0) is fine.
 using GroupCtx = ::lhal::v2::service::ServiceContext;
 
-#define ASSERT_SERVICE_OK(expression)                                                              \
-    do {                                                                                           \
-        const auto result_ = (expression);                                                         \
-        ASSERT_TRUE(lhal_test_support::resultCompleted(result_))                                  \
+#define ASSERT_SERVICE_OK(expression)                                                          \
+    do {                                                                                       \
+        const auto result_ = (expression);                                                     \
+        ASSERT_TRUE(lhal_test_support::resultCompleted(result_))                               \
             << "err=" << ::lhal::v2::error::toString(lhal_test_support::resultError(result_)); \
     } while (false)
 
-#define EXPECT_SERVICE_RUN(expression, expected_progress)                                              \
-    do {                                                                                               \
-        const auto result_ = (expression);                                                             \
+#define EXPECT_SERVICE_RUN(expression, expected_progress)                                           \
+    do {                                                                                            \
+        const auto result_ = (expression);                                                          \
         ASSERT_TRUE(result_.has_value()) << "err=" << ::lhal::v2::error::toString(result_.error()); \
-        EXPECT_EQ(result_.value(), (expected_progress));                                               \
+        EXPECT_EQ(result_.value(), (expected_progress));                                            \
     } while (false)
 
 // IGPIO fake reporting hasPushEvents() == true (models remote GPIO's
@@ -880,6 +883,53 @@ struct CountingGPIO : public ::lhal::v2::gpio::IGPIO {
     uint8_t _width;
 };
 
+// StubPort whose port-wide read blocks until released, so a test can
+// interleave a watch() registration deterministically inside a poll pass
+// (between the poll's mask snapshot and its shadow update).
+struct BlockingStubPort : public StubPort {
+    using StubPort::StubPort;
+    std::atomic<bool> armed{false};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+
+protected:
+    uint32_t _readPortAll() override
+    {
+        if (armed.load(std::memory_order_acquire)) {
+            entered.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        }
+        return StubPort::_readPortAll();
+    }
+};
+
+struct BlockingGPIO : public ::lhal::v2::gpio::IGPIO {
+    explicit BlockingGPIO(uint8_t width) : _port(width, 0), _width(width)
+    {
+    }
+    ::lhal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
+    {
+        return &_port;
+    }
+    ::lhal::v2::gpio::IPort* getPort(uint8_t) const override
+    {
+        return &_port;
+    }
+    uint16_t getPinCount() const override
+    {
+        return _width;
+    }
+    uint8_t getPortCount() const override
+    {
+        return 1;
+    }
+
+    mutable BlockingStubPort _port;
+    uint8_t _width;
+};
+
 struct WatchCapture {
     gpio_number_t pin    = -1;
     bool level           = false;
@@ -922,6 +972,44 @@ TEST(GPIOGroupWatch, PollDispatchesRisingThenFallingWithCorrectArgs)
     EXPECT_EQ(cap.count, 2);
     EXPECT_FALSE(cap.level);
     EXPECT_EQ(cap.edge, GPIOGroup::Edge::Falling);
+
+    ASSERT_TRUE(g.setWatchSink(nullptr, nullptr).has_value());
+}
+
+TEST(GPIOGroupWatch, WatchRegisteredDuringPollKeepsItsFirstChange)
+{
+    BlockingGPIO mcu{8};
+    GPIOGroup g{&mcu};
+    ServiceRunner runner;
+    g.bindServiceRunner(&runner);
+
+    WatchCapture cap;
+    ASSERT_TRUE(g.setWatchSink(&captureWatchEvent, &cap, 1000).has_value());
+    const auto pin3 = makeGpioNumber(0, 3);
+    const auto pin5 = makeGpioNumber(0, 5);
+    ASSERT_TRUE(g.watch(pin3).has_value());
+
+    // Poll pass: mask snapshot contains only pin3, then readPort blocks.
+    mcu._port.armed.store(true, std::memory_order_release);
+    std::thread poller([&] { (void)runner.runOnce(GroupCtx{2000, 0}); });
+    while (!mcu._port.entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    // Register pin5 (seeds its low level) and raise it before the blocked
+    // read returns: the poll must not consume pin5's first change into a
+    // shadow update for a bit outside its mask snapshot.
+    ASSERT_TRUE(g.watch(pin5).has_value());
+    mcu._port.writePort(1u << 5, 0);
+    mcu._port.release.store(true, std::memory_order_release);
+    poller.join();
+    mcu._port.armed.store(false, std::memory_order_release);
+    EXPECT_EQ(cap.count, 0);
+
+    EXPECT_SERVICE_RUN(runner.runOnce(GroupCtx{2000, 0}), true);
+    EXPECT_EQ(cap.count, 1);
+    EXPECT_EQ(cap.pin, pin5);
+    EXPECT_TRUE(cap.level);
+    EXPECT_EQ(cap.edge, GPIOGroup::Edge::Rising);
 
     ASSERT_TRUE(g.setWatchSink(nullptr, nullptr).has_value());
 }

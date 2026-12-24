@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT
  *
- * Open-extensible frozen C-ABI pixel format descriptor for lhal_if/v2/image.
+ * Open-extensible fixed C-ABI pixel format descriptor for lhal_if/v2/image.
  *
  * Rules:
  * - Header-only, zero external dependencies (C11 / C++17 compatible).
- * - Byte-frozen for a given LHAL_IF_V2_PIXEL_FORMAT_ABI_ID per target ABI.
+ * - Byte-fixed for a given LHAL_IF_V2_PIXEL_FORMAT_ABI_ID per target ABI.
  *   Never append fields to structs under this ABI ID; conversion or sampling
  *   tables are attached via query_ext(self, ext_id).
  * - Standard descriptors provided by this header are pure metadata with
