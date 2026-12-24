@@ -39,6 +39,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #endif
+#if defined(ESP_PLATFORM)
+#include <esp_heap_caps.h>
+#endif
 
 namespace lhal_ns = lhal::v2;
 
@@ -88,6 +91,20 @@ static bool audio_ready = false;
 // ---------------------------------------------------------------------------
 // Error helper
 // ---------------------------------------------------------------------------
+
+static void logMemorySummary()
+{
+#if defined(ESP_PLATFORM)
+    const size_t int_free   = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dma_free   = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    auto& alloc             = lhal::v2::memory::defaultAllocator();
+    LHAL_LOGI("app", "Memory: internal=%u B (dma=%u B), psram=%u B, temp_pool=%s (%u/%u blocks free)",
+              static_cast<unsigned>(int_free), static_cast<unsigned>(dma_free), static_cast<unsigned>(psram_free),
+              alloc.hasTempPool() ? "ready" : "none", static_cast<unsigned>(alloc.freeTempBlocks()),
+              static_cast<unsigned>(lhal::v2::memory::Allocator::tempBlockCount()));
+#endif
+}
 
 static void printError(const char* label, lhal::v2::error::error_t error)
 {
@@ -255,6 +272,7 @@ void setup()
         .setWriteTimeout(lhal::v2::bus::WaitFor::ms(200));
 
     audio_ready = true;
+    logMemorySummary();
     lhal::v2::console::print("Playing 440 Hz sine wave...\n");
 }
 

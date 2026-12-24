@@ -886,6 +886,82 @@ TEST(AllocatorTest, PersistentDmaBypassesTempPoolAndPassesUsageToFallback)
     EXPECT_EQ(alloc.usedBlocks(), 0u);
 }
 
+#if LHAL_DEBUG_MEMORY_TEMP_STATS
+TEST(AllocatorTest, DebugTempStatsTrackFallbackAndSearchMissSeparately)
+{
+    static bool force_fail = false;
+    force_fail             = false;
+
+    FallbackOps ops{
+        [](size_t size, usage_t) -> void* {
+            if (force_fail) {
+                return nullptr;
+            }
+            return std::malloc(size);
+        },
+        [](void* p) { std::free(p); },
+    };
+    Allocator alloc{ops};
+
+    // Baseline: in-pool allocation, zero-size, and non-Temp do not increment counters.
+    void* p0 = alloc.allocate(Allocator::tempBlockSize(), usage_t::Temp);
+    ASSERT_NE(p0, nullptr);
+    EXPECT_TRUE(alloc.isTempPoolAllocation(p0));
+    EXPECT_EQ(alloc.allocate(0, usage_t::Temp), nullptr);
+    void* p_persist = alloc.allocate(Allocator::tempBlockSize(), usage_t::Persistent);
+    ASSERT_NE(p_persist, nullptr);
+    void* p_dma = alloc.allocate(Allocator::tempBlockSize(), usage_t::PersistentDma);
+    ASSERT_NE(p_dma, nullptr);
+    EXPECT_EQ(alloc.debugTempFallbackOkCount(), 0u);
+    EXPECT_EQ(alloc.debugTempFallbackFailCount(), 0u);
+    EXPECT_EQ(alloc.debugTempPoolSearchMissCount(), 0u);
+    alloc.deallocate(p_persist);
+    alloc.deallocate(p_dma);
+
+    // Oversized Temp request: bypasses pool search (searchMiss unchanged) and hits fallback once.
+    void* p_big = alloc.allocate(Allocator::tempPoolSize() + Allocator::tempBlockSize(), usage_t::Temp);
+    ASSERT_NE(p_big, nullptr);
+    EXPECT_FALSE(alloc.isTempPoolAllocation(p_big));
+    EXPECT_EQ(alloc.debugTempPoolSearchMissCount(), 0u);
+    EXPECT_EQ(alloc.debugTempFallbackOkCount(), 1u);
+    EXPECT_EQ(alloc.debugTempFallbackFailCount(), 0u);
+    alloc.deallocate(p_big);
+
+    // Exhaust remaining pool blocks so the next in-range Temp allocation misses search and falls back.
+    const size_t remaining = Allocator::tempPoolSize() - Allocator::tempBlockSize();
+    void* p_rest           = alloc.allocate(remaining, usage_t::Temp);
+    ASSERT_NE(p_rest, nullptr);
+    EXPECT_TRUE(alloc.isTempPoolAllocation(p_rest));
+
+    void* p_spill = alloc.allocate(Allocator::tempBlockSize(), usage_t::Temp);
+    ASSERT_NE(p_spill, nullptr);
+    EXPECT_FALSE(alloc.isTempPoolAllocation(p_spill));
+    EXPECT_EQ(alloc.debugTempPoolSearchMissCount(), 1u);
+    EXPECT_EQ(alloc.debugTempFallbackOkCount(), 2u);
+    EXPECT_EQ(alloc.debugTempFallbackFailCount(), 0u);
+    alloc.deallocate(p_spill);
+
+    // Failed fallback increments fail count without incrementing ok count.
+    force_fail = true;
+    EXPECT_EQ(alloc.allocate(Allocator::tempBlockSize(), usage_t::Temp), nullptr);
+    EXPECT_EQ(alloc.debugTempPoolSearchMissCount(), 2u);
+    EXPECT_EQ(alloc.debugTempFallbackOkCount(), 2u);
+    EXPECT_EQ(alloc.debugTempFallbackFailCount(), 1u);
+    force_fail = false;
+
+    // Reallocate moving out of the pool counts fallback exactly once (no double counting).
+    void* p_grow = alloc.reallocate(p0, Allocator::tempBlockSize(), Allocator::tempBlockSize() * 2u, usage_t::Temp);
+    ASSERT_NE(p_grow, nullptr);
+    EXPECT_FALSE(alloc.isTempPoolAllocation(p_grow));
+    EXPECT_EQ(alloc.debugTempPoolSearchMissCount(), 3u);
+    EXPECT_EQ(alloc.debugTempFallbackOkCount(), 3u);
+    EXPECT_EQ(alloc.debugTempFallbackFailCount(), 1u);
+
+    alloc.deallocate(p_grow);
+    alloc.deallocate(p_rest);
+}
+#endif
+
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

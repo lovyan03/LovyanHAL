@@ -16,6 +16,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #endif
+#if defined(ESP_PLATFORM)
+#include <esp_heap_caps.h>
+#endif
 
 #include <LovyanHAL.hpp>
 #include <lhal/v2/boards/auto_detect.hpp>
@@ -38,6 +41,20 @@ inline uint16_t rgb565ForFormat(lhal_if_v2_pixel_format_t fmt, uint8_t r8, uint8
         return static_cast<uint16_t>((le >> 8) | (le << 8));
     }
     return le;
+}
+
+void logMemorySummary()
+{
+#if defined(ESP_PLATFORM)
+    const size_t int_free   = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dma_free   = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    auto& alloc             = lhal::v2::memory::defaultAllocator();
+    LHAL_LOGI("app", "Memory: internal=%u B (dma=%u B), psram=%u B, temp_pool=%s (%u/%u blocks free)",
+              static_cast<unsigned>(int_free), static_cast<unsigned>(dma_free), static_cast<unsigned>(psram_free),
+              alloc.hasTempPool() ? "ready" : "none", static_cast<unsigned>(alloc.freeTempBlocks()),
+              static_cast<unsigned>(lhal::v2::memory::Allocator::tempBlockCount()));
+#endif
 }
 
 }  // namespace
@@ -68,6 +85,7 @@ void setup()
                       static_cast<unsigned>(info.height));
         }
     }
+    logMemorySummary();
 }
 
 void loop()

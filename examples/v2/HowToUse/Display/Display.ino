@@ -21,6 +21,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #endif
+#if defined(ESP_PLATFORM)
+#include <esp_heap_caps.h>
+#endif
 
 #include <LovyanHAL.hpp>
 
@@ -111,6 +114,20 @@ void drawAnimatedTile(lhal::v2::display::DisplayHandle& disp, uint32_t frame)
     prev_x = x;
 }
 
+void logMemorySummary()
+{
+#if defined(ESP_PLATFORM)
+    const size_t int_free   = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dma_free   = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    auto& alloc             = lhal::v2::memory::defaultAllocator();
+    LHAL_LOGI("app", "Memory: internal=%u B (dma=%u B), psram=%u B, temp_pool=%s (%u/%u blocks free)",
+              static_cast<unsigned>(int_free), static_cast<unsigned>(dma_free), static_cast<unsigned>(psram_free),
+              alloc.hasTempPool() ? "ready" : "none", static_cast<unsigned>(alloc.freeTempBlocks()),
+              static_cast<unsigned>(lhal::v2::memory::Allocator::tempBlockCount()));
+#endif
+}
+
 lhal::v2::spi::BusHandle g_spi_bus{};
 // Swap to `lhal::v2::display::PortableSpiDisplay` (or build with
 // `-DLHAL_V2_DISABLE_ESP_LCD`) to use the pure lhal::v2::spi path with zero
@@ -156,6 +173,7 @@ void setup()
     g_handle = g_disp.handle();
     drawStaticScene(g_handle);
     lhal::v2::console::print("Display initialized (320x240 RGB565_BE @ 40 MHz)\n");
+    logMemorySummary();
 }
 
 void loop()
