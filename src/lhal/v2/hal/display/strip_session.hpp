@@ -9,6 +9,7 @@
 #include "../data/block_fifo.hpp"
 #include "../memory/allocator.hpp"
 #include "../runtime/runtime.hpp"
+#include "deferred_stream.hpp"
 #include "spi_display.hpp"
 
 #include <algorithm>
@@ -19,13 +20,19 @@
 
 namespace lhal::v2::display {
 
+struct StripSessionConfig {
+    uint16_t strip_rows                    = 8u;
+    size_t pool_blocks                     = 6u;
+    lhal_if_v2_pixel_format_t input_format = nullptr;  // Null selects native pixels.
+};
+
 /*!
   @brief Taskless, zero-copy strip-rendering session with identical caller code
   across SPI panels and Direct-Framebuffer (e.g. MIPI-DSI / RGB) panels.
 
   Usage (1-core sequential or multi-core parallel):
   @code
-  display::StripSession session{disp, 8, 6};
+  display::StripSession session{handle, display::StripSessionConfig{}};
   if (session && session.beginFrame() == LHAL_IF_V2_OK) {
       while (auto strip = session.borrow()) {
           renderStrip(strip.view(), strip.y());
@@ -41,26 +48,28 @@ namespace lhal::v2::display {
   (void)session.finish();
   @endcode
 
+  Mode selection:
+  - `StripSession{handle, StripSessionConfig{}}` prefers DirectFb, then
+    SpiPipeline, then GenericWriteRect. Non-native input uses GenericWriteRect.
+  - `StripSession{spi_display, rows, blocks}` uses SpiPipeline on deferred-TX
+    buses and GenericWriteRect otherwise.
+  - `StripSession{handle, rows, blocks}` selects DirectFb if available and
+    GenericWriteRect otherwise, even for a deferred-TX SPI display handle.
+  - Adding an explicit format argument to the latter always selects GenericWriteRect.
+
   Mode behavior:
-  - `Mode::SpiPipeline` (constructed from `PortableSpiDisplay&` on a deferred-TX
-    SPI bus): `pool_blocks` clamped to `[2, BlockFIFO::kMaxBlocks]`
+  - `Mode::SpiPipeline`: `pool_blocks` clamped to `[2, BlockFIFO::kMaxBlocks]`
     (`PersistentDma`). `endFrame()` pumps non-blockingly and keeps the SPI
     Access open for frame-to-frame overlap; call `finish()` to flush the final
     (or single-shot) frame completely to the panel and release CS / SPI bus.
-  - `Mode::DirectFb` (constructed from `DisplayHandle` with
-    `extDirectFb() != nullptr`): `pool_blocks` ignored (0 extra bytes).
+  - `Mode::DirectFb`: `pool_blocks` ignored (0 extra bytes).
     `endFrame()` calls `unlock_fb()` + `flush()` (skips `flush()` on error);
     `finish()` unlocks if still locked.
-  - `Mode::GenericWriteRect` (synchronous `PortableSpiDisplay&` or generic
-    `DisplayHandle`): `pool_blocks` clamped to `[1, 2]` on synchronous displays
+  - `Mode::GenericWriteRect`: `pool_blocks` clamped to `[1, 2]` on synchronous displays
     and `[1, 4]` on displays advertising `CAP_ASYNC_WRITE` (`Temp`). Submits
     each strip via `writeRect()` (using `WRITE_ASYNC` when `CAP_ASYNC_WRITE`
     and `pool_blocks >= 2`) without holding a cross-frame Access scope.
     `endFrame()` / `finish()` call `flush()`.
-
-  Note: Passing `PortableSpiDisplay::handle()` to the `DisplayHandle`
-  constructor selects `Mode::GenericWriteRect`, not `Mode::SpiPipeline`. Query
-  the selected mode with `mode()`.
 
   Contract & lifetime rules:
   - **Owning task**: `beginFrame()`, `endFrame()`, `finish()`, and
@@ -236,41 +245,35 @@ public:
         int8_t _generic_slot = -1;
     };
 
-    /// Create a taskless pipelined DMA session bound to `PortableSpiDisplay`.
-    /// Uses `Mode::SpiPipeline` on deferred-TX backends (e.g. ESP-IDF SPI)
-    /// and falls back cleanly to `Mode::GenericWriteRect` on synchronous backends.
+    /// Use SpiPipeline on deferred-TX buses, otherwise GenericWriteRect.
     StripSession(PortableSpiDisplay& display, uint16_t strip_rows = 8u, size_t pool_blocks = 6u) noexcept
-        : _mode{display.streamSupportsDeferred() ? Mode::SpiPipeline : Mode::GenericWriteRect},
-          _spi_disp{&display},
-          _display{display.handle()}
+        : StripSession(display.handle(), StripSessionConfig{strip_rows, pool_blocks})
     {
-        initCommon(strip_rows, pool_blocks, nullptr, nullptr);
     }
 
-    /// Create a strip session bound to any `DisplayHandle`. Automatically uses
-    /// `Mode::DirectFb` when `extDirectFb() != nullptr`, or falls back to
-    /// `Mode::GenericWriteRect` otherwise (note: passing
-    /// `PortableSpiDisplay::handle()` does NOT enable `Mode::SpiPipeline`).
+    /// Preserve the legacy DirectFb or GenericWriteRect selection so a bare
+    /// handle never starts holding the SPI bus across frames.
     explicit StripSession(lhal_if::v2::DisplayHandle display, uint16_t strip_rows = 8u,
                           size_t pool_blocks = 6u) noexcept
-        : _mode{Mode::GenericWriteRect}, _display{display}
+        : _display{display}
     {
-        if (display.valid() && display.extDirectFb() != nullptr) {
-            _mode = Mode::DirectFb;
-        }
-        initCommon(strip_rows, pool_blocks, nullptr, nullptr);
+        initCommon(strip_rows, pool_blocks, nullptr, nullptr, Selection::LegacyHandle);
     }
 
-    /// Create a `Mode::GenericWriteRect` strip session with an explicit strip
-    /// input pixel format (for blitter-backed displays that accept non-native
-    /// `writeRect` inputs, e.g. `RGB565_BE` strips onto an `RGB565_LE` DSI
-    /// panel) and optional strip buffer allocator override. Always selects
-    /// `Mode::GenericWriteRect` even when `extDirectFb() != nullptr`.
+    /// Prefer DirectFb, then SpiPipeline, then GenericWriteRect for native
+    /// input. Non-native input always uses GenericWriteRect for conversion.
+    StripSession(lhal_if::v2::DisplayHandle display, const StripSessionConfig& cfg) noexcept : _display{display}
+    {
+        initCommon(cfg.strip_rows, cfg.pool_blocks, cfg.input_format, nullptr, Selection::Automatic);
+    }
+
+    /// Preserve the explicit-format overload's writeRect-only contract,
+    /// including for native pixels. Use StripSessionConfig for automatic selection.
     StripSession(lhal_if::v2::DisplayHandle display, uint16_t strip_rows, size_t pool_blocks,
                  lhal_if_v2_pixel_format_t input_format, memory::Allocator* allocator = nullptr) noexcept
         : _mode{Mode::GenericWriteRect}, _display{display}
     {
-        initCommon(strip_rows, pool_blocks, input_format, allocator);
+        initCommon(strip_rows, pool_blocks, input_format, allocator, Selection::WriteRectOnly);
     }
 
     ~StripSession() noexcept
@@ -742,11 +745,11 @@ public:
                     break;
                 }
             }
-            if (_tx_active && _spi_disp != nullptr) {
+            if (_tx_active && _stream != nullptr) {
                 // On error/abort, BlockFIFO::Reader::awaitsRefill() returns false,
                 // so draining in-flight descriptors terminates promptly.
-                while (_spi_disp->streamPumpBusy()) {
-                    auto step = _spi_disp->streamWaitStep();
+                while (_stream->pumpBusy(_display.raw.ctx, _display.raw.token)) {
+                    auto step = _stream->waitStep(_display.raw.ctx, _display.raw.token);
                     if (!step.has_value() || !step.value()) {
                         break;
                     }
@@ -777,8 +780,10 @@ private:
         PendingAsync,
     };
 
+    enum class Selection : uint8_t { LegacyHandle, Automatic, WriteRectOnly };
+
     void initCommon(uint16_t strip_rows, size_t pool_blocks, lhal_if_v2_pixel_format_t input_format,
-                    memory::Allocator* generic_alloc) noexcept
+                    memory::Allocator* generic_alloc, Selection selection) noexcept
     {
         if (!_display.valid() || strip_rows == 0u) {
             _sticky_error.store(LHAL_IF_V2_INVALID_ARGUMENT, std::memory_order_release);
@@ -799,6 +804,17 @@ private:
         if (row_bytes == 0u || info.height > SIZE_MAX / row_bytes) {
             _sticky_error.store(LHAL_IF_V2_INVALID_ARGUMENT, std::memory_order_release);
             return;
+        }
+        // Select by capability so handles retain acceleration. Only writeRect
+        // can convert a non-native input format.
+        if (selection != Selection::WriteRectOnly && lhal_if_v2_pixel_format_equals(fmt, info.native_format)) {
+            if (_display.extDirectFb()) {
+                _mode = Mode::DirectFb;
+            } else if (selection == Selection::Automatic) {
+                _stream = static_cast<const detail::DeferredStreamExt*>(
+                    _display.queryExt(detail::kPrivateDeferredStreamExtId));
+                if (_stream) _mode = Mode::SpiPipeline;
+            }
         }
         _width      = info.width;
         _height     = info.height;
@@ -824,13 +840,9 @@ private:
         }
 
         if (_mode == Mode::SpiPipeline) {
-            if (_spi_disp == nullptr) {
-                _sticky_error.store(LHAL_IF_V2_INVALID_ARGUMENT, std::memory_order_release);
-                return;
-            }
-            const size_t nblocks = std::clamp<size_t>(pool_blocks, 2u, data::BlockFIFO::kMaxBlocks);
-            memory::Allocator& alloc =
-                (_spi_disp->streamAllocator() != nullptr) ? *_spi_disp->streamAllocator() : memory::defaultAllocator();
+            const size_t nblocks     = std::clamp<size_t>(pool_blocks, 2u, data::BlockFIFO::kMaxBlocks);
+            auto* provider_alloc     = _stream->allocator(_display.raw.ctx, _display.raw.token);
+            memory::Allocator& alloc = provider_alloc ? *provider_alloc : memory::defaultAllocator();
             _fifo.emplace(nblocks, _strip_bytes, 2000u, alloc);
             if (!_fifo->valid()) {
                 _sticky_error.store(LHAL_IF_V2_OUT_OF_RESOURCE, std::memory_order_release);
@@ -890,17 +902,17 @@ private:
     // Must be called with `_pump_mutex` held (Mode::SpiPipeline only).
     void pumpSpiLocked() noexcept
     {
-        if (lastError() != LHAL_IF_V2_OK || _spi_disp == nullptr || !_fifo.has_value()) {
+        if (lastError() != LHAL_IF_V2_OK || _stream == nullptr || !_fifo.has_value()) {
             return;
         }
         for (;;) {
             if (_tx_active) {
-                if (_spi_disp->streamPumpBusy()) {
+                if (_stream->pumpBusy(_display.raw.ctx, _display.raw.token)) {
                     return;
                 }
                 _tx_active = false;
                 _fifo->reader().finishStream();
-                const lhal_if_v2_status_t err = _spi_disp->streamLastError();
+                const lhal_if_v2_status_t err = _stream->lastError(_display.raw.ctx, _display.raw.token);
                 if (err != LHAL_IF_V2_OK) {
                     (void)recordError(err);
                     return;
@@ -922,7 +934,7 @@ private:
             _spi_gen_head  = (_spi_gen_head + 1u) % kMaxSpiGens;
             --_spi_gen_count;
             const lhal_if_v2_status_t st =
-                _spi_disp->streamStartWindow(g.rect.x, g.rect.y, g.rect.w, g.rect.h, _fifo->reader(), g.bytes);
+                _stream->startStream(_display.raw.ctx, _display.raw.token, g.rect, _fifo->reader(), g.bytes);
             if (st != LHAL_IF_V2_OK) {
                 _fifo->reader().finishStream();
                 (void)recordError(st);
@@ -936,7 +948,7 @@ private:
     // Must be called with `_pump_mutex` held and `_tx_active == true`.
     void waitSpiStepLocked() noexcept
     {
-        auto stepped = _spi_disp->streamWaitStep();
+        auto stepped = _stream->waitStep(_display.raw.ctx, _display.raw.token);
         if (!stepped.has_value()) {
             _tx_active = false;
             _fifo->reader().finishStream();
@@ -946,7 +958,7 @@ private:
         if (!stepped.value()) {
             _tx_active = false;
             _fifo->reader().finishStream();
-            const lhal_if_v2_status_t err = _spi_disp->streamLastError();
+            const lhal_if_v2_status_t err = _stream->lastError(_display.raw.ctx, _display.raw.token);
             if (err != LHAL_IF_V2_OK) {
                 (void)recordError(err);
             }
@@ -1021,7 +1033,7 @@ private:
     }
 
     Mode _mode{Mode::GenericWriteRect};
-    PortableSpiDisplay* _spi_disp = nullptr;
+    const detail::DeferredStreamExt* _stream = nullptr;
     lhal_if::v2::DisplayHandle _display{};
 
     uint16_t _width                   = 0u;

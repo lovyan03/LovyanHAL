@@ -89,8 +89,9 @@ protected:
         return bus::CloseOutcome::success();
     }
 
-    result_t<void> transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context, const i2c::TransferDesc&,
-                                   data::Source*, size_t, data::Sink*, size_t) override
+    result_t<void> transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
+                                   const i2c::TransferDesc& desc, data::Source* src, size_t, data::Sink* dst,
+                                   size_t) override
     {
         auto result = [&]() -> result_t<void> {
             if (fail_transfer) {
@@ -98,6 +99,22 @@ protected:
             }
             context.runtime.ending = bus::EndState::Released;
             ++transfer_calls;
+            if (register_io) {
+                (dst ? read_desc : write_desc) = desc;
+                if (dst) {
+                    auto buffer = dst->reserve(1);
+                    if (!buffer.has_value()) return lhal::v2::make_unexpected(buffer.error());
+                    buffer->data[0] = 0xA5;
+                    totals          = {0, 1};
+                    return dst->commit(1);
+                }
+                if (fail_write) return lhal::v2::make_unexpected(error::error_t::I2C_NO_ACK);
+                auto buffer = src->peek(1);
+                if (!buffer.has_value()) return lhal::v2::make_unexpected(buffer.error());
+                written_byte = buffer->data[0];
+                totals       = {1, 0};
+                return src->advance(1);
+            }
             return {};
         }();
         context.runtime.ending =
@@ -144,6 +161,10 @@ protected:
     }
 
 public:
+    i2c::TransferDesc read_desc{}, write_desc{};
+    bool register_io             = false;
+    bool fail_write              = false;
+    uint8_t written_byte         = 0;
     bool fail_transfer           = false;
     bool fail_wait               = false;
     bool fail_begin              = false;
@@ -417,6 +438,98 @@ TEST(I2CMasterAccessor, RegisterAddressIsRangeCheckedAsAnUnsignedValue)
         ASSERT_FALSE(too_wide.has_value());
         EXPECT_EQ(too_wide.error(), error::error_t::INVALID_ARGUMENT);
         EXPECT_EQ(bus.transfer_calls, 1u);
+    }
+}
+
+TEST(I2CMasterAccessor, ModifyRegisterBorrowsOrOwnsOneAccess)
+{
+    for (bool borrowed : {false, true}) {
+        FakeI2cBus bus;
+        bus.register_io = true;
+        i2c::MasterAccessor accessor{bus, i2c::MasterAccessConfig{}};
+        if (borrowed) ASSERT_TRUE(accessor.beginAccess().has_value());
+        ASSERT_TRUE(accessor.modifyRegister8(0x12, 0x0F, 0x42).has_value());
+        for (const auto& desc : {bus.read_desc, bus.write_desc}) {
+            EXPECT_EQ(desc.prefix_len, 1u);
+            EXPECT_EQ(desc.prefix[0], 0x12u);
+        }
+        EXPECT_EQ(bus.written_byte, 0xE2);
+        EXPECT_EQ(bus.transfer_calls, 2u);
+        EXPECT_EQ(bus.begin_calls, 1u);
+        EXPECT_EQ(bus.end_calls, borrowed ? 0u : 1u);
+        EXPECT_EQ(accessor.inAccess(), borrowed);
+        if (borrowed) EXPECT_TRUE(accessor.endAccess().has_value());
+    }
+}
+
+TEST(I2CMasterAccessor, ModifyRegisterUsesConfiguredAddressWidth)
+{
+    FakeI2cBus bus;
+    bus.register_io = true;
+    i2c::MasterAccessor narrow{bus, i2c::MasterAccessConfig{}.setRegisterAddressBytes(1)};
+    auto invalid = narrow.modifyRegister8(0x0100u, 0xFF, 0);
+    ASSERT_FALSE(invalid.has_value());
+    EXPECT_EQ(invalid.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(bus.transfer_calls, 0u);
+    EXPECT_FALSE(narrow.inAccess());
+
+    i2c::MasterAccessor wide{bus, i2c::MasterAccessConfig{}.setRegisterAddressBytes(2)};
+    ASSERT_TRUE(wide.modifyRegister8(0x0123u, 0x0F, 0x42).has_value());
+    EXPECT_EQ(bus.transfer_calls, 2u);
+    for (const auto& desc : {bus.read_desc, bus.write_desc}) {
+        EXPECT_EQ(desc.prefix_len, 2u);
+        EXPECT_EQ(desc.prefix[0], 0x01u);
+        EXPECT_EQ(desc.prefix[1], 0x23u);
+    }
+}
+
+TEST(I2CMasterAccessor, ModifyRegisterLeavesBorrowedAccessOpenAfterIoFailure)
+{
+    for (bool fail_read : {false, true}) {
+        FakeI2cBus bus;
+        bus.register_io = true;
+        bus.fail_wait   = fail_read;
+        bus.fail_write  = !fail_read;
+        i2c::MasterAccessor accessor{bus, i2c::MasterAccessConfig{}};
+        ASSERT_TRUE(accessor.beginAccess().has_value());
+        auto result = accessor.modifyRegister8(0x12, 0x0F, 0x42);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), error::error_t::I2C_NO_ACK);
+        EXPECT_EQ(bus.transfer_calls, fail_read ? 1u : 2u);
+        EXPECT_EQ(bus.end_calls, 0u);
+        EXPECT_TRUE(accessor.inAccess());
+        (void)accessor.endAccess();
+    }
+}
+
+TEST(I2CMasterAccessor, ModifyRegisterStopsAfterBeginFailure)
+{
+    FakeI2cBus bus;
+    bus.fail_begin = true;
+    i2c::MasterAccessor accessor{bus, i2c::MasterAccessConfig{}};
+    auto result = accessor.modifyRegister8(0x12, 0x0F, 0x42);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), error::error_t::IO_ERROR);
+    EXPECT_EQ(bus.begin_calls, 1u);
+    EXPECT_EQ(bus.transfer_calls, 0u);
+    EXPECT_EQ(bus.end_calls, 0u);
+}
+
+TEST(I2CMasterAccessor, ModifyRegisterPreservesFirstFailure)
+{
+    for (unsigned failure : {1u, 2u, 3u}) {
+        FakeI2cBus bus;
+        bus.register_io = true;
+        bus.fail_wait   = failure == 1u;
+        bus.fail_write  = failure == 2u;
+        bus.fail_end    = true;
+        i2c::MasterAccessor accessor{bus, i2c::MasterAccessConfig{}};
+        auto result = accessor.modifyRegister8(0x12, 0x0F, 0x42);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), failure == 3u ? error::error_t::IO_ERROR : error::error_t::I2C_NO_ACK);
+        EXPECT_EQ(bus.transfer_calls, failure == 1u ? 1u : 2u);
+        EXPECT_EQ(bus.end_calls, 1u);
+        EXPECT_FALSE(accessor.inAccess());
     }
 }
 
