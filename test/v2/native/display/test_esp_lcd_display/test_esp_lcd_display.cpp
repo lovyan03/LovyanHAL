@@ -855,8 +855,9 @@ TEST(EspLcdDisplayTest, MultiFbTwoBufferFirstFlushWaitsAndResumeOnBusy)
 
 namespace {
 struct FakeAsyncDisplayBlitter {
-    int submit_calls = 0;
-    int wait_calls   = 0;
+    int submit_calls             = 0;
+    int wait_calls               = 0;
+    lhal_if_v2_status_t submit_r = LHAL_IF_V2_OK;
 
     lhal_if::v2::BlitterHandle handle() noexcept
     {
@@ -877,8 +878,9 @@ struct FakeAsyncDisplayBlitter {
     static lhal_if_v2_status_t extSubmit(void* ctx, uint64_t, const lhal_if_v2_image_view_t*,
                                          const lhal_if_v2_image_const_view_t*, uint32_t) noexcept
     {
-        ++static_cast<FakeAsyncDisplayBlitter*>(ctx)->submit_calls;
-        return LHAL_IF_V2_OK;
+        auto* self = static_cast<FakeAsyncDisplayBlitter*>(ctx);
+        ++self->submit_calls;
+        return self->submit_r;
     }
     static lhal_if_v2_status_t extWait(void* ctx, uint64_t, uint32_t) noexcept
     {
@@ -893,6 +895,70 @@ struct FakeAsyncDisplayBlitter {
     static constexpr lhal_if_v2_blitter_ops_t kOps{&opGetInfo, &opBlit, nullptr, &opQueryExt};
 };
 }  // namespace
+
+TEST(EspLcdDisplayTest, NoPresentCapNeedsSingleFramebufferAndDirectAsyncBlitter)
+{
+    esp_lcd_panel_t fake_panel;
+    fake_panel.width  = 8u;
+    fake_panel.height = 4u;
+    fake_panel.vram.assign(8u * 4u * 2u, 0u);
+    std::array<uint8_t, 8 * 4 * 2> fb0{};
+    std::array<uint8_t, 8 * 4 * 2> fb1{};
+    void* fbs[2] = {fb0.data(), fb1.data()};
+    FakeAsyncDisplayBlitter async_blitter;
+    lhal::v2::display::CpuBlitter cpu;
+
+    const auto noPresent = [&](const EspLcdDisplayConfig& cfg) {
+        EspLcdDisplay disp;
+        EXPECT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+        lhal_if_v2_display_info_t info{};
+        EXPECT_EQ(disp.handle().getInfo(info), LHAL_IF_V2_OK);
+        return (info.caps & LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT) != 0u;
+    };
+    const EspLcdDisplayConfig base(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+
+    EXPECT_TRUE(noPresent(EspLcdDisplayConfig(base).setDirectFb(fb0.data()).setBlitter(async_blitter.handle())));
+    EXPECT_FALSE(noPresent(EspLcdDisplayConfig(base).setDirectFb(fb0.data()).setBlitter(cpu.handle())));
+    EXPECT_FALSE(noPresent(EspLcdDisplayConfig(base).setDirectFb(fb0.data())));
+    EXPECT_FALSE(noPresent(EspLcdDisplayConfig(base).setFrameBuffers(fbs, 2u).setBlitter(async_blitter.handle())));
+    EXPECT_FALSE(noPresent(EspLcdDisplayConfig(base)
+                               .setDirectFb(fb0.data())
+                               .setBlitter(async_blitter.handle())
+                               .setPresentCb([](void*, const lhal_if_v2_image_rect_t*,
+                                                uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; })));
+}
+
+TEST(EspLcdDisplayTest, NoPresentCapFallbackWriteRectMakesPixelsVisibleWithoutFlush)
+{
+    esp_lcd_panel_t fake_panel;
+    fake_panel.width  = 8u;
+    fake_panel.height = 4u;
+    fake_panel.vram.assign(8u * 4u * 2u, 0u);
+    std::array<uint8_t, 8 * 4 * 2> fb0{};
+    FakeAsyncDisplayBlitter async_blitter;
+    async_blitter.submit_r = LHAL_IF_V2_UNSUPPORTED;
+
+    EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+    cfg.setDirectFb(fb0.data()).setBlitter(async_blitter.handle());
+
+    EspLcdDisplay disp;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    DisplayHandle h = disp.handle();
+    lhal_if_v2_display_info_t info{};
+    ASSERT_EQ(h.getInfo(info), LHAL_IF_V2_OK);
+    ASSERT_NE(info.caps & LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT, 0u);
+
+    std::array<uint8_t, 8 * 4 * 2> src_mem{};
+    src_mem.fill(0x5Au);
+    ImageConstView src(src_mem.data(), lhal_if_v2_pixel_format_rgb565_le(), 8u, 4u);
+
+    ASSERT_EQ(h.writeRect(0u, 0u, src, LHAL_IF_V2_DISPLAY_FLAG_ASYNC), LHAL_IF_V2_OK);
+    EXPECT_EQ(async_blitter.submit_calls, 1);
+    EXPECT_EQ(fake_panel.draw_calls, 1);
+    EXPECT_EQ(fb0[0], 0x5Au);
+    ASSERT_EQ(h.flush(), LHAL_IF_V2_OK);
+    EXPECT_EQ(fake_panel.draw_calls, 1);
+}
 
 TEST(EspLcdDisplayTest, AsyncBlitterFlushNoPresentAndOneVsyncGuard)
 {

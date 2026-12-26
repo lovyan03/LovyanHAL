@@ -548,6 +548,9 @@ result_t<void> Bus_espidf::_advanceTransfer()
             break;
         }
     }
+    if (_tx_remaining == 0 && _rx_remaining == 0) {
+        return {};
+    }
     auto filled = _fillQueue();
     if (!filled.has_value()) {
         _failTransfer(filled.error());

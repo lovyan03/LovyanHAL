@@ -195,6 +195,143 @@ TEST(StripSessionTest, GenericWriteRectFallback)
     }
 }
 
+// Async writeRect() display whose transfers finish only when the test says so.
+struct ManualAsyncDisplay {
+    uint32_t caps                      = 0u;
+    bool busy                          = false;  // the latest transfer is still running
+    lhal_if_v2_status_t transfer_error = LHAL_IF_V2_OK;
+    int writes                         = 0;
+    int blocking_flushes               = 0;
+    uint32_t last_flush_timeout        = UINT32_MAX;
+    uint32_t last_flush_flags          = 0u;
+    const void* in_flight              = nullptr;
+
+    static lhal_if_v2_status_t opGetInfo(void* ctx, uint64_t, lhal_if_v2_display_info_t* out) noexcept
+    {
+        *out = {16u,
+                32u,
+                lhal_if_v2_pixel_format_rgb565_be(),
+                static_cast<ManualAsyncDisplay*>(ctx)->caps | LHAL_IF_V2_DISPLAY_CAP_ASYNC_WRITE,
+                1u,
+                1u};
+        return LHAL_IF_V2_OK;
+    }
+    // One transfer at a time: a new one waits for the previous one.
+    static lhal_if_v2_status_t opWriteRect(void* ctx, uint64_t, uint16_t, uint16_t,
+                                           const lhal_if_v2_image_const_view_t* src, uint32_t flags) noexcept
+    {
+        auto* self = static_cast<ManualAsyncDisplay*>(ctx);
+        EXPECT_EQ(flags, static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_FLAG_ASYNC));
+        ++self->writes;
+        self->busy      = true;
+        self->in_flight = src->data;
+        return LHAL_IF_V2_OK;
+    }
+    static lhal_if_v2_status_t opFlush(void* ctx, uint64_t, const lhal_if_v2_image_rect_t*, uint32_t timeout_us,
+                                       uint32_t flags) noexcept
+    {
+        auto* self               = static_cast<ManualAsyncDisplay*>(ctx);
+        self->last_flush_timeout = timeout_us;
+        self->last_flush_flags   = flags;
+        if (self->busy && timeout_us == 0u) return LHAL_IF_V2_BUSY;
+        if (self->busy) ++self->blocking_flushes;
+        self->busy      = false;
+        self->in_flight = nullptr;
+        return self->transfer_error;
+    }
+
+    static constexpr lhal_if_v2_display_ops_t kOps = {
+        &opGetInfo, &opWriteRect, nullptr, nullptr, &opFlush, nullptr, nullptr, nullptr,
+    };
+
+    DisplayHandle handle() noexcept
+    {
+        return DisplayHandle{lhal_if_v2_display_handle_t{this, &kOps, 1u}};
+    }
+};
+
+constexpr lhal_if_v2_display_ops_t ManualAsyncDisplay::kOps;
+
+TEST(StripSessionTest, AsyncWriteRectReclaimsFinishedStripsWithoutBlocking)
+{
+    ManualAsyncDisplay disp;
+    StripSession session{disp.handle(), v2::display::StripSessionConfig{4u, 4u}};
+    ASSERT_TRUE(session.valid());
+    ASSERT_EQ(session.mode(), StripSession::Mode::GenericWriteRect);
+
+    ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+    int strips = 0;
+    while (auto strip = session.borrow()) {
+        EXPECT_NE(strip.data(), disp.in_flight);
+        ++strips;
+        disp.busy = false;  // the previous transfer ends while this strip is drawn
+        ASSERT_EQ(strip.commit(), LHAL_IF_V2_OK);
+    }
+    EXPECT_EQ(strips, 8);
+    EXPECT_EQ(disp.writes, 8);
+    EXPECT_EQ(disp.blocking_flushes, 0);
+    ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+    EXPECT_EQ(disp.blocking_flushes, 1);  // without CAP_NO_PRESENT endFrame() waits
+    EXPECT_FALSE(disp.busy);
+    EXPECT_EQ(session.finish(), LHAL_IF_V2_OK);
+}
+
+TEST(StripSessionTest, NoPresentDisplayOverlapsFramesAndFinishWaits)
+{
+    ManualAsyncDisplay disp;
+    disp.caps = LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT;
+    StripSession session{disp.handle(), v2::display::StripSessionConfig{4u, 4u}};
+    ASSERT_TRUE(session.valid());
+
+    for (int frame = 0; frame < 3; ++frame) {
+        ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+        while (auto strip = session.borrow()) {
+            EXPECT_NE(strip.data(), disp.in_flight);  // also for the tail of the previous frame
+            disp.busy = false;
+            ASSERT_EQ(strip.commit(), LHAL_IF_V2_OK);
+        }
+        ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+        EXPECT_TRUE(disp.busy);
+        EXPECT_EQ(disp.blocking_flushes, 0);
+    }
+    EXPECT_EQ(session.finish(), LHAL_IF_V2_OK);
+    EXPECT_FALSE(disp.busy);
+    EXPECT_EQ(disp.blocking_flushes, 1);
+}
+
+TEST(StripSessionTest, NoPresentDisplayReportsTailErrorFromFinish)
+{
+    ManualAsyncDisplay disp;
+    disp.caps = LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT;
+    StripSession session{disp.handle(), v2::display::StripSessionConfig{4u, 4u}};
+    ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+    while (auto strip = session.borrow()) {
+        ASSERT_EQ(strip.commit(), LHAL_IF_V2_OK);
+    }
+    ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+    disp.transfer_error = LHAL_IF_V2_IO_ERROR;
+    EXPECT_EQ(session.finish(), LHAL_IF_V2_IO_ERROR);
+    EXPECT_EQ(session.beginFrame(), LHAL_IF_V2_IO_ERROR);
+    disp.transfer_error = LHAL_IF_V2_OK;
+}
+
+TEST(StripSessionTest, GenericOverlapEndFramePollsWithNoPresentFlag)
+{
+    ManualAsyncDisplay disp;
+    disp.caps = LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT;
+    StripSession session{disp.handle(), v2::display::StripSessionConfig{4u, 4u}};
+    ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+    while (auto strip = session.borrow()) {
+        ASSERT_EQ(strip.commit(), LHAL_IF_V2_OK);
+    }
+    ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+    EXPECT_EQ(disp.last_flush_timeout, 0u);
+    EXPECT_EQ(disp.last_flush_flags, static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT));
+    ASSERT_EQ(session.finish(), LHAL_IF_V2_OK);
+    EXPECT_EQ(disp.last_flush_timeout, UINT32_MAX);
+    EXPECT_EQ(disp.last_flush_flags, static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_FLUSH_NONE));
+}
+
 TEST(StripSessionTest, PortableSpiPipelineMultiFrameAndFinish)
 {
     lhal_test_support::beginDefaultHal();
@@ -308,6 +445,96 @@ TEST(StripSessionTest, PortableSpiUncommittedStripRecordsError)
     EXPECT_EQ(session.lastError(), LHAL_IF_V2_BUFFER_UNDERFLOW);
     EXPECT_EQ(session.finish(), LHAL_IF_V2_BUFFER_UNDERFLOW);
     disp.end();
+}
+
+TEST(StripSessionTest, StripRingWaitsForHeadAndReusesOnlyFullyRetiredCells)
+{
+    using Ring = v2::display::detail::StripRing;
+    using Dma  = v2::data::detail::SourceZeroCopy;
+    v2::memory::Allocator alloc;
+    Ring ring{3u, 64u, alloc};
+    ASSERT_TRUE(ring.valid());
+    ASSERT_TRUE(ring.beginStream(205u, 64u).has_value());
+    Ring::WriteSlot first, second, third, tail;
+    ASSERT_TRUE(ring.tryBorrow(first).value() && first);
+    const auto* pixels = first.data();
+    std::thread other([&] {
+        ASSERT_TRUE(ring.tryBorrow(second).value() && second);
+        ASSERT_TRUE(second.commit().has_value());
+        ASSERT_TRUE(ring.tryBorrow(third).value() && third);
+        ASSERT_TRUE(third.commit().has_value());
+    });
+    other.join();
+    ASSERT_FALSE(ring.tryPrepareReadyStream(205u).value());
+    ASSERT_TRUE(first.commit().has_value());
+    ASSERT_TRUE(ring.tryPrepareReadyStream(205u).value());
+    auto a = Dma::acquireDmaLease(ring, 16u);
+    auto b = Dma::acquireDmaLease(ring, 64u);
+    ASSERT_EQ(a.ptr, pixels);
+    ASSERT_EQ(b.ptr, pixels + 16u);
+    ASSERT_EQ(b.len, 48u);
+    Dma::releaseDmaLease(ring, a, true);
+    EXPECT_FALSE(ring.tryBorrow(tail).value());
+    Dma::releaseDmaLease(ring, b, true);
+    ASSERT_TRUE(ring.tryBorrow(tail).value() && tail);
+    EXPECT_EQ(tail.data(), pixels);
+    EXPECT_EQ(tail.size(), 13u);
+    for (unsigned i = 0; i < 2; ++i) {
+        auto lease = Dma::acquireDmaLease(ring, 64u);
+        ASSERT_EQ(lease.len, 64u);
+        Dma::releaseDmaLease(ring, lease, true);
+    }
+    EXPECT_EQ(Dma::acquireDmaLease(ring, 64u).len, 0u);
+    ASSERT_TRUE(tail.commit().has_value());
+    // The fallback for the previous empty probe must not stage the new pixels.
+    const auto empty = ring.peek(64u);
+    ASSERT_TRUE(empty.has_value());
+    EXPECT_EQ(empty->size, 0u);
+    auto last = Dma::acquireDmaLease(ring, 64u);
+    ASSERT_EQ(last.len, 13u);
+    Dma::releaseDmaLease(ring, last, false);
+    const auto retry = Dma::acquireDmaLease(ring, 64u);
+    ASSERT_EQ(retry.ptr, last.ptr);
+    ASSERT_EQ(retry.len, last.len);
+    Dma::releaseDmaLease(ring, retry, true);
+    EXPECT_TRUE(ring.eof());
+    EXPECT_FALSE(ring.hasPendingWork());
+}
+
+TEST(StripSessionTest, StripRingPublishesConcurrentStripsInReservationOrder)
+{
+    using Ring = v2::display::detail::StripRing;
+    v2::memory::Allocator alloc;
+    Ring ring{5u, 64u, alloc};
+    ASSERT_TRUE(ring.valid());
+    for (unsigned frame = 0; frame < 16; ++frame) {
+        const size_t bytes = frame % 2 ? 195u : 255u;
+        ASSERT_TRUE(ring.beginStream(bytes, 64u).has_value());
+        // Both producers must participate even when one runs to completion first.
+        auto draw = [&] {
+            for (unsigned i = 0; i < 2; ++i) {
+                Ring::WriteSlot slot;
+                auto ready = ring.tryBorrow(slot);
+                ASSERT_TRUE(ready.has_value() && *ready);
+                ASSERT_TRUE(slot);
+                std::memset(slot.data(), static_cast<int>(frame + slot.index()), slot.size());
+                ASSERT_TRUE(slot.commit().has_value());
+            }
+        };
+        std::thread worker(draw);
+        draw();
+        worker.join();
+        auto prepared = ring.tryPrepareReadyStream(bytes);
+        ASSERT_TRUE(prepared.has_value() && *prepared);
+        for (size_t offset = 0; offset < bytes; offset += 64u) {
+            auto span = ring.peek(64u);
+            ASSERT_TRUE(span.has_value());
+            ASSERT_EQ(span->size, std::min<size_t>(64u, bytes - offset));
+            EXPECT_EQ(span->data[0], frame + offset / 64u);
+            ASSERT_TRUE(ring.advance(span->size).has_value());
+        }
+        EXPECT_TRUE(ring.eof());
+    }
 }
 
 TEST(StripSessionTest, BlockFifoNonBlockingReaderMode)
@@ -471,6 +698,195 @@ TEST(StripSessionTest, DirtySubRectGenericAndDirectFb)
         ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
         ASSERT_EQ(session.finish(), LHAL_IF_V2_OK);
         spi_disp.end();
+    }
+}
+
+TEST(StripSessionTest, WindowCachePerAxisPreservesConfigAndMultiFrameSession)
+{
+    lhal_test_support::beginDefaultHal();
+    auto spi = v2::Lovyan_Hal.SPI.acquire(v2::spi::BusConfig{}.setPinClk(1).setPinMosi(2).setPinMiso(-1));
+    ASSERT_TRUE(spi.has_value());
+
+    auto cfg = SpiPanelConfig::withDcPin(3, 16u, 12u)
+                   .setPinCs(4)
+                   .setNativeFormat(lhal_if_v2_pixel_format_rgb565_be())
+                   .setTempAllocMaxBytes(0u)
+                   .setWindowCache(v2::display::WindowCache::PerAxis);
+    EXPECT_EQ(cfg.window_cache, v2::display::WindowCache::PerAxis);
+
+    PortableSpiDisplay disp;
+    ASSERT_EQ(disp.begin(spi.value(), cfg), LHAL_IF_V2_OK);
+    StripSession session{disp, /*strip_rows=*/4u, /*pool_blocks=*/4u};
+    ASSERT_TRUE(session.valid());
+
+    for (int f = 0; f < 3; ++f) {
+        const lhal_if_v2_image_rect_t rect =
+            (f == 1) ? lhal_if_v2_image_rect_t{2u, 2u, 8u, 4u} : lhal_if_v2_image_rect_t{0u, 0u, 16u, 12u};
+        ASSERT_EQ(session.beginFrame(rect), LHAL_IF_V2_OK);
+        while (auto s = session.borrow()) {
+            fillRowPattern(s.view(), s.y());
+            ASSERT_EQ(s.commit(), LHAL_IF_V2_OK);
+        }
+        ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+    }
+    ASSERT_EQ(session.finish(), LHAL_IF_V2_OK);
+    disp.end();
+}
+
+TEST(StripSessionTest, GenericAsyncPreReclaimsBeforeWriteAtThreshold)
+{
+    for (size_t pool_blocks : {2u, 3u, 4u}) {
+        ManualAsyncDisplay disp;
+        StripSession session{disp.handle(), v2::display::StripSessionConfig{4u, pool_blocks}};
+        ASSERT_TRUE(session.valid());
+        ASSERT_EQ(session.mode(), StripSession::Mode::GenericWriteRect);
+        ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+
+        // Keep disp.busy = true so every non-blocking poll returns BUSY.
+        // For N = 4, pre-reclaim triggers on commit 3 (pending == 2 == N - 2).
+        // For N = 2 and N = 3, pre-reclaim triggers on commit 2 (free_n == 0 / pending >= N - 2).
+        const int expect_first_block_at = (pool_blocks >= 4u) ? 3 : 2;
+        int expected_blocks             = 0;
+        for (int i = 1; i <= expect_first_block_at; ++i) {
+            auto strip = session.borrow();
+            ASSERT_TRUE(strip);
+            const int before_writes = disp.writes;
+            if (i == expect_first_block_at) {
+                ++expected_blocks;
+            }
+            ASSERT_EQ(strip.commit(), LHAL_IF_V2_OK);
+            EXPECT_EQ(disp.writes, before_writes + 1);
+            EXPECT_EQ(disp.blocking_flushes, expected_blocks) << "pool_blocks=" << pool_blocks << " commit=" << i;
+        }
+        // After pre-reclaim freed older PendingAsync slots, the next borrow() must not block.
+        auto after = session.borrow();
+        ASSERT_TRUE(after);
+        EXPECT_EQ(disp.blocking_flushes, expected_blocks) << "pool_blocks=" << pool_blocks;
+        ASSERT_EQ(after.commit(), LHAL_IF_V2_OK);
+        while (auto s = session.borrow()) {
+            ASSERT_EQ(s.commit(), LHAL_IF_V2_OK);
+        }
+        ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+        ASSERT_EQ(session.finish(), LHAL_IF_V2_OK);
+    }
+}
+
+TEST(StripSessionTest, GenericAsyncPreReclaimThreeProducersWhenNoFreeSlot)
+{
+    ManualAsyncDisplay disp;
+    StripSession session{disp.handle(), v2::display::StripSessionConfig{4u, 4u}};
+    ASSERT_TRUE(session.valid());
+    ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+
+    // 1 PendingAsync + 3 Borrowed => free_n == 0 with pending == 1 (< N - 2).
+    auto s0 = session.borrow();
+    ASSERT_TRUE(s0);
+    ASSERT_EQ(s0.commit(), LHAL_IF_V2_OK);
+    EXPECT_TRUE(disp.busy);
+    EXPECT_EQ(disp.blocking_flushes, 0);
+
+    auto s1 = session.borrow();
+    auto s2 = session.borrow();
+    auto s3 = session.borrow();
+    ASSERT_TRUE(s1);
+    ASSERT_TRUE(s2);
+    ASSERT_TRUE(s3);
+
+    ASSERT_EQ(s1.commit(), LHAL_IF_V2_OK);
+    EXPECT_EQ(disp.blocking_flushes, 1);
+
+    // Borrowing immediately after s1.commit() must find the reclaimed slot without waiting.
+    auto s4 = session.borrow();
+    ASSERT_TRUE(s4);
+    EXPECT_EQ(disp.blocking_flushes, 1);
+
+    ASSERT_EQ(s2.commit(), LHAL_IF_V2_OK);
+    ASSERT_EQ(s3.commit(), LHAL_IF_V2_OK);
+    ASSERT_EQ(s4.commit(), LHAL_IF_V2_OK);
+    while (auto s = session.borrow()) {
+        ASSERT_EQ(s.commit(), LHAL_IF_V2_OK);
+    }
+    ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+    ASSERT_EQ(session.finish(), LHAL_IF_V2_OK);
+}
+
+struct FailingPreReclaimDisplay {
+    bool fail_poll               = false;
+    bool fail_block              = false;
+    bool fail_finish             = false;
+    int writes                   = 0;
+    int poll_flushes             = 0;
+    int block_flushes            = 0;
+    bool busy                    = false;
+    lhal_if_v2_status_t err_code = LHAL_IF_V2_IO_ERROR;
+
+    static lhal_if_v2_status_t opGetInfo(void*, uint64_t, lhal_if_v2_display_info_t* out) noexcept
+    {
+        *out = {16u, 16u, lhal_if_v2_pixel_format_rgb565_be(), LHAL_IF_V2_DISPLAY_CAP_ASYNC_WRITE, 1u, 1u};
+        return LHAL_IF_V2_OK;
+    }
+    static lhal_if_v2_status_t opWriteRect(void* ctx, uint64_t, uint16_t, uint16_t,
+                                           const lhal_if_v2_image_const_view_t*, uint32_t) noexcept
+    {
+        auto* self = static_cast<FailingPreReclaimDisplay*>(ctx);
+        ++self->writes;
+        self->busy = true;
+        return LHAL_IF_V2_OK;
+    }
+    static lhal_if_v2_status_t opFlush(void* ctx, uint64_t, const lhal_if_v2_image_rect_t*, uint32_t timeout_us,
+                                       uint32_t) noexcept
+    {
+        auto* self = static_cast<FailingPreReclaimDisplay*>(ctx);
+        if (timeout_us == 0u) {
+            ++self->poll_flushes;
+            if (self->fail_poll) return self->err_code;
+            return self->busy ? LHAL_IF_V2_BUSY : LHAL_IF_V2_OK;
+        }
+        ++self->block_flushes;
+        if (self->fail_block || self->fail_finish) return self->err_code;
+        self->busy = false;
+        return LHAL_IF_V2_OK;
+    }
+    static constexpr lhal_if_v2_display_ops_t kOps = {
+        &opGetInfo, &opWriteRect, nullptr, nullptr, &opFlush, nullptr, nullptr, nullptr,
+    };
+    DisplayHandle handle() noexcept
+    {
+        return DisplayHandle{lhal_if_v2_display_handle_t{this, &kOps, 1u}};
+    }
+};
+
+constexpr lhal_if_v2_display_ops_t FailingPreReclaimDisplay::kOps;
+
+TEST(StripSessionTest, GenericAsyncPreReclaimFatalErrorSuppressesWriteAndKeepsPendingSlots)
+{
+    for (bool fail_on_poll : {true, false}) {
+        FailingPreReclaimDisplay disp;
+        disp.fail_poll   = fail_on_poll;
+        disp.fail_block  = !fail_on_poll;
+        disp.fail_finish = true;
+
+        StripSession session{disp.handle(), v2::display::StripSessionConfig{4u, 2u}};
+        ASSERT_TRUE(session.valid());
+        ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+
+        auto s0 = session.borrow();
+        ASSERT_TRUE(s0);
+        ASSERT_EQ(s0.commit(), LHAL_IF_V2_OK);
+        ASSERT_EQ(disp.writes, 1);
+
+        auto s1 = session.borrow();
+        ASSERT_TRUE(s1);
+        EXPECT_EQ(s1.commit(), LHAL_IF_V2_IO_ERROR);
+        EXPECT_EQ(disp.writes, 1);
+        EXPECT_EQ(disp.poll_flushes, 1);
+        EXPECT_EQ(disp.block_flushes, fail_on_poll ? 0 : 1);
+        EXPECT_EQ(session.lastError(), LHAL_IF_V2_IO_ERROR);
+        EXPECT_EQ(session.endFrame(), LHAL_IF_V2_IO_ERROR);
+        EXPECT_EQ(session.finish(), LHAL_IF_V2_IO_ERROR);
+        // Allow finish() drain before destructor frees buffers.
+        disp.fail_finish = false;
+        EXPECT_EQ(session.finish(), LHAL_IF_V2_IO_ERROR);
     }
 }
 

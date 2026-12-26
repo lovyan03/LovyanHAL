@@ -644,6 +644,9 @@ private:
         }
         if (self->_num_fbs >= 2u) {
             caps |= LHAL_IF_V2_DISPLAY_CAP_DOUBLE_BUFFERED;
+        } else if (self->advertisesNoPresent()) {
+            // The blitter writes straight into the scanned-out framebuffer.
+            caps |= LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT;
         }
         out_info->width         = self->logicalWidth();
         out_info->height        = self->logicalHeight();
@@ -752,8 +755,25 @@ private:
                 const lhal_if_v2_status_t fst =
                     self->_fb.handle().writeRect(dst_x, dst_y, lhal_if::v2::ImageConstView{*src}, 0u);
                 if (fst == LHAL_IF_V2_OK) {
-                    self->_draw_dirty     = true;
-                    self->_draw_cpu_dirty = true;
+                    self->_draw_dirty = true;
+                    if (self->advertisesNoPresent()) {
+#if LHAL_V2_ESP_LCD_HAS_CACHE_MSYNC
+                        const lhal_if_v2_status_t sst = self->syncDrawFbCpuCache(draw_ptr);
+                        if (sst != LHAL_IF_V2_OK) {
+                            self->_draw_cpu_dirty = true;
+                            return sst;
+                        }
+#else
+                        const esp_err_t err = esp_lcd_panel_draw_bitmap(self->_cfg.panel, 0, 0, self->_cfg.width,
+                                                                        self->_cfg.height, self->_cfg.direct_fb);
+                        if (err != ESP_OK) {
+                            self->_draw_cpu_dirty = true;
+                            return mapEspErr(err);
+                        }
+#endif
+                    } else {
+                        self->_draw_cpu_dirty = true;
+                    }
                 }
                 return fst;
             }
@@ -1401,6 +1421,11 @@ private:
     static constexpr lhal_if_v2_display_ext_source_t kExtSource = {
         &EspLcdDisplay::extWriteRectFrom,
     };
+
+    bool advertisesNoPresent() const noexcept
+    {
+        return _num_fbs < 2u && _has_fb_backing && _blitter_async && _blitter_dma_vis && _cfg.present_cb == nullptr;
+    }
 
     void* currentDrawFbPtr() const noexcept
     {

@@ -35,7 +35,11 @@ enum {
     LHAL_IF_V2_DISPLAY_CAP_PALETTE     = (1u << 5), /* EXT_PALETTE available */
     LHAL_IF_V2_DISPLAY_CAP_STREAM      = (1u << 6), /* EXT_STREAM available */
     LHAL_IF_V2_DISPLAY_CAP_DOUBLE_BUFFERED =
-        (1u << 7) /* flush() swaps/presents back buffer; next draw buffer contents are unspecified after present */
+        (1u << 7), /* flush() swaps/presents back buffer; next draw buffer contents are unspecified after present */
+    /* Mutually exclusive with CAP_DOUBLE_BUFFERED. Once completed, a write_rect() is visible on the display without
+     * flush(); flush() only waits for completion. A caller may overlap async writes of one frame with the next using
+     * distinct buffers, while keeping each FLAG_ASYNC src->data immutable until a subsequent flush() returns OK. */
+    LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT = (1u << 8)
 };
 
 /* Transfer flags for write_rect() / stream push_pixels(). */

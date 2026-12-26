@@ -102,15 +102,15 @@ private:
         i2c::MasterAccessor axp{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
 
         result_t<void> res{};
-        const auto upd = [&](const result_t<void>& s) {
-            if (res.has_value()) res = checkUpdate(last_error_, s);
+        const auto upd = [&](i2c::MasterAccessor& dev, uint8_t reg, uint8_t clear_mask, uint8_t set_mask) {
+            if (res.has_value()) res = checkUpdate(last_error_, dev.modifyRegister8(reg, clear_mask, set_mask));
         };
         const auto wr = [&](i2c::MasterAccessor& dev, uint8_t reg, uint8_t val) {
             if (res.has_value()) res = i2cWrite8(last_error_, dev, reg, val);
         };
-        upd(axp.modifyRegister8(0x23, 0x1F, 0x00));
-        upd(aw.modifyRegister8(0x02, 0x00, 0x05));
-        upd(aw.modifyRegister8(0x03, 0x00, 0x03));
+        upd(axp, 0x23, 0x1F, 0x00);
+        upd(aw, 0x02, 0x00, 0x05);
+        upd(aw, 0x03, 0x00, 0x03);
         wr(aw, 0x04, 0x18);
         wr(aw, 0x05, 0x0C);
         wr(aw, 0x11, 0x10);
@@ -119,13 +119,16 @@ private:
         wr(axp, 0x90, 0x3F);
         wr(axp, 0x94, 28);
         wr(axp, 0x95, 28);
-        upd(aw.modifyRegister8(0x03, 0x02, 0x00));
+        upd(aw, 0x03, 0x02, 0x00);
+        if (!res.has_value()) return res;
         vTaskDelay(pdMS_TO_TICKS(20));
-        upd(aw.modifyRegister8(0x03, 0x00, 0x02));
+        upd(aw, 0x03, 0x00, 0x02);
+        if (!res.has_value()) return res;
         vTaskDelay(pdMS_TO_TICKS(120));
         const uint8_t bl_v = static_cast<uint8_t>((200 + 641) >> 5);
-        upd(axp.modifyRegister8(0x90, 0x00, 0x80));
+        upd(axp, 0x90, 0x00, 0x80);
         wr(axp, 0x99, bl_v);
+        if (!res.has_value()) return res;
         // Clear any latched AW9523B port interrupts so GPIO21 starts idle HIGH
         (void)aw.readRegister8(0x00);
         (void)aw.readRegister8(0x01);
@@ -240,6 +243,7 @@ private:
         cfg.invert_color         = true;
         cfg.native_format        = lhal_if_v2_pixel_format_rgb565_be();
         cfg.temp_alloc_max_bytes = 0u;
+        cfg.window_cache         = display::WindowCache::PerAxis;
 
         const auto rc = display_device_.begin(spi_bus_, cfg);
         if (rc != LHAL_IF_V2_OK) {

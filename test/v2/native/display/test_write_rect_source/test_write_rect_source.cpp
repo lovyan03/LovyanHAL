@@ -271,12 +271,14 @@ public:
         return v2::types::backend_kind_t::Hardware;
     }
 
-    size_t fail_chunk              = SIZE_MAX;
-    size_t chunks                  = 0;
-    size_t accesses                = 0;
-    size_t open_accesses           = 0;
-    bool fail_begin_access         = false;
-    bool fail_end_access_busy_once = false;
+    size_t fail_chunk               = SIZE_MAX;
+    size_t chunks                   = 0;
+    size_t accesses                 = 0;
+    size_t open_accesses            = 0;
+    bool fail_begin_access          = false;
+    bool fail_end_access_busy_once  = false;
+    uint8_t fail_command            = 0u;
+    v2::error::error_t fail_cmd_err = v2::error::error_t::IO_ERROR;
 
     size_t max_transfer = SIZE_MAX;  // the rest is dropped, with success reported
 
@@ -300,7 +302,14 @@ protected:
     result_t<void> beginTransferBackend(v2::bus::OperationContext<v2::spi::MasterAccessConfig>&,
                                         const v2::spi::TransferDesc& desc, size_t, size_t) override
     {
-        if (desc.command_bytes == 1u) _lcd.command(static_cast<uint8_t>(desc.command));
+        if (desc.command_bytes == 1u) {
+            const uint8_t cmd = static_cast<uint8_t>(desc.command);
+            _lcd.command(cmd);
+            if (fail_command != 0u && cmd == fail_command) {
+                fail_command = 0u;
+                return v2::make_unexpected(fail_cmd_err);
+            }
+        }
         return {};
     }
     result_t<void> transferChunkBackend(v2::bus::OperationContext<v2::spi::MasterAccessConfig>&, ConstDataSpan tx,
@@ -1959,6 +1968,247 @@ TEST(PortableSpiDisplayAccess, FlagAsyncWriteRectAdvertisesCapAndFlushesInScope)
     EXPECT_EQ(h.flush(), LHAL_IF_V2_OK);
     EXPECT_EQ(h.endAccess(), LHAL_IF_V2_OK);
     EXPECT_EQ(panel.bus->open_accesses, 0u);
+}
+
+TEST(PortableSpiDisplayWindowCache, DefaultDisabledAlwaysEmitsCasetAndRaset)
+{
+    ChunkPanel panel{16u, 8u, kRgb565(), 4096u, &v2::memory::defaultAllocator()};
+    auto h  = panel.display.handle();
+    auto px = patternBytes(8u * 4u * 2u);
+    lhal_if::v2::ImageConstView v{px.data(), kRgb565(), 8u, 4u};
+
+    ASSERT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
+    panel.lcd.commands.clear();
+    ASSERT_EQ(h.writeRect(2u, 1u, v), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.writeRect(2u, 1u, v), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.lcd.commands, (std::vector<uint8_t>{0x2A, 0x2B, 0x2C, 0x2A, 0x2B, 0x2C}));
+    EXPECT_EQ(h.endAccess(), LHAL_IF_V2_OK);
+}
+
+TEST(PortableSpiDisplayWindowCache, PerAxisOmitsMatchingAxesOnlyInsideAccessWithOffset)
+{
+    auto run_scenario = [](v2::display::WindowCache mode, std::vector<uint8_t>& out_cmds,
+                           std::vector<uint8_t>& out_gram, bool outside_access_cmds) {
+        ChunkPanel panel{16u, 12u, kRgb565(), 4096u, &v2::memory::defaultAllocator()};
+        auto cfg                 = SpiPanelConfig::withDcPin(54, 12u, 8u).setPinCs(55).setNativeFormat(kRgb565());
+        cfg.init_cmds            = kNoInit;
+        cfg.temp_alloc_max_bytes = 4096u;
+        cfg.offset_x             = 2u;
+        cfg.offset_y             = 3u;
+        cfg.window_cache         = mode;
+        ASSERT_EQ(panel.display.begin(panel.token, cfg), LHAL_IF_V2_OK);
+        auto h = panel.display.handle();
+
+        auto px1 = patternBytes(4u * 2u * 2u);
+        auto px2 = patternBytes(4u * 2u * 2u);
+        for (auto& b : px2) b = static_cast<uint8_t>(b ^ 0x5Au);
+        lhal_if::v2::ImageConstView v1{px1.data(), kRgb565(), 4u, 2u};
+        lhal_if::v2::ImageConstView v2{px2.data(), kRgb565(), 4u, 2u};
+
+        if (outside_access_cmds) {
+            panel.lcd.commands.clear();
+            ASSERT_EQ(h.writeRect(1u, 1u, v1), LHAL_IF_V2_OK);
+            ASSERT_EQ(h.writeRect(1u, 1u, v2), LHAL_IF_V2_OK);
+            out_cmds = panel.lcd.commands;
+            out_gram = panel.lcd.gram;
+            return;
+        }
+
+        ASSERT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
+        panel.lcd.commands.clear();
+        // 1. Initial window: CASET + RASET + RAMWR
+        ASSERT_EQ(h.writeRect(1u, 1u, v1), LHAL_IF_V2_OK);
+        // 2. Identical rect: RAMWR only
+        ASSERT_EQ(h.writeRect(1u, 1u, v2), LHAL_IF_V2_OK);
+        // 3. Same X, changed Y: RASET + RAMWR
+        ASSERT_EQ(h.writeRect(1u, 4u, v1), LHAL_IF_V2_OK);
+        // 4. Changed X, same Y: CASET + RAMWR
+        ASSERT_EQ(h.writeRect(5u, 4u, v2), LHAL_IF_V2_OK);
+        // 5. Both changed: CASET + RASET + RAMWR
+        ASSERT_EQ(h.writeRect(0u, 0u, v1), LHAL_IF_V2_OK);
+        EXPECT_EQ(h.endAccess(), LHAL_IF_V2_OK);
+
+        out_cmds = panel.lcd.commands;
+        out_gram = panel.lcd.gram;
+    };
+
+    std::vector<uint8_t> dis_cmds, dis_gram, per_cmds, per_gram, out_cmds, out_gram;
+    run_scenario(v2::display::WindowCache::Disabled, dis_cmds, dis_gram, false);
+    run_scenario(v2::display::WindowCache::PerAxis, per_cmds, per_gram, false);
+    run_scenario(v2::display::WindowCache::PerAxis, out_cmds, out_gram, true);
+
+    EXPECT_EQ(per_cmds, (std::vector<uint8_t>{
+                            0x2A,
+                            0x2B,
+                            0x2C,
+                            0x2C,
+                            0x2B,
+                            0x2C,
+                            0x2A,
+                            0x2C,
+                            0x2A,
+                            0x2B,
+                            0x2C,
+                        }));
+    EXPECT_EQ(per_gram, dis_gram);
+    EXPECT_EQ(out_cmds, (std::vector<uint8_t>{0x2A, 0x2B, 0x2C, 0x2A, 0x2B, 0x2C}));
+}
+
+TEST(PortableSpiDisplayWindowCache, InvalidatesOnAccessBoundaryControlCommandsAndRestart)
+{
+    ChunkPanel panel{16u, 8u, kRgb565(), 4096u, &v2::memory::defaultAllocator()};
+    auto cfg      = SpiPanelConfig::withDcPin(54, 16u, 8u).setPinCs(55).setNativeFormat(kRgb565());
+    cfg.init_cmds = kNoInit;
+    cfg.setWindowCache(v2::display::WindowCache::PerAxis);
+    ASSERT_EQ(panel.display.begin(panel.token, cfg), LHAL_IF_V2_OK);
+    auto h = panel.display.handle();
+
+    auto px = patternBytes(4u * 2u * 2u);
+    lhal_if::v2::ImageConstView v{px.data(), kRgb565(), 4u, 2u};
+    const auto* tr =
+        static_cast<const lhal_if_v2_display_ext_transform_t*>(h.queryExt(LHAL_IF_V2_DISPLAY_EXT_TRANSFORM));
+    const auto* pwr = static_cast<const lhal_if_v2_display_ext_power_t*>(h.queryExt(LHAL_IF_V2_DISPLAY_EXT_POWER));
+    ASSERT_NE(tr, nullptr);
+    ASSERT_NE(pwr, nullptr);
+
+    // Nested Access keeps cache across inner close, invalidates across outer close.
+    ASSERT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
+    panel.lcd.commands.clear();
+    ASSERT_EQ(h.writeRect(1u, 1u, v), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.endAccess(), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.writeRect(1u, 1u, v), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.lcd.commands, (std::vector<uint8_t>{0x2A, 0x2B, 0x2C, 0x2C}));
+
+    // setTransform (success) invalidates cache.
+    panel.lcd.commands.clear();
+    ASSERT_EQ(tr->set_transform(h.raw.ctx, h.raw.token, LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.writeRect(1u, 1u, v), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.lcd.commands, (std::vector<uint8_t>{0x36, 0x2A, 0x2B, 0x2C}));
+
+    // setTransform (failure via BUSY) also invalidates before sending.
+    panel.bus->fail_command = 0x36u;
+    panel.bus->fail_cmd_err = v2::error::error_t::BUSY;
+    panel.lcd.commands.clear();
+    EXPECT_EQ(tr->set_transform(h.raw.ctx, h.raw.token, 0u), LHAL_IF_V2_BUSY);
+    ASSERT_EQ(h.writeRect(1u, 1u, v), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.lcd.commands, (std::vector<uint8_t>{0x36, 0x2A, 0x2B, 0x2C}));
+
+    // setSleep invalidates cache.
+    panel.lcd.commands.clear();
+    ASSERT_EQ(pwr->set_sleep(h.raw.ctx, h.raw.token, 1u), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.writeRect(1u, 1u, v), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.lcd.commands, (std::vector<uint8_t>{0x10, 0x2A, 0x2B, 0x2C}));
+
+    // setPower invalidates cache.
+    panel.lcd.commands.clear();
+    ASSERT_EQ(pwr->set_power(h.raw.ctx, h.raw.token, 1u), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.writeRect(1u, 1u, v), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.lcd.commands, (std::vector<uint8_t>{0x29, 0x2A, 0x2B, 0x2C}));
+
+    // Outer endAccess -> beginAccess invalidates cache.
+    ASSERT_EQ(h.endAccess(), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
+    panel.lcd.commands.clear();
+    ASSERT_EQ(h.writeRect(1u, 1u, v), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.lcd.commands, (std::vector<uint8_t>{0x2A, 0x2B, 0x2C}));
+
+    // end() -> begin() invalidates cache.
+    panel.display.end();
+    ASSERT_EQ(panel.display.begin(panel.token, cfg), LHAL_IF_V2_OK);
+    h = panel.display.handle();
+    ASSERT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
+    panel.lcd.commands.clear();
+    ASSERT_EQ(h.writeRect(1u, 1u, v), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.lcd.commands, (std::vector<uint8_t>{0x2A, 0x2B, 0x2C}));
+    EXPECT_EQ(h.endAccess(), LHAL_IF_V2_OK);
+}
+
+TEST(PortableSpiDisplayWindowCache, FailureAfterPartialAxisSendForcesFullResend)
+{
+    ChunkPanel panel{16u, 8u, kRgb565(), 4096u, &v2::memory::defaultAllocator()};
+    auto cfg      = SpiPanelConfig::withDcPin(54, 16u, 8u).setPinCs(55).setNativeFormat(kRgb565());
+    cfg.init_cmds = kNoInit;
+    cfg.setWindowCache(v2::display::WindowCache::PerAxis);
+    ASSERT_EQ(panel.display.begin(panel.token, cfg), LHAL_IF_V2_OK);
+    auto h  = panel.display.handle();
+    auto px = patternBytes(4u * 2u * 2u);
+    lhal_if::v2::ImageConstView v{px.data(), kRgb565(), 4u, 2u};
+
+    // Non-sticky BUSY on RASET after CASET succeeded must still re-send both axes.
+    ASSERT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
+    ASSERT_EQ(h.writeRect(1u, 1u, v), LHAL_IF_V2_OK);
+    panel.bus->fail_command = 0x2Bu;
+    panel.bus->fail_cmd_err = v2::error::error_t::BUSY;
+    panel.lcd.commands.clear();
+    EXPECT_EQ(h.writeRect(3u, 2u, v), LHAL_IF_V2_BUSY);
+    EXPECT_EQ(panel.lcd.commands, (std::vector<uint8_t>{0x2A, 0x2B}));
+
+    panel.lcd.commands.clear();
+    ASSERT_EQ(h.writeRect(3u, 2u, v), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.lcd.commands, (std::vector<uint8_t>{0x2A, 0x2B, 0x2C}));
+
+    // Sticky IO_ERROR on RASET: after recovery, next Access re-sends both axes.
+    panel.bus->fail_command = 0x2Bu;
+    panel.bus->fail_cmd_err = v2::error::error_t::IO_ERROR;
+    EXPECT_EQ(h.writeRect(5u, 4u, v), LHAL_IF_V2_IO_ERROR);
+    ASSERT_EQ(h.endAccess(), LHAL_IF_V2_IO_ERROR);
+    ASSERT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
+    panel.lcd.commands.clear();
+    ASSERT_EQ(h.writeRect(5u, 4u, v), LHAL_IF_V2_OK);
+    EXPECT_EQ(panel.lcd.commands, (std::vector<uint8_t>{0x2A, 0x2B, 0x2C}));
+    EXPECT_EQ(h.endAccess(), LHAL_IF_V2_OK);
+}
+
+TEST(PortableSpiDisplayWindowCache, MixedDrawingPathsMatchDisabledGram)
+{
+    auto run_mixed = [](v2::display::WindowCache mode, std::vector<uint8_t>& out_gram) {
+        ChunkPanel panel{16u, 8u, kRgb565(), 4096u, &v2::memory::defaultAllocator()};
+        auto cfg                 = SpiPanelConfig::withDcPin(54, 16u, 8u).setPinCs(55).setNativeFormat(kRgb565());
+        cfg.init_cmds            = kNoInit;
+        cfg.temp_alloc_max_bytes = 4096u;
+        cfg.setWindowCache(mode);
+        ASSERT_EQ(panel.display.begin(panel.token, cfg), LHAL_IF_V2_OK);
+        auto h = panel.display.handle();
+
+        auto full_px = patternBytes(16u * 4u * 2u);
+        lhal_if::v2::ImageConstView tight{full_px.data(), kRgb565(), 8u, 4u};
+        lhal_if::v2::ImageConstView strided{full_px.data(), kRgb565(), 6u, 3u, 16u * 2, 2u, 1u};
+
+        ASSERT_EQ(h.beginAccess(), LHAL_IF_V2_OK);
+        ASSERT_EQ(h.writeRect(0u, 0u, tight, LHAL_IF_V2_DISPLAY_FLAG_ASYNC), LHAL_IF_V2_OK);
+        const lhal_if_v2_image_rect_t r_same{0u, 0u, 8u, 4u};
+        ASSERT_EQ(h.fillRect(r_same, 0x1234u), LHAL_IF_V2_OK);
+        ASSERT_EQ(h.writeRect(4u, 2u, strided), LHAL_IF_V2_OK);
+
+        // Source extension on the same rect.
+        const auto* ext =
+            static_cast<const lhal_if_v2_display_ext_source_t*>(h.queryExt(LHAL_IF_V2_DISPLAY_EXT_SOURCE));
+        ASSERT_NE(ext, nullptr);
+        PatternReader reader;
+        const auto raw = reader.raw();
+        const lhal_if_v2_image_rect_t r_src{4u, 2u, 6u, 3u};
+        ASSERT_EQ(ext->write_rect_from(h.raw.ctx, h.raw.token, &r_src, kRgb565(), &raw, 0u), LHAL_IF_V2_OK);
+
+        // BlockFIFO writeRect on the same rect.
+        v2::data::BlockFIFO fifo{2u, 64u, 500u};
+        ASSERT_TRUE(fifo.valid());
+        auto fifo_px = patternBytes(6u * 3u * 2u);
+        ASSERT_TRUE(fifo.beginStream(fifo_px.size()).has_value());
+        auto slot = fifo.borrow();
+        ASSERT_TRUE(slot.has_value() && static_cast<bool>(*slot));
+        std::memcpy(slot->data(), fifo_px.data(), fifo_px.size());
+        ASSERT_TRUE(slot->commit().has_value());
+        ASSERT_EQ(panel.display.writeRect(4u, 2u, 6u, 3u, kRgb565(), fifo.reader()), LHAL_IF_V2_OK);
+
+        EXPECT_EQ(h.endAccess(), LHAL_IF_V2_OK);
+        out_gram = panel.lcd.gram;
+    };
+
+    std::vector<uint8_t> dis_gram, per_gram;
+    run_mixed(v2::display::WindowCache::Disabled, dis_gram);
+    run_mixed(v2::display::WindowCache::PerAxis, per_gram);
+    EXPECT_EQ(per_gram, dis_gram);
 }
 
 int main(int argc, char** argv)

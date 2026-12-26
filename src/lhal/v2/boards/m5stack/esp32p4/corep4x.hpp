@@ -136,8 +136,8 @@ private:
         i2c::MasterAccessor ioe1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x4F).setFreq(100000)};
 
         result_t<void> res{};
-        const auto upd = [&](const result_t<void>& s) {
-            if (res.has_value()) res = checkUpdate(last_error_, s);
+        const auto upd = [&](i2c::MasterAccessor& dev, uint8_t reg, uint8_t clear_mask, uint8_t set_mask) {
+            if (res.has_value()) res = checkUpdate(last_error_, dev.modifyRegister8(reg, clear_mask, set_mask));
         };
         const auto wr = [&](i2c::MasterAccessor& dev, uint8_t reg, uint8_t val) {
             if (res.has_value()) res = i2cWrite8(last_error_, dev, reg, val);
@@ -147,22 +147,23 @@ private:
         };
         wr(pm1, 0x09, 0x00);
         wr(pm1, 0x0A, 0x00);
-        upd(pm1.modifyRegister8(0x06, 0x00, 0x08));
+        upd(pm1, 0x06, 0x00, 0x08);
 
         wr(ioe1, 0x23, 0x00);
-        upd(ioe1.modifyRegister8(0x13, 0x80, 0x00));
-        upd(ioe1.modifyRegister8(0x14, 0x07, 0x00));
-        upd(ioe1.modifyRegister8(0x14, 0x08, 0x00));
-        upd(ioe1.modifyRegister8(0x03, 0x00, 0x80));
-        upd(ioe1.modifyRegister8(0x04, 0x00, 0x07));
-        upd(ioe1.modifyRegister8(0x04, 0x00, 0x08));
-        upd(ioe1.modifyRegister8(0x05, 0x00, 0x80));
-        upd(ioe1.modifyRegister8(0x06, 0x00, 0x07));
-        upd(ioe1.modifyRegister8(0x06, 0x00, 0x08));
+        upd(ioe1, 0x13, 0x80, 0x00);
+        upd(ioe1, 0x14, 0x07, 0x00);
+        upd(ioe1, 0x14, 0x08, 0x00);
+        upd(ioe1, 0x03, 0x00, 0x80);
+        upd(ioe1, 0x04, 0x00, 0x07);
+        upd(ioe1, 0x04, 0x00, 0x08);
+        upd(ioe1, 0x05, 0x00, 0x80);
+        upd(ioe1, 0x06, 0x00, 0x07);
+        upd(ioe1, 0x06, 0x00, 0x08);
         wr16(ioe1, 0x25, 1000u);
         // Backlight brightness = 90/255
         const uint16_t duty = static_cast<uint16_t>((90u << 4) | (90u >> 4));
         wr16(ioe1, 0x1B, static_cast<uint16_t>(0x8000u | duty));
+        if (!res.has_value()) return res;
         vTaskDelay(pdMS_TO_TICKS(150));
         return res;
     }

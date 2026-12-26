@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 //
 // Unified zero-copy strip-rendering session across SPI displays (taskless
-// pipelined DMA via BlockFIFO + Bus_espidf) and direct-framebuffer / MIPI-DSI
+// pipelined DMA via StripRing + Bus_espidf) and direct-framebuffer / MIPI-DSI
 // displays (zero-allocation back-buffer slices via EXT_DIRECT_FB).
 #ifndef LHAL_V2_HAL_DISPLAY_STRIP_SESSION_HPP_
 #define LHAL_V2_HAL_DISPLAY_STRIP_SESSION_HPP_
 
-#include "../data/block_fifo.hpp"
+#include "strip_ring.hpp"
 #include "../memory/allocator.hpp"
 #include "../runtime/runtime.hpp"
 #include "deferred_stream.hpp"
@@ -58,7 +58,7 @@ struct StripSessionConfig {
   - Adding an explicit format argument to the latter always selects GenericWriteRect.
 
   Mode behavior:
-  - `Mode::SpiPipeline`: `pool_blocks` clamped to `[2, BlockFIFO::kMaxBlocks]`
+  - `Mode::SpiPipeline`: `pool_blocks` clamped to `[2, detail::StripRing::kMaxBlocks]`
     (`PersistentDma`). `endFrame()` pumps non-blockingly and keeps the SPI
     Access open for frame-to-frame overlap; call `finish()` to flush the final
     (or single-shot) frame completely to the panel and release CS / SPI bus.
@@ -69,7 +69,9 @@ struct StripSessionConfig {
     and `[1, 4]` on displays advertising `CAP_ASYNC_WRITE` (`Temp`). Submits
     each strip via `writeRect()` (using `WRITE_ASYNC` when `CAP_ASYNC_WRITE`
     and `pool_blocks >= 2`) without holding a cross-frame Access scope.
-    `endFrame()` / `finish()` call `flush()`.
+    `endFrame()` calls `flush()` and waits, except on displays advertising
+    `CAP_NO_PRESENT`: there the last transfers may still be running when it
+    returns and overlap the next frame. `finish()` always waits.
 
   Contract & lifetime rules:
   - **Owning task**: `beginFrame()`, `endFrame()`, `finish()`, and
@@ -223,7 +225,7 @@ public:
         friend class StripSession;
 
         Strip(StripSession* owner, const lhal_if::v2::ImageView& view, uint16_t x, uint16_t y, uint16_t height,
-              uint16_t index, data::BlockFIFO::WriteSlot&& slot, int8_t generic_slot = -1) noexcept
+              uint16_t index, detail::StripRing::WriteSlot&& slot, int8_t generic_slot = -1) noexcept
             : _owner{owner},
               _view{view},
               _x{x},
@@ -241,7 +243,7 @@ public:
         uint16_t _y      = 0u;
         uint16_t _height = 0u;
         uint16_t _index  = 0u;
-        data::BlockFIFO::WriteSlot _slot{};
+        detail::StripRing::WriteSlot _slot{};
         int8_t _generic_slot = -1;
     };
 
@@ -423,25 +425,34 @@ public:
             _access_open = true;
         }
         for (;;) {
+            runtime::MutexGuard lock{_pump_mutex};
             auto begun = _fifo->beginStream(_frame_bytes_cur, _frame_strip_bytes);
             if (begun.has_value()) {
                 _in_frame.store(true, std::memory_order_release);
-                runtime::MutexGuard lock{_pump_mutex};
                 const size_t pos    = (_spi_gen_head + _spi_gen_count) % kMaxSpiGens;
                 _spi_gen_queue[pos] = SpiGen{_frame_rect, _frame_bytes_cur};
                 ++_spi_gen_count;
-                pumpSpiLocked();
+                // Defer reclaiming completed tail DMA when at least two blocks are
+                // already free, no earlier unstarted generation is waiting, and the
+                // active stream has no unleased bytes left to feed. A non-CLOSED
+                // async DMA error from the previous frame is then observed on the
+                // first commit() / endFrame() / finish() (detached/CLOSED failures
+                // still fail immediately in beginStream() -> recordFifoErrorLocked()).
+                if (_spi_gen_count > 1u || _fifo->freeBlocks() < 2u || !_fifo->allStreamBytesLeased()) {
+                    pumpSpiLocked();
+                }
                 return lastError();
             }
             if (begun.error() != error::error_t::BUSY) {
-                return recordError(static_cast<lhal_if_v2_status_t>(begun.error()));
+                return recordFifoErrorLocked(begun.error());
             }
-            // Pending generation ring is full: drain one step and retry.
-            runtime::MutexGuard lock{_pump_mutex};
+            // A poll can free a generation slot or even drain every frame.
+            const auto pending = _spi_gen_count;
             pumpSpiLocked();
             if (lastError() != LHAL_IF_V2_OK) {
                 return lastError();
             }
+            if (_spi_gen_count < pending) continue;
             if (_tx_active) {
                 waitSpiStepLocked();
             } else {
@@ -483,7 +494,8 @@ public:
                                         static_cast<uint16_t>(_fb_view.raw.x + _frame_rect.x), 0u}};
             _frame_borrowed.fetch_add(1u, std::memory_order_relaxed);
             _in_flight.fetch_add(1u, std::memory_order_acq_rel);
-            return Strip{this, slice, _frame_rect.x, y, rows, static_cast<uint16_t>(idx), data::BlockFIFO::WriteSlot{}};
+            return Strip{
+                this, slice, _frame_rect.x, y, rows, static_cast<uint16_t>(idx), detail::StripRing::WriteSlot{}};
         }
 
         if (_mode == Mode::GenericWriteRect) {
@@ -517,23 +529,10 @@ public:
                             }
                         }
                         if (has_pending) {
-                            const lhal_if_v2_status_t fst =
-                                _display.flush(nullptr, UINT32_MAX, LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT);
-                            if (fst != LHAL_IF_V2_OK) {
-                                (void)recordError(fst);
+                            if (!reclaimGenericLocked(nullptr, UINT32_MAX, LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT)) {
                                 return Strip{};
                             }
-                            for (size_t i = 0u; i < _generic_buf_count; ++i) {
-                                if (_generic_state[i] == GenericSlotState::PendingAsync) {
-                                    _generic_state[i] = GenericSlotState::Free;
-                                    if (gslot < 0) {
-                                        _generic_state[i] = GenericSlotState::Borrowed;
-                                        gslot             = static_cast<int8_t>(i);
-                                        idx               = cur;
-                                        _next_strip.store(cur + 1u, std::memory_order_relaxed);
-                                    }
-                                }
-                            }
+                            continue;
                         }
                     }
                 }
@@ -549,23 +548,42 @@ public:
                 _generic_bufs[gslot], _format, _frame_rect.w, rows, static_cast<int32_t>(_frame_row_bytes), 0u, 0u};
             _frame_borrowed.fetch_add(1u, std::memory_order_relaxed);
             _in_flight.fetch_add(1u, std::memory_order_acq_rel);
-            return Strip{this, slice, _frame_rect.x, y, rows, static_cast<uint16_t>(idx), data::BlockFIFO::WriteSlot{},
-                         gslot};
+            return Strip{
+                this, slice, _frame_rect.x, y, rows, static_cast<uint16_t>(idx), detail::StripRing::WriteSlot{}, gslot};
         }
 
         // Mode::SpiPipeline
-        data::BlockFIFO::WriteSlot slot{};
+        detail::StripRing::WriteSlot slot{};
         for (;;) {
-            {
-                runtime::MutexGuard lock{_pump_mutex};
-                pumpSpiLocked();
-                if (lastError() != LHAL_IF_V2_OK || !_in_frame.load(std::memory_order_acquire)) {
-                    return Strip{};
+            // Take a free block without pumping: commit() already pumps for every
+            // strip, and the next stream cannot start before its first commit().
+            auto borrowed = _fifo->tryBorrow(slot);
+            if (borrowed.has_value() && !borrowed.value()) {
+                {
+                    runtime::MutexGuard lock{_pump_mutex};
+                    pumpSpiLocked();
+                    if (lastError() != LHAL_IF_V2_OK || !_in_frame.load(std::memory_order_acquire)) {
+                        return Strip{};
+                    }
+                    if (_tx_active) {
+                        // Polling may have released a block even while another DMA is in flight.
+                        // Claim it before deciding whether to wait for the next completion.
+                        borrowed = _fifo->tryBorrow(slot);
+                        // A failed transfer can detach the FIFO while DMA is still draining.
+                        // Keep the original single wait so any error it reports precedes CLOSED.
+                        if (!borrowed.has_value() || !borrowed.value()) {
+                            waitSpiStepLocked();
+                            pumpSpiLocked();
+                        }
+                    }
+                }
+                if (borrowed.has_value() && !borrowed.value()) {
+                    borrowed = _fifo->tryBorrow(slot);
                 }
             }
-            auto borrowed = _fifo->tryBorrow(slot);
             if (!borrowed.has_value()) {
-                (void)recordError(static_cast<lhal_if_v2_status_t>(borrowed.error()));
+                runtime::MutexGuard lock{_pump_mutex};
+                (void)recordFifoErrorLocked(borrowed.error());
                 return Strip{};
             }
             if (borrowed.value()) {
@@ -582,48 +600,17 @@ public:
                 _in_flight.fetch_add(1u, std::memory_order_acq_rel);
                 return Strip{this, slice, _frame_rect.x, y, rows, idx, std::move(slot)};
             }
-            // No free block yet: wait for one in-flight DMA to complete under the
-            // pump mutex, then immediately retry tryBorrow(). If still unavailable
-            // (e.g. DMA queue is empty while another producer renders the head
-            // strip), yield briefly so lower-priority tasks on the same core run.
-            {
-                runtime::MutexGuard lock{_pump_mutex};
-                pumpSpiLocked();
-                if (lastError() != LHAL_IF_V2_OK || !_in_frame.load(std::memory_order_acquire)) {
-                    return Strip{};
-                }
-                if (_tx_active) {
-                    waitSpiStepLocked();
-                    pumpSpiLocked();
-                }
-            }
-            auto retried = _fifo->tryBorrow(slot);
-            if (!retried.has_value()) {
-                (void)recordError(static_cast<lhal_if_v2_status_t>(retried.error()));
-                return Strip{};
-            }
-            if (retried.value()) {
-                if (!slot) {
-                    return Strip{};
-                }
-                const uint16_t idx   = static_cast<uint16_t>(slot.index());
-                const uint16_t y_off = static_cast<uint16_t>(idx * _strip_rows);
-                const uint16_t y     = static_cast<uint16_t>(_frame_rect.y + y_off);
-                const uint16_t rows  = static_cast<uint16_t>(std::min<uint32_t>(_strip_rows, _frame_rect.h - y_off));
-                lhal_if::v2::ImageView slice{
-                    slot.data(), _format, _frame_rect.w, rows, static_cast<int32_t>(_frame_row_bytes), 0u, 0u};
-                _frame_borrowed.fetch_add(1u, std::memory_order_relaxed);
-                _in_flight.fetch_add(1u, std::memory_order_acq_rel);
-                return Strip{this, slice, _frame_rect.x, y, rows, idx, std::move(slot)};
-            }
+            // Another producer may still be rendering the head strip. Let it run.
             runtime::delayMs(1u);
         }
     }
 
     /// Seal the current frame after all producers have joined and committed all
     /// strips. On SPI, returns immediately without waiting for tail DMA so the
-    /// next frame overlaps with tail transmission. On Direct-FB, unlocks and
-    /// presents the back buffer (skipping `flush()` on error).
+    /// next frame overlaps with tail transmission. The same holds for async
+    /// `writeRect()` displays that advertise `CAP_NO_PRESENT`: call `finish()`
+    /// to wait for the last transfers and to collect their errors. On Direct-FB,
+    /// unlocks and presents the back buffer (skipping `flush()` on error).
     [[nodiscard]] lhal_if_v2_status_t endFrame() noexcept
     {
         if (!_valid) {
@@ -664,16 +651,11 @@ public:
         }
         if (_mode == Mode::GenericWriteRect) {
             if (lastError() == LHAL_IF_V2_OK) {
-                const lhal_if_v2_status_t fst = _display.flush(&_frame_rect);
-                if (fst != LHAL_IF_V2_OK) {
-                    return recordError(fst);
-                }
                 runtime::MutexGuard lock{_pump_mutex};
-                for (size_t i = 0u; i < _generic_buf_count; ++i) {
-                    if (_generic_state[i] == GenericSlotState::PendingAsync) {
-                        _generic_state[i] = GenericSlotState::Free;
-                    }
-                }
+                // Strips still in flight stay PendingAsync and are reclaimed in the next frame.
+                (void)reclaimGenericLocked(
+                    &_frame_rect, _generic_overlap ? 0u : UINT32_MAX,
+                    _generic_overlap ? LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT : LHAL_IF_V2_DISPLAY_FLUSH_NONE);
             }
             return lastError();
         }
@@ -746,7 +728,7 @@ public:
                 }
             }
             if (_tx_active && _stream != nullptr) {
-                // On error/abort, BlockFIFO::Reader::awaitsRefill() returns false,
+                // On error/abort, StripRing::awaitsRefill() returns false,
                 // so draining in-flight descriptors terminates promptly.
                 while (_stream->pumpBusy(_display.raw.ctx, _display.raw.token)) {
                     auto step = _stream->waitStep(_display.raw.ctx, _display.raw.token);
@@ -755,7 +737,6 @@ public:
                     }
                 }
                 _tx_active = false;
-                _fifo->reader().finishStream();
             }
             _spi_gen_head  = 0u;
             _spi_gen_count = 0u;
@@ -840,16 +821,15 @@ private:
         }
 
         if (_mode == Mode::SpiPipeline) {
-            const size_t nblocks     = std::clamp<size_t>(pool_blocks, 2u, data::BlockFIFO::kMaxBlocks);
+            const size_t nblocks     = std::clamp<size_t>(pool_blocks, 2u, detail::StripRing::kMaxBlocks);
             auto* provider_alloc     = _stream->allocator(_display.raw.ctx, _display.raw.token);
             memory::Allocator& alloc = provider_alloc ? *provider_alloc : memory::defaultAllocator();
-            _fifo.emplace(nblocks, _strip_bytes, 2000u, alloc);
+            _fifo.emplace(nblocks, _strip_bytes, alloc);
             if (!_fifo->valid()) {
                 _sticky_error.store(LHAL_IF_V2_OUT_OF_RESOURCE, std::memory_order_release);
                 _fifo.reset();
                 return;
             }
-            _fifo->reader().setNonBlocking(true);
             _valid = true;
             return;
         }
@@ -860,6 +840,7 @@ private:
         const size_t max_buf = has_async ? kMaxGenericBufs : 2u;
         _generic_buf_count   = std::clamp<size_t>(pool_blocks, 1u, max_buf);
         _generic_async       = has_async && (_generic_buf_count >= 2u);
+        _generic_overlap     = _generic_async && (info.caps & LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT) != 0u;
         for (size_t i = 0u; i < _generic_buf_count; ++i) {
             _generic_state[i] = GenericSlotState::Free;
             _generic_bufs[i]  = static_cast<uint8_t*>(_generic_alloc->allocate(_strip_bytes, memory::usage_t::Temp));
@@ -899,6 +880,18 @@ private:
         return lastError();
     }
 
+    // Detaching an in-flight block closes the FIFO before the last DMA
+    // completion reports the actual transfer error. Only drain on failure.
+    lhal_if_v2_status_t recordFifoErrorLocked(error::error_t err) noexcept
+    {
+        if (err == error::error_t::CLOSED) {
+            while (_tx_active && lastError() == LHAL_IF_V2_OK) {
+                waitSpiStepLocked();
+            }
+        }
+        return recordError(static_cast<lhal_if_v2_status_t>(err));
+    }
+
     // Must be called with `_pump_mutex` held (Mode::SpiPipeline only).
     void pumpSpiLocked() noexcept
     {
@@ -910,8 +903,7 @@ private:
                 if (_stream->pumpBusy(_display.raw.ctx, _display.raw.token)) {
                     return;
                 }
-                _tx_active = false;
-                _fifo->reader().finishStream();
+                _tx_active                    = false;
                 const lhal_if_v2_status_t err = _stream->lastError(_display.raw.ctx, _display.raw.token);
                 if (err != LHAL_IF_V2_OK) {
                     (void)recordError(err);
@@ -922,7 +914,7 @@ private:
                 return;
             }
             const SpiGen& next_gen = _spi_gen_queue[_spi_gen_head];
-            auto prep              = _fifo->reader().tryPrepareReadyStream(next_gen.bytes);
+            auto prep              = _fifo->tryPrepareReadyStream(next_gen.bytes);
             if (!prep.has_value()) {
                 (void)recordError(static_cast<lhal_if_v2_status_t>(prep.error()));
                 return;
@@ -934,9 +926,8 @@ private:
             _spi_gen_head  = (_spi_gen_head + 1u) % kMaxSpiGens;
             --_spi_gen_count;
             const lhal_if_v2_status_t st =
-                _stream->startStream(_display.raw.ctx, _display.raw.token, g.rect, _fifo->reader(), g.bytes);
+                _stream->startStream(_display.raw.ctx, _display.raw.token, g.rect, *_fifo, g.bytes);
             if (st != LHAL_IF_V2_OK) {
-                _fifo->reader().finishStream();
                 (void)recordError(st);
                 return;
             }
@@ -951,18 +942,37 @@ private:
         auto stepped = _stream->waitStep(_display.raw.ctx, _display.raw.token);
         if (!stepped.has_value()) {
             _tx_active = false;
-            _fifo->reader().finishStream();
             (void)recordError(static_cast<lhal_if_v2_status_t>(stepped.error()));
             return;
         }
         if (!stepped.value()) {
-            _tx_active = false;
-            _fifo->reader().finishStream();
+            _tx_active                    = false;
             const lhal_if_v2_status_t err = _stream->lastError(_display.raw.ctx, _display.raw.token);
             if (err != LHAL_IF_V2_OK) {
                 (void)recordError(err);
             }
         }
+    }
+
+    // Must be called with `_pump_mutex` held (Mode::GenericWriteRect only).
+    // Returns true and frees every in-flight strip once flush() confirms that
+    // they are done. With `timeout_us == 0` unfinished transfers are not an
+    // error: their strips just stay PendingAsync.
+    bool reclaimGenericLocked(const lhal_if_v2_image_rect_t* rect, uint32_t timeout_us, uint32_t flags) noexcept
+    {
+        const lhal_if_v2_status_t st = _display.flush(rect, timeout_us, flags);
+        if (st != LHAL_IF_V2_OK) {
+            if (timeout_us != 0u || (st != LHAL_IF_V2_BUSY && st != LHAL_IF_V2_TIMEOUT_ERROR)) {
+                (void)recordError(st);
+            }
+            return false;
+        }
+        for (size_t i = 0u; i < _generic_buf_count; ++i) {
+            if (_generic_state[i] == GenericSlotState::PendingAsync) {
+                _generic_state[i] = GenericSlotState::Free;
+            }
+        }
+        return true;
     }
 
     lhal_if_v2_status_t commitStrip(Strip& strip) noexcept
@@ -977,6 +987,32 @@ private:
             lhal_if_v2_status_t st = LHAL_IF_V2_OK;
             {
                 runtime::MutexGuard lock{_pump_mutex};
+                // Reclaim finished strips before submitting a new one. When the
+                // non-blocking poll reports BUSY and too few free slots would remain
+                // for concurrent producers, wait for older transfers before
+                // writeRect() so depth-1 async displays do not leave completed slots
+                // stuck in PendingAsync until borrow() stalls on the new transfer.
+                // Note: future depth-2+ CAP_ASYNC_WRITE providers should re-evaluate
+                // the N = 2..3 threshold.
+                if (_generic_async && lastError() == LHAL_IF_V2_OK) {
+                    size_t pending = 0u;
+                    size_t free_n  = 0u;
+                    for (size_t i = 0u; i < _generic_buf_count; ++i) {
+                        if (_generic_state[i] == GenericSlotState::PendingAsync) {
+                            ++pending;
+                        } else if (_generic_state[i] == GenericSlotState::Free) {
+                            ++free_n;
+                        }
+                    }
+                    if (pending > 0u) {
+                        const bool reclaimed = reclaimGenericLocked(nullptr, 0u, LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT);
+                        const bool need_block =
+                            (free_n == 0u) || (_generic_buf_count >= 3u && pending >= _generic_buf_count - 2u);
+                        if (!reclaimed && lastError() == LHAL_IF_V2_OK && need_block) {
+                            (void)reclaimGenericLocked(nullptr, UINT32_MAX, LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT);
+                        }
+                    }
+                }
                 if (lastError() == LHAL_IF_V2_OK) {
                     const uint32_t wflags =
                         _generic_async ? LHAL_IF_V2_DISPLAY_FLAG_ASYNC : LHAL_IF_V2_DISPLAY_FLAG_NONE;
@@ -997,14 +1033,12 @@ private:
             return st;
         }
 
-        // Mode::SpiPipeline: serialize commit() with pumpSpiLocked() under
-        // `_pump_mutex` so a concurrent producer cannot publish a block in the
-        // window between Bus_espidf's empty acquireDmaLease() and its fallback
-        // peek() (which would needlessly trigger bounce staging / temp_pool).
-        runtime::MutexGuard lock{_pump_mutex};
+        // Publish pixels independently. Each producer still pumps after
+        // publishing so a concurrent empty probe cannot strand this strip.
         auto committed = strip._slot.commit();
+        runtime::MutexGuard lock{_pump_mutex};
         if (!committed.has_value()) {
-            return recordError(static_cast<lhal_if_v2_status_t>(committed.error()));
+            return recordFifoErrorLocked(committed.error());
         }
         pumpSpiLocked();
         return lastError();
@@ -1028,7 +1062,7 @@ private:
             // producers cannot latch CLOSED first.
             runtime::MutexGuard lock{_pump_mutex};
             (void)recordError(LHAL_IF_V2_BUFFER_UNDERFLOW);
-            strip._slot = data::BlockFIFO::WriteSlot{};
+            strip._slot = detail::StripRing::WriteSlot{};
         }
     }
 
@@ -1066,12 +1100,12 @@ private:
     std::atomic<uint32_t> _next_strip{0u};
 
     // SpiPipeline state
-    static constexpr size_t kMaxSpiGens = data::BlockFIFO::kMaxPendingStreams;
+    static constexpr size_t kMaxSpiGens = detail::StripRing::kMaxPendingStreams;
     struct SpiGen {
         lhal_if_v2_image_rect_t rect{0u, 0u, 0u, 0u};
         size_t bytes = 0u;
     };
-    std::optional<data::BlockFIFO> _fifo{};
+    std::optional<detail::StripRing> _fifo{};
     SpiGen _spi_gen_queue[kMaxSpiGens]{};
     size_t _spi_gen_head  = 0u;
     size_t _spi_gen_count = 0u;
@@ -1083,6 +1117,7 @@ private:
     GenericSlotState _generic_state[kMaxGenericBufs]{};
     size_t _generic_buf_count = 0u;
     bool _generic_async       = false;
+    bool _generic_overlap     = false;  // endFrame() leaves transfers running
 };
 
 }  // namespace lhal::v2::display

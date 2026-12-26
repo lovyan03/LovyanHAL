@@ -18,6 +18,19 @@
 
 namespace lhal::v2::display {
 
+/// Window coordinate (CASET/RASET) caching policy inside an Access scope.
+/// Any value other than `PerAxis` disables caching.
+enum class WindowCache : uint8_t {
+    /// Always emit both CASET and RASET on every window. Safe default for panels
+    /// or custom `init_cmds` controllers that require full window setup every time.
+    Disabled = 0u,
+    /// Within an open Access scope, omit CASET or RASET independently when that
+    /// axis matches the previous window. Requires MIPI DCS controllers that retain
+    /// CASET/RASET and reset the address pointer to `(SC, SP)` on each RAMWR
+    /// (e.g. ILI9341 / ILI9342 / ST7789).
+    PerAxis = 1u,
+};
+
 /// Device-level configuration for a command-mode SPI LCD panel (MIPI DCS /
 /// ST7789 / ILI9342C / ILI9341 compatible).
 ///
@@ -90,6 +103,11 @@ struct SpiPanelConfig {
 
     /// Hint for async-capable backends (e.g. ESP-IDF esp_lcd SPI transaction queue depth).
     uint8_t trans_queue_depth = 10u;
+
+    /// Window coordinate (CASET/RASET) caching policy inside an Access scope.
+    /// Defaults to Disabled for compatibility with controllers that require
+    /// full window re-issue on every write.
+    WindowCache window_cache = WindowCache::Disabled;
 
     SpiPanelConfig& setPinCs(types::gpio_number_t v) & noexcept
     {
@@ -279,6 +297,17 @@ struct SpiPanelConfig {
     SpiPanelConfig setTransQueueDepth(uint8_t v) && noexcept
     {
         trans_queue_depth = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setWindowCache(WindowCache v) & noexcept
+    {
+        window_cache = v;
+        return *this;
+    }
+    SpiPanelConfig setWindowCache(WindowCache v) && noexcept
+    {
+        window_cache = v;
         return *this;
     }
 

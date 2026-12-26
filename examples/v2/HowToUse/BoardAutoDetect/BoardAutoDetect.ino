@@ -2,9 +2,9 @@
 // =============================================================================
 // LovyanHAL — HowToUse / BoardAutoDetect
 //
-// Auto-detects the current M5Stack board at runtime using `AutoBoard` and
-// `m5stack::Candidates`, initializes its display and touch controller, fills
-// the screen with a solid color, and logs touch points in `loop()`.
+// Auto-detects the current M5Stack board at runtime using `m5stack::AutoBoard`,
+// initializes its display and touch controller, fills the screen with a solid
+// color, and logs touch points in `loop()`.
 //
 // Supported targets (via `m5stack::Candidates`):
 //   - ESP32    : M5Stack Core2
@@ -77,7 +77,11 @@ void setup()
     g_touch   = g_board.touchForDisplay(0);
     if (g_touch.valid()) {
         lhal_if_v2_touch_info_t tinfo{};
-        if (g_touch.getInfo(tinfo) != LHAL_IF_V2_OK || tinfo.max_points > kMaxTouchPoints) {
+        const auto trc = g_touch.getInfo(tinfo);
+        if (trc != LHAL_IF_V2_OK) {
+            LHAL_LOGW("app", "Touch disabled (getInfo err=%d)", static_cast<int>(trc));
+            g_touch = {};
+        } else if (tinfo.max_points > kMaxTouchPoints) {
             LHAL_LOGW("app", "Touch disabled (max_points=%u exceeds buffer=%u)",
                       static_cast<unsigned>(tinfo.max_points), static_cast<unsigned>(kMaxTouchPoints));
             g_touch = {};
@@ -104,8 +108,8 @@ void loop()
         lhal_if_v2_touch_frame_t frame{};
         if (g_touch.read(points, frame) == LHAL_IF_V2_OK) {
             if (const auto* contact = lhal_if::v2::firstTouchContact(points, frame.count)) {
-                LHAL_LOGI("app", "Touch: (%d, %d) count=%u", static_cast<int>(contact->x),
-                          static_cast<int>(contact->y), static_cast<unsigned>(frame.count));
+                LHAL_LOGI("app", "Touch: (%d, %d) count=%u", static_cast<int>(contact->x), static_cast<int>(contact->y),
+                          static_cast<unsigned>(frame.count));
             }
         }
     }
