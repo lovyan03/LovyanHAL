@@ -35,7 +35,8 @@
             "scripts",
             ".github",
             "platformio.ini",
-            "idf_component.yml"
+            "idf_component.yml",
+            ".generated"
         ]
     }
 }

@@ -1,0 +1,98 @@
+name: NativeTest
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'src/**'
+      - 'impl/**'
+      - 'test/v2/**'
+      - 'examples/v2/Advanced/BytecodeAsync/scripts.hpp'
+      - 'platformio.ini'
+      - '.github/workflows/NativeTest.yml'
+  pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-and-fake:
+    name: PlatformIO host tests (17 envs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Cache PlatformIO and pip
+        uses: actions/cache@v5
+        continue-on-error: true
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: ${{ runner.os }}-lhal-pio-py3.14-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-lhal-pio-py3.14-
+
+      - name: Install PlatformIO
+        run: pip3 install -U platformio
+
+      - name: Run all test_* envs except TSan
+        run: |
+          envs=()
+          while IFS= read -r env; do
+            if [ "$env" = "test_native_registry_gate_tsan" ]; then
+              continue
+            fi
+            envs+=(-e "$env")
+          done < <(sed -n 's/^\[env:\(test_[A-Za-z0-9_]*\)\].*/\1/p' platformio.ini)
+          count=$(( ${#envs[@]} / 2 ))
+          echo "Running $count PlatformIO test environments"
+          if [ "$count" -lt 17 ]; then
+            echo "Error: expected at least 17 non-TSan test_* envs, found $count" >&2
+            exit 1
+          fi
+          pio test "${envs[@]}" --without-uploading
+
+  tsan:
+    name: PlatformIO TSan (registry gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Cache PlatformIO and pip
+        uses: actions/cache@v5
+        continue-on-error: true
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: ${{ runner.os }}-lhal-pio-py3.14-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-lhal-pio-py3.14-
+
+      - name: Install PlatformIO
+        run: pip3 install -U platformio
+
+      - name: Run test_native_registry_gate_tsan
+        run: pio test -e test_native_registry_gate_tsan --without-uploading

@@ -1,10 +1,11 @@
 # examples/v2 — LovyanHAL v2 examples
 
-Examples are organized into three directories by scope:
+Examples are organized into four directories by scope:
 
 - **[`HowToUse/`](HowToUse/)** — minimal starter sketches (Arduino IDE / ESP-IDF compatible `.ino`), one basic flow per peripheral.
 - **[`Advanced/`](Advanced/)** — multi-pattern and advanced API sketches (`ScopedAccess`, backend selection, bus registry, framed SPI, UART echo, dynamic `BytecodeEncoder` scripts).
 - **[`Remote/`](Remote/)** — PC host clients (`RemoteClient`, `RemoteI2S`), device-side firmware (`RemoteServer`, `RemoteServerTCP`), and protocol test harness (`RemoteTest`).
+- **[`Test/`](Test/)** — CI build-verification fixture (not a runnable user example).
 
 For API contracts, start at the [specification map](https://github.com/m5stack/M5HAL/blob/v2/spec/README.md) (written for M5HAL, which ships this same core).
 

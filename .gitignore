@@ -1,6 +1,7 @@
 .pio/
 .vscode/
 build/
+.generated/
 .DS_Store
 *.o
 *.a

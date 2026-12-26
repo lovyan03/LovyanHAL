@@ -12,6 +12,7 @@ FQBN="esp32:esp32:esp32"
 SHARED_BUILD=1
 EXTRA_LIBS=()
 FILTERS=()
+filter_hits=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -33,6 +34,7 @@ while [ $# -gt 0 ]; do
             ;;
         *)
             FILTERS+=("$1")
+            filter_hits+=(0)
             shift
             ;;
     esac
@@ -54,10 +56,15 @@ while IFS= read -r ino; do
     rel_dir="${sketch_dir#${REPO_ROOT}/}"
     if [ "${#FILTERS[@]}" -gt 0 ]; then
         matched=0
-        for f in "${FILTERS[@]}"; do
+        i=0
+        while [ "$i" -lt "${#FILTERS[@]}" ]; do
             case "$rel_dir" in
-                *"$f"*) matched=1; break ;;
+                *"${FILTERS[$i]}"*)
+                    matched=1
+                    filter_hits[$i]=$((filter_hits[$i] + 1))
+                    ;;
             esac
+            i=$((i + 1))
         done
         [ "$matched" -eq 1 ] || continue
     fi
@@ -92,4 +99,18 @@ echo "=== Summary: pass=$pass fail=$fail (fqbn=$FQBN, shared_build=$SHARED_BUILD
 if [ "$fail" -ne 0 ]; then
     printf 'Failed: %s\n' "${failed_list[@]}" >&2
     exit 1
+fi
+if [ "$pass" -eq 0 ]; then
+    echo "Error: no example matched filters: ${FILTERS[*]:-<all>}" >&2
+    exit 1
+fi
+if [ "${#FILTERS[@]}" -gt 0 ]; then
+    i=0
+    while [ "$i" -lt "${#FILTERS[@]}" ]; do
+        if [ "${filter_hits[$i]}" -eq 0 ]; then
+            echo "Error: filter '${FILTERS[$i]}' matched 0 examples" >&2
+            exit 1
+        fi
+        i=$((i + 1))
+    done
 fi

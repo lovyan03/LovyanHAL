@@ -11,15 +11,20 @@
 
 #include <driver/gpio.h>
 #include <esp_heap_caps.h>
+#include <esp_idf_version.h>
 #include <esp_intr_alloc.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <hal/dma_types.h>
-#include <hal/spi_ll.h>
 #include <soc/interrupts.h>
 #include <soc/soc.h>
 #include <soc/soc_caps.h>
+#if defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(REG_SPI_BASE)
+// ESP-IDF 5.0 soc/esp32s3/include/soc/spi_reg.h references REG_SPI_BASE(i)
+// before soc/soc.h defined it (added in 5.1).
+#define REG_SPI_BASE(i) (((i) >= 2) ? (DR_REG_SPI2_BASE + ((i) - 2) * 0x1000) : (0))
+#endif
 #include <soc/spi_reg.h>
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
 #if __has_include(<soc/gdma_channel.h>)
@@ -170,9 +175,40 @@ inline result_t<void> setDcLevel(bool configured, types::gpio_number_t dc_pin, i
 
 inline uint32_t freqToClockDiv(uint32_t hz)
 {
-    spi_ll_clock_val_t reg_val = 0;
-    (void)::spi_ll_master_cal_clock(APB_CLK_FREQ, static_cast<int>(hz), 128, &reg_val);
-    return static_cast<uint32_t>(reg_val);
+    // Computed directly from SPI register field macros instead of including
+    // <hal/spi_ll.h>, which fails under C++ on ESP-IDF 5.0/5.1 ESP32-S3
+    // (FLAG_ATTR expanded inside extern "C").
+    const int fapb = APB_CLK_FREQ;
+    const int req  = (hz > static_cast<uint32_t>(fapb)) ? fapb : ((hz == 0u) ? 1 : static_cast<int>(hz));
+    if (req > ((fapb / 4) * 3)) {
+        return SPI_CLK_EQU_SYSCLK;
+    }
+    constexpr int kMaxPre = static_cast<int>(SPI_CLKDIV_PRE_V) + 1;
+    int best_n            = -1;
+    int best_pre          = 1;
+    int best_err          = 0;
+    for (int n = 2; n <= 64; ++n) {
+        int pre = ((fapb / n) + (req / 2)) / req;
+        if (pre <= 0) {
+            pre = 1;
+        } else if (pre > kMaxPre) {
+            pre = kMaxPre;
+        }
+        const int eff = fapb / (pre * n);
+        const int err = (eff >= req) ? (eff - req) : (req - eff);
+        if (best_n == -1 || err <= best_err) {
+            best_err = err;
+            best_n   = n;
+            best_pre = pre;
+        }
+    }
+    int h = (128 * best_n + 127) / 256;
+    if (h <= 0) {
+        h = 1;
+    }
+    return (static_cast<uint32_t>(best_pre - 1) << SPI_CLKDIV_PRE_S) |
+           (static_cast<uint32_t>(best_n - 1) << SPI_CLKCNT_N_S) | (static_cast<uint32_t>(h - 1) << SPI_CLKCNT_H_S) |
+           (static_cast<uint32_t>(best_n - 1) << SPI_CLKCNT_L_S);
 }
 
 #if LHAL_DETAIL_ESP32_SPI_DUAL_CORE
@@ -181,8 +217,10 @@ inline bool isCallerPinnedToCore(int want_core)
 #if defined(CONFIG_FREERTOS_SMP) && CONFIG_FREERTOS_SMP
     const UBaseType_t mask = ::vTaskCoreAffinityGet(nullptr);
     return mask == (static_cast<UBaseType_t>(1u) << want_core);
-#else
+#elif defined(ESP_IDF_VERSION) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
     return ::xTaskGetCoreID(nullptr) == want_core;
+#else
+    return ::xTaskGetAffinity(nullptr) == want_core;
 #endif
 }
 
@@ -532,8 +570,12 @@ result_t<void> Bus_esp32::_regFillQueue(bool have_prefetched, data::detail::DmaL
         auto lease     = use_prefetched ? prefetched : data::detail::SourceZeroCopy::acquireDmaLease(*st->tx_src, cap);
         use_prefetched = false;
         if (lease.ptr != nullptr && lease.len > 0 && lease.len <= cap && txLeaseIsDmaCapable(lease.ptr, lease.len)) {
+#ifdef DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED
             constexpr size_t kMaxDesc = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
-            const size_t desc_need    = (lease.len + kMaxDesc - 1u) / kMaxDesc;
+#else
+            constexpr size_t kMaxDesc = DMA_DESCRIPTOR_BUFFER_MAX_SIZE & ~static_cast<size_t>(3u);
+#endif
+            const size_t desc_need = (lease.len + kMaxDesc - 1u) / kMaxDesc;
             if (desc_need == 0u || desc_need > RegState::kMaxDescs) {
                 data::detail::SourceZeroCopy::releaseDmaLease(*st->tx_src, lease, false);
                 return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);

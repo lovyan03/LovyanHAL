@@ -1,0 +1,52 @@
+name: Fuzz
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'src/**'
+      - 'impl/**'
+      - 'test/v2/fuzz/**'
+      - 'scripts/fuzz-test.sh'
+      - '.github/workflows/Fuzz.yml'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: libFuzzer iterations per target
+        default: "2000"
+        required: false
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-fuzz:
+    name: libFuzzer (ASan + UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Run bounded ASan and UBSan fuzzers
+        env:
+          FUZZ_RUNS: ${{ github.event.inputs.runs || '2000' }}
+          FUZZ_SEED: "1"
+          FUZZ_REQUIRE_LIBFUZZER: "1"
+        run: bash scripts/fuzz-test.sh
+
+      - name: Retain crash reproducers
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: fuzz-reproducers
+          path: .generated/fuzz/artifacts
+          include-hidden-files: true
