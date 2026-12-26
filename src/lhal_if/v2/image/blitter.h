@@ -44,7 +44,11 @@ enum {
 };
 
 /* Extension IDs for query_ext(). */
-enum { LHAL_IF_V2_BLITTER_EXT_ASYNC = 0x02000001u };
+enum {
+    LHAL_IF_V2_BLITTER_EXT_ASYNC        = 0x02000001u,
+    LHAL_IF_V2_BLITTER_EXT_PRIVATE_BASE = 0x4C480000u, /* Reserved for same-build internal extensions */
+    LHAL_IF_V2_BLITTER_EXT_PRIVATE_END  = 0x4C48FFFFu
+};
 
 /* Operation flags for blit(). Unknown bits MUST return LHAL_IF_V2_INVALID_ARGUMENT.
  * Note: combining ROT_* with MIRROR_* simultaneously is provider-defined in pre-release v2.0. */

@@ -37,6 +37,7 @@
 #include <esp_attr.h>
 #include <esp_cache.h>
 #include <esp_heap_caps.h>
+#include <esp_idf_version.h>
 #include <esp_memory_utils.h>
 #include <esp_private/esp_cache_private.h>
 #include <freertos/FreeRTOS.h>
@@ -202,16 +203,23 @@ public:
     }
 
 private:
-    // Keep at most 1 in-flight non-blocking SRM transaction.
-    // ESP-IDF v5.5.4 `ppa_core.c` releases `engine_base->spinlock` between
-    // checking `next_start_trans == NULL` and calling `xSemaphoreGiveFromISR(engine->sem)`,
-    // so enqueueing a second NON_BLOCKING op concurrently with completion ISR can
-    // strand the new op in `trans_stailq` forever. Note that the PPA SRM engine
-    // (`s_platform.srm`) is shared across all PPA SRM clients in ESP-IDF, so
-    // non-blocking async use assumes this blitter has exclusive use of the SRM
-    // engine. Depth-1 async still overlaps PPA (~130 us/strip) completely with
-    // CPU strip rendering (~1 ms/strip).
+    // ESP-IDF <= v6.1.0 (`v5.5.4`, `v6.0.2`, `v6.1.0`) `ppa_core.c` releases
+    // `engine_base->spinlock` between checking `next_start_trans == NULL` and
+    // calling `xSemaphoreGiveFromISR(engine_base->sem)`, so enqueueing a second
+    // NON_BLOCKING op concurrently with the completion ISR can strand the new op
+    // in `trans_stailq` forever. Keep depth-1 there (still overlaps ~130 us/strip
+    // with CPU rendering).
+    // ESP-IDF >= v6.1.1 (release v6.1.1+; pre-fix 6.2.0-dev snapshots cannot
+    // be distinguished via ESP_IDF_VERSION and are unsupported) replaces
+    // `engine_base->sem` with `engine_base->busy`
+    // checked/updated inside `engine_base->spinlock`, and recycles non-blocking
+    // transactions via `ppa_recycle_transaction()` before invoking `done_cb`,
+    // making queued depth > 1 safe when this blitter owns the SRM engine.
+#if defined(ESP_IDF_VERSION) && defined(ESP_IDF_VERSION_VAL) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 1)
+    static constexpr uint32_t kMaxPendingSrm = 4u;
+#else
     static constexpr uint32_t kMaxPendingSrm = 1u;
+#endif
 
     static bool IRAM_ATTR onSrmTransDone(ppa_client_handle_t /*client*/, ppa_event_data_t* /*edata*/,
                                          void* user_data) noexcept
@@ -234,22 +242,37 @@ private:
             _srm_pending = 0u;
             return LHAL_IF_V2_IO_ERROR;
         }
-        TickType_t wait_ticks = 0u;
-        if (timeout_us == UINT32_MAX) {
-            wait_ticks = portMAX_DELAY;
-        } else if (timeout_us > 0u) {
-            const uint64_t ticks =
-                (static_cast<uint64_t>(timeout_us) * static_cast<uint64_t>(configTICK_RATE_HZ) + 999999ULL) /
-                1000000ULL;
-            // Add 1 tick to cover the partial tick currently in progress so a
-            // finite non-zero timeout never expires before `timeout_us`.
-            const uint64_t clamped = (ticks == 0ULL) ? 1ULL : (ticks + 1ULL);
-            wait_ticks = (clamped >= static_cast<uint64_t>(portMAX_DELAY)) ? static_cast<TickType_t>(portMAX_DELAY - 1u)
-                                                                           : static_cast<TickType_t>(clamped);
+        if (timeout_us == 0u) {
+            while (_srm_pending > 0u) {
+                if (xSemaphoreTake(_srm_done_sem, 0u) != pdTRUE) {
+                    return LHAL_IF_V2_BUSY;
+                }
+                --_srm_pending;
+            }
+            return LHAL_IF_V2_OK;
         }
+        if (timeout_us == UINT32_MAX) {
+            while (_srm_pending > 0u) {
+                if (xSemaphoreTake(_srm_done_sem, portMAX_DELAY) != pdTRUE) {
+                    return LHAL_IF_V2_IO_ERROR;
+                }
+                --_srm_pending;
+            }
+            return LHAL_IF_V2_OK;
+        }
+        const uint64_t ticks =
+            (static_cast<uint64_t>(timeout_us) * static_cast<uint64_t>(configTICK_RATE_HZ) + 999999ULL) / 1000000ULL;
+        // Add 1 tick to cover the partial tick currently in progress so a
+        // finite non-zero timeout never expires before `timeout_us`.
+        const uint64_t clamped  = (ticks == 0ULL) ? 1ULL : (ticks + 1ULL);
+        const uint64_t max_b    = static_cast<uint64_t>(portMAX_DELAY / 2u);
+        const TickType_t budget = (clamped > max_b) ? static_cast<TickType_t>(max_b) : static_cast<TickType_t>(clamped);
+        const TickType_t start  = xTaskGetTickCount();
         while (_srm_pending > 0u) {
-            if (xSemaphoreTake(_srm_done_sem, wait_ticks) != pdTRUE) {
-                return (timeout_us == 0u) ? LHAL_IF_V2_BUSY : LHAL_IF_V2_TIMEOUT_ERROR;
+            const TickType_t elapsed = xTaskGetTickCount() - start;
+            const TickType_t rem     = (elapsed >= budget) ? 0u : static_cast<TickType_t>(budget - elapsed);
+            if (xSemaphoreTake(_srm_done_sem, rem) != pdTRUE) {
+                return LHAL_IF_V2_TIMEOUT_ERROR;
             }
             --_srm_pending;
         }
@@ -258,18 +281,24 @@ private:
 
     void endLocked() noexcept
     {
-        _token = 0u;
-        (void)waitIdleLocked(UINT32_MAX);
+        _token                        = 0u;
+        const lhal_if_v2_status_t wst = waitIdleLocked(UINT32_MAX);
+        bool srm_unreg_ok             = (_srm_client == nullptr);
         if (_fill_client != nullptr) {
             (void)ppa_unregister_client(_fill_client);
             _fill_client = nullptr;
         }
         if (_srm_client != nullptr) {
-            (void)ppa_unregister_client(_srm_client);
-            _srm_client = nullptr;
+            srm_unreg_ok = (ppa_unregister_client(_srm_client) == ESP_OK);
+            _srm_client  = nullptr;
         }
         if (_srm_done_sem != nullptr) {
-            vSemaphoreDelete(_srm_done_sem);
+            // Only delete the semaphore when all in-flight SRM ops drained and
+            // unregister succeeded; otherwise detach without deleting so a late
+            // completion ISR cannot trigger use-after-delete.
+            if (wst == LHAL_IF_V2_OK && _srm_pending == 0u && srm_unreg_ok) {
+                vSemaphoreDelete(_srm_done_sem);
+            }
             _srm_done_sem = nullptr;
         }
         _srm_pending  = 0u;
@@ -531,8 +560,12 @@ private:
         }
         // Always submit SRM via NON_BLOCKING + `_srm_done_sem` (and drain
         // immediately for synchronous calls) so every completion synchronizes
-        // after `ppa_core.c` releases `engine->sem`, avoiding the SMP race
-        // between a BLOCKING completion and a subsequent NON_BLOCKING submit.
+        // via `done_cb`. On IDF <= v6.1.0, `done_cb` fires after `ppa_core.c`
+        // releases `engine_base->sem` (avoiding the SMP race between BLOCKING
+        // completion and a subsequent NON_BLOCKING submit). On IDF >= v6.1.1,
+        // `done_cb` fires after `ppa_recycle_transaction()` has returned the
+        // transaction element to `trans_elm_ptr_queue`, so waiting on
+        // `_srm_done_sem` also guarantees the slot is reusable.
         srm.mode      = PPA_TRANS_MODE_NON_BLOCKING;
         srm.user_data = static_cast<void*>(self->_srm_done_sem);
 
@@ -583,6 +616,9 @@ private:
         }
         if (ext_id == LHAL_IF_V2_BLITTER_EXT_ASYNC) {
             return &kExtAsync;
+        }
+        if (ext_id == lhal::v2::display::detail::kPrivateBlitterAsyncQueueExtId) {
+            return &kExtAsyncQueue;
         }
         return nullptr;
     }
@@ -700,6 +736,11 @@ private:
         &EspPpaBlitter::extSubmitBlit,
         &EspPpaBlitter::extWaitIdle,
     };
+
+    static constexpr lhal::v2::display::detail::PrivateAsyncQueueExt kExtAsyncQueue{kMaxPendingSrm};
+    static_assert(lhal::v2::display::detail::kPrivateBlitterAsyncQueueExtId >= LHAL_IF_V2_BLITTER_EXT_PRIVATE_BASE &&
+                  lhal::v2::display::detail::kPrivateBlitterAsyncQueueExtId <= LHAL_IF_V2_BLITTER_EXT_PRIVATE_END &&
+                  lhal::v2::display::detail::kPrivateBlitterAsyncQueueExtId != LHAL_IF_V2_BLITTER_EXT_ASYNC);
 
     static constexpr lhal_if_v2_blitter_ops_t kOps{
         &EspPpaBlitter::opGetInfo,

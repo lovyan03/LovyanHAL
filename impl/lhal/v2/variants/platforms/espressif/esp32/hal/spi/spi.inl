@@ -27,6 +27,9 @@
 #elif __has_include(<hal/gdma_channel.h>)
 #include <hal/gdma_channel.h>
 #endif
+#if __has_include(<hal/gdma_ll.h>)
+#include <hal/gdma_ll.h>
+#endif
 #include <soc/gdma_reg.h>
 #include <soc/gdma_struct.h>
 #endif
@@ -64,13 +67,14 @@ struct Esp32SpiHwRegs {
     volatile uint32_t* out_int_raw = nullptr;
     volatile uint32_t* out_int_clr = nullptr;
 #elif defined(CONFIG_IDF_TARGET_ESP32)
-    int intr_src                    = -1;
-    int intr_core                   = -1;
-    volatile uint32_t* user1_reg    = nullptr;
-    volatile uint32_t* user2_reg    = nullptr;
-    volatile uint32_t* pin_reg      = nullptr;
-    volatile uint32_t* out_link_reg = nullptr;
-    volatile uint32_t* slave_reg    = nullptr;
+    int intr_src                       = -1;
+    int intr_core                      = -1;
+    volatile uint32_t* user1_reg       = nullptr;
+    volatile uint32_t* user2_reg       = nullptr;
+    volatile uint32_t* pin_reg         = nullptr;
+    volatile uint32_t* out_link_reg    = nullptr;
+    volatile uint32_t* dma_rstatus_reg = nullptr;
+    volatile uint32_t* slave_reg       = nullptr;
 #endif
 };
 
@@ -230,7 +234,7 @@ inline esp_err_t runIntrAllocOnCore(int want_core, ::SemaphoreHandle_t done_sem,
     if (created != pdPASS && ctx.pocket != nullptr) {
         ::heap_caps_free(ctx.pocket);
         ctx.pocket = nullptr;
-        created    = ::xTaskCreatePinnedToCore(&pinnedIntrAllocTask, "lhal_intr", 3072u, &ctx, prio, nullptr, want_core);
+        created = ::xTaskCreatePinnedToCore(&pinnedIntrAllocTask, "lhal_intr", 3072u, &ctx, prio, nullptr, want_core);
     }
     if (created != pdPASS) {
         return ESP_ERR_NO_MEM;
@@ -288,7 +292,7 @@ struct Bus_esp32::RegState {
 };
 
 namespace {
-inline bool launchHwLocked(Bus_esp32::RegState* st, uint32_t max_cycles = impl_esp32_spi::kMaxTaskSpinCycles)
+inline bool launchHwLocked(Bus_esp32::RegState* st, uint32_t max_cycles = impl_esp32_spi::kMaxIsrSpinCycles)
 {
     return impl_esp32_spi::launchHwImpl(st, max_cycles);
 }
@@ -540,7 +544,7 @@ result_t<void> Bus_esp32::_regFillQueue(bool have_prefetched, data::detail::DmaL
             for (size_t i = 0; i < desc_need; ++i) {
                 const size_t chunk  = (rem > kMaxDesc) ? kMaxDesc : rem;
                 auto& d             = slot.descs[i];
-                d.dw0.size          = static_cast<uint32_t>((chunk + 3u) & ~3u);
+                d.dw0.size          = static_cast<uint32_t>(chunk);
                 d.dw0.length        = static_cast<uint32_t>(chunk);
                 d.dw0.reversed24_27 = 0;
                 d.dw0.err_eof       = 0;
@@ -571,6 +575,12 @@ result_t<void> Bus_esp32::_regFillQueue(bool have_prefetched, data::detail::DmaL
         }
         if (lease.ptr != nullptr) {
             data::detail::SourceZeroCopy::releaseDmaLease(*st->tx_src, lease, false);
+        }
+        // When DMA is already in flight on a deferred source, skip the empty
+        // peek()/awaitsRefill() round-trip and return to let the caller proceed.
+        if (lease.ptr == nullptr && (st->ring.inFlightCount() != 0u || st->ring.hw_running) && !st->tx_src->eof() &&
+            !st->tx_src->closed() && data::detail::SourceReadiness::awaitsRefill(*st->tx_src)) {
+            return {};
         }
         auto peeked = st->tx_src->peek(cap);
         if (!peeked.has_value()) {
@@ -617,7 +627,9 @@ result_t<void> Bus_esp32::_regFillQueue(bool have_prefetched, data::detail::DmaL
             st->w0_reg[i] = w;
         }
         *st->dlen_reg = static_cast<uint32_t>(n * 8u - 1u);
-        triggerFifoStart(st->hw, st->cmd_reg);
+        if (!triggerFifoStart(st->hw, st->cmd_reg, kMaxTaskSpinCycles)) {
+            return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        }
         if (!waitMaskClearBounded(st->cmd_reg, SPI_USR, kMaxTaskSpinCycles)) {
             return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
         }
@@ -1043,7 +1055,9 @@ result_t<void> Bus_esp32::transferBackend(bus::OperationContext<spi::MasterAcces
         }
         *st->dlen_reg = static_cast<uint32_t>(desc.command_bytes * 8u - 1u);
         *st->w0_reg   = w0;
-        impl_esp32_spi::triggerFifoStart(st->hw, st->cmd_reg);
+        if (!impl_esp32_spi::triggerFifoStart(st->hw, st->cmd_reg, impl_esp32_spi::kMaxTaskSpinCycles)) {
+            return fail(error::error_t::TIMEOUT_ERROR);
+        }
         if (!impl_esp32_spi::waitMaskClearBounded(st->cmd_reg, SPI_USR, impl_esp32_spi::kMaxTaskSpinCycles)) {
             meta_sent = true;
             return fail(error::error_t::TIMEOUT_ERROR);
@@ -1111,7 +1125,9 @@ result_t<void> Bus_esp32::transferBackend(bus::OperationContext<spi::MasterAcces
             st->w0_reg[i] = w;
         }
         *st->dlen_reg = static_cast<uint32_t>(copied * 8u - 1u);
-        impl_esp32_spi::triggerFifoStart(st->hw, st->cmd_reg);
+        if (!impl_esp32_spi::triggerFifoStart(st->hw, st->cmd_reg, impl_esp32_spi::kMaxTaskSpinCycles)) {
+            return fail(error::error_t::TIMEOUT_ERROR);
+        }
         if (!impl_esp32_spi::waitMaskClearBounded(st->cmd_reg, SPI_USR, impl_esp32_spi::kMaxTaskSpinCycles)) {
             meta_sent = true;
             return fail(error::error_t::TIMEOUT_ERROR);

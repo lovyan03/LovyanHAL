@@ -70,8 +70,10 @@ struct StripSessionConfig {
     each strip via `writeRect()` (using `WRITE_ASYNC` when `CAP_ASYNC_WRITE`
     and `pool_blocks >= 2`) without holding a cross-frame Access scope.
     `endFrame()` calls `flush()` and waits, except on displays advertising
-    `CAP_NO_PRESENT`: there the last transfers may still be running when it
-    returns and overlap the next frame. `finish()` always waits.
+    `CAP_NO_PRESENT`: there `endFrame()` skips `flush(0)` and leaves the last
+    transfers running to overlap the next frame, so tail transfer errors are
+    observed on the next `commit()` (when `PendingAsync` remains), on
+    `borrow()` once no free slot remains, or on `finish()`. `finish()` always waits.
 
   Contract & lifetime rules:
   - **Owning task**: `beginFrame()`, `endFrame()`, `finish()`, and
@@ -502,28 +504,61 @@ public:
             int8_t gslot = -1;
             uint32_t idx = 0u;
             for (;;) {
-                {
+                if (lastError() != LHAL_IF_V2_OK || !_in_frame.load(std::memory_order_acquire)) {
+                    return Strip{};
+                }
+                if (_next_strip.load(std::memory_order_relaxed) >= _frame_strips) {
+                    return Strip{};
+                }
+                for (size_t i = 0u; i < _generic_buf_count; ++i) {
+                    uint8_t exp = static_cast<uint8_t>(GenericSlotState::Free);
+                    if (_generic_state[i].compare_exchange_strong(exp, static_cast<uint8_t>(GenericSlotState::Borrowed),
+                                                                  std::memory_order_acq_rel,
+                                                                  std::memory_order_acquire)) {
+                        const uint32_t cur = _next_strip.fetch_add(1u, std::memory_order_relaxed);
+                        if (cur >= _frame_strips || lastError() != LHAL_IF_V2_OK ||
+                            !_in_frame.load(std::memory_order_acquire)) {
+                            _generic_state[i].store(static_cast<uint8_t>(GenericSlotState::Free),
+                                                    std::memory_order_release);
+                            return Strip{};
+                        }
+                        gslot = static_cast<int8_t>(i);
+                        idx   = cur;
+                        break;
+                    }
+                }
+                if (gslot < 0) {
                     runtime::MutexGuard lock{_pump_mutex};
                     if (lastError() != LHAL_IF_V2_OK || !_in_frame.load(std::memory_order_acquire)) {
                         return Strip{};
                     }
-                    const uint32_t cur = _next_strip.load(std::memory_order_relaxed);
-                    if (cur >= _frame_strips) {
+                    if (_next_strip.load(std::memory_order_relaxed) >= _frame_strips) {
                         return Strip{};
                     }
                     for (size_t i = 0u; i < _generic_buf_count; ++i) {
-                        if (_generic_state[i] == GenericSlotState::Free) {
-                            _generic_state[i] = GenericSlotState::Borrowed;
-                            gslot             = static_cast<int8_t>(i);
-                            idx               = cur;
-                            _next_strip.store(cur + 1u, std::memory_order_relaxed);
+                        uint8_t exp = static_cast<uint8_t>(GenericSlotState::Free);
+                        if (_generic_state[i].compare_exchange_strong(
+                                exp, static_cast<uint8_t>(GenericSlotState::Borrowed), std::memory_order_acq_rel,
+                                std::memory_order_acquire)) {
+                            const uint32_t cur = _next_strip.fetch_add(1u, std::memory_order_relaxed);
+                            if (cur >= _frame_strips || lastError() != LHAL_IF_V2_OK ||
+                                !_in_frame.load(std::memory_order_acquire)) {
+                                // An unconsumed cur < _frame_strips only happens when a
+                                // sticky error or frame close has already ended the frame.
+                                _generic_state[i].store(static_cast<uint8_t>(GenericSlotState::Free),
+                                                        std::memory_order_release);
+                                return Strip{};
+                            }
+                            gslot = static_cast<int8_t>(i);
+                            idx   = cur;
                             break;
                         }
                     }
                     if (gslot < 0 && _generic_async) {
                         bool has_pending = false;
                         for (size_t i = 0u; i < _generic_buf_count; ++i) {
-                            if (_generic_state[i] == GenericSlotState::PendingAsync) {
+                            if (_generic_state[i].load(std::memory_order_acquire) ==
+                                static_cast<uint8_t>(GenericSlotState::PendingAsync)) {
                                 has_pending = true;
                                 break;
                             }
@@ -608,8 +643,11 @@ public:
     /// Seal the current frame after all producers have joined and committed all
     /// strips. On SPI, returns immediately without waiting for tail DMA so the
     /// next frame overlaps with tail transmission. The same holds for async
-    /// `writeRect()` displays that advertise `CAP_NO_PRESENT`: call `finish()`
-    /// to wait for the last transfers and to collect their errors. On Direct-FB,
+    /// `writeRect()` displays that advertise `CAP_NO_PRESENT`: there `endFrame()`
+    /// skips polling `flush(0)`, so call `finish()` to wait for the last
+    /// transfers and to collect their errors (also observed on the next
+    /// `commit()` when `PendingAsync` remains, or on `borrow()` once no free
+    /// slot remains). On Direct-FB,
     /// unlocks and presents the back buffer (skipping `flush()` on error).
     [[nodiscard]] lhal_if_v2_status_t endFrame() noexcept
     {
@@ -650,12 +688,12 @@ public:
             return lastError();
         }
         if (_mode == Mode::GenericWriteRect) {
-            if (lastError() == LHAL_IF_V2_OK) {
+            // CAP_NO_PRESENT overlap leaves in-flight strips PendingAsync for
+            // reclamation in the next commit()/borrow() or finish(), avoiding a
+            // redundant non-blocking flush(0) at every frame boundary.
+            if (lastError() == LHAL_IF_V2_OK && !_generic_overlap) {
                 runtime::MutexGuard lock{_pump_mutex};
-                // Strips still in flight stay PendingAsync and are reclaimed in the next frame.
-                (void)reclaimGenericLocked(
-                    &_frame_rect, _generic_overlap ? 0u : UINT32_MAX,
-                    _generic_overlap ? LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT : LHAL_IF_V2_DISPLAY_FLUSH_NONE);
+                (void)reclaimGenericLocked(&_frame_rect, UINT32_MAX, LHAL_IF_V2_DISPLAY_FLUSH_NONE);
             }
             return lastError();
         }
@@ -703,8 +741,10 @@ public:
                 }
                 runtime::MutexGuard lock{_pump_mutex};
                 for (size_t i = 0u; i < _generic_buf_count; ++i) {
-                    if (_generic_state[i] == GenericSlotState::PendingAsync) {
-                        _generic_state[i] = GenericSlotState::Free;
+                    if (_generic_state[i].load(std::memory_order_acquire) ==
+                        static_cast<uint8_t>(GenericSlotState::PendingAsync)) {
+                        _generic_state[i].store(static_cast<uint8_t>(GenericSlotState::Free),
+                                                std::memory_order_release);
                     }
                 }
             }
@@ -836,14 +876,23 @@ private:
 
         // Mode::GenericWriteRect
         _generic_alloc       = (generic_alloc != nullptr) ? generic_alloc : &memory::defaultAllocator();
+        _generic_alloc_ref   = _generic_alloc->share();
         const bool has_async = (info.caps & LHAL_IF_V2_DISPLAY_CAP_ASYNC_WRITE) != 0u;
         const size_t max_buf = has_async ? kMaxGenericBufs : 2u;
         _generic_buf_count   = std::clamp<size_t>(pool_blocks, 1u, max_buf);
         _generic_async       = has_async && (_generic_buf_count >= 2u);
-        _generic_overlap     = _generic_async && (info.caps & LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT) != 0u;
+        _generic_async_depth = 1u;
+        if (_generic_async) {
+            const auto* aq = static_cast<const detail::PrivateAsyncQueueExt*>(
+                _display.queryExt(detail::kPrivateDisplayAsyncQueueExtId));
+            if (aq != nullptr && aq->max_pending >= 1u) {
+                _generic_async_depth = aq->max_pending;
+            }
+        }
+        _generic_overlap = _generic_async && (info.caps & LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT) != 0u;
         for (size_t i = 0u; i < _generic_buf_count; ++i) {
-            _generic_state[i] = GenericSlotState::Free;
-            _generic_bufs[i]  = static_cast<uint8_t*>(_generic_alloc->allocate(_strip_bytes, memory::usage_t::Temp));
+            _generic_state[i].store(static_cast<uint8_t>(GenericSlotState::Free), std::memory_order_relaxed);
+            _generic_bufs[i] = static_cast<uint8_t*>(_generic_alloc->allocate(_strip_bytes, memory::usage_t::Temp));
             if (_generic_bufs[i] == nullptr) {
                 freeGenericBuffers();
                 _sticky_error.store(LHAL_IF_V2_OUT_OF_RESOURCE, std::memory_order_release);
@@ -855,15 +904,33 @@ private:
 
     void freeGenericBuffers() noexcept
     {
+        bool any_pending = false;
         if (_generic_alloc != nullptr) {
             for (size_t i = 0u; i < _generic_buf_count; ++i) {
-                if (_generic_bufs[i] != nullptr && _generic_state[i] != GenericSlotState::PendingAsync) {
-                    _generic_alloc->deallocate(_generic_bufs[i]);
-                    _generic_bufs[i] = nullptr;
+                if (_generic_bufs[i] == nullptr) {
+                    continue;
                 }
+                if (_generic_state[i].load(std::memory_order_acquire) ==
+                    static_cast<uint8_t>(GenericSlotState::PendingAsync)) {
+                    any_pending = true;
+                    continue;
+                }
+                if (_generic_alloc_ref) {
+                    _generic_alloc_ref.deallocate(_generic_bufs[i]);
+                } else {
+                    _generic_alloc->deallocate(_generic_bufs[i]);
+                }
+                _generic_bufs[i] = nullptr;
             }
         }
         _generic_buf_count = 0u;
+        if (any_pending) {
+            // Retain the backing temp pool for as long as an unconfirmed async
+            // DMA transfer may still read from a PendingAsync slot.
+            _generic_alloc_ref.leak();
+        } else {
+            _generic_alloc_ref = memory::AllocatorRef{};
+        }
     }
 
     lhal_if_v2_status_t recordError(lhal_if_v2_status_t st) noexcept
@@ -968,8 +1035,9 @@ private:
             return false;
         }
         for (size_t i = 0u; i < _generic_buf_count; ++i) {
-            if (_generic_state[i] == GenericSlotState::PendingAsync) {
-                _generic_state[i] = GenericSlotState::Free;
+            if (_generic_state[i].load(std::memory_order_acquire) ==
+                static_cast<uint8_t>(GenericSlotState::PendingAsync)) {
+                _generic_state[i].store(static_cast<uint8_t>(GenericSlotState::Free), std::memory_order_release);
             }
         }
         return true;
@@ -988,35 +1056,42 @@ private:
             {
                 runtime::MutexGuard lock{_pump_mutex};
                 // Reclaim finished strips before submitting a new one. When the
-                // non-blocking poll reports BUSY and too few free slots would remain
-                // for concurrent producers, wait for older transfers before
-                // writeRect() so depth-1 async displays do not leave completed slots
-                // stuck in PendingAsync until borrow() stalls on the new transfer.
-                // Note: future depth-2+ CAP_ASYNC_WRITE providers should re-evaluate
-                // the N = 2..3 threshold.
+                // non-blocking poll reports BUSY:
+                // - Depth-1 async providers wait before writeRect() when too few
+                //   free slots would remain for concurrent producers, avoiding
+                //   leaving completed slots stuck in PendingAsync until borrow()
+                //   stalls on the newly submitted transfer.
+                // - Depth-2+ async providers (via PrivateAsyncQueueExt) allow
+                //   multiple strips in flight and only block when no slot is free
+                //   or pending count reaches `_generic_async_depth`.
                 if (_generic_async && lastError() == LHAL_IF_V2_OK) {
                     size_t pending = 0u;
                     size_t free_n  = 0u;
                     for (size_t i = 0u; i < _generic_buf_count; ++i) {
-                        if (_generic_state[i] == GenericSlotState::PendingAsync) {
+                        const uint8_t gs = _generic_state[i].load(std::memory_order_acquire);
+                        if (gs == static_cast<uint8_t>(GenericSlotState::PendingAsync)) {
                             ++pending;
-                        } else if (_generic_state[i] == GenericSlotState::Free) {
+                        } else if (gs == static_cast<uint8_t>(GenericSlotState::Free)) {
                             ++free_n;
                         }
                     }
                     if (pending > 0u) {
                         const bool reclaimed = reclaimGenericLocked(nullptr, 0u, LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT);
                         const bool need_block =
-                            (free_n == 0u) || (_generic_buf_count >= 3u && pending >= _generic_buf_count - 2u);
+                            (free_n == 0u) || (_generic_async_depth <= 1u
+                                                   ? (_generic_buf_count >= 3u && pending >= _generic_buf_count - 2u)
+                                                   : (pending >= _generic_async_depth));
                         if (!reclaimed && lastError() == LHAL_IF_V2_OK && need_block) {
                             (void)reclaimGenericLocked(nullptr, UINT32_MAX, LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT);
                         }
                     }
                 }
+                bool write_called = false;
                 if (lastError() == LHAL_IF_V2_OK) {
                     const uint32_t wflags =
                         _generic_async ? LHAL_IF_V2_DISPLAY_FLAG_ASYNC : LHAL_IF_V2_DISPLAY_FLAG_NONE;
-                    st = _display.writeRect(strip._x, strip._y, strip._view, wflags);
+                    write_called = true;
+                    st           = _display.writeRect(strip._x, strip._y, strip._view, wflags);
                     if (st != LHAL_IF_V2_OK) {
                         (void)recordError(st);
                     }
@@ -1024,10 +1099,12 @@ private:
                     st = lastError();
                 }
                 if (strip._generic_slot >= 0 && static_cast<size_t>(strip._generic_slot) < _generic_buf_count) {
-                    _generic_state[strip._generic_slot] = (_generic_async && st == LHAL_IF_V2_OK)
-                                                              ? GenericSlotState::PendingAsync
-                                                              : GenericSlotState::Free;
-                    strip._generic_slot                 = -1;
+                    const bool keep_pending = _generic_async && write_called && st != LHAL_IF_V2_INVALID_ARGUMENT &&
+                                              st != LHAL_IF_V2_UNSUPPORTED && st != LHAL_IF_V2_CLOSED;
+                    _generic_state[strip._generic_slot].store(
+                        static_cast<uint8_t>(keep_pending ? GenericSlotState::PendingAsync : GenericSlotState::Free),
+                        std::memory_order_release);
+                    strip._generic_slot = -1;
                 }
             }
             return st;
@@ -1051,12 +1128,15 @@ private:
         if (_mode == Mode::DirectFb) {
             (void)recordError(LHAL_IF_V2_BUFFER_UNDERFLOW);
         } else if (_mode == Mode::GenericWriteRect) {
+            // Record BUFFER_UNDERFLOW before releasing the slot to Free so a
+            // racing lockless borrow() cannot claim a slot from a failed frame.
             runtime::MutexGuard lock{_pump_mutex};
-            if (strip._generic_slot >= 0 && static_cast<size_t>(strip._generic_slot) < _generic_buf_count) {
-                _generic_state[strip._generic_slot] = GenericSlotState::Free;
-                strip._generic_slot                 = -1;
-            }
             (void)recordError(LHAL_IF_V2_BUFFER_UNDERFLOW);
+            if (strip._generic_slot >= 0 && static_cast<size_t>(strip._generic_slot) < _generic_buf_count) {
+                _generic_state[strip._generic_slot].store(static_cast<uint8_t>(GenericSlotState::Free),
+                                                          std::memory_order_release);
+                strip._generic_slot = -1;
+            }
         } else if (_mode == Mode::SpiPipeline) {
             // Record BUFFER_UNDERFLOW before cutting `_slot` so concurrent
             // producers cannot latch CLOSED first.
@@ -1113,11 +1193,13 @@ private:
 
     // GenericWriteRect state
     memory::Allocator* _generic_alloc = nullptr;
+    memory::AllocatorRef _generic_alloc_ref{};
     uint8_t* _generic_bufs[kMaxGenericBufs]{};
-    GenericSlotState _generic_state[kMaxGenericBufs]{};
-    size_t _generic_buf_count = 0u;
-    bool _generic_async       = false;
-    bool _generic_overlap     = false;  // endFrame() leaves transfers running
+    std::atomic<uint8_t> _generic_state[kMaxGenericBufs]{};
+    size_t _generic_buf_count   = 0u;
+    size_t _generic_async_depth = 1u;
+    bool _generic_async         = false;
+    bool _generic_overlap       = false;  // endFrame() leaves transfers running
 };
 
 }  // namespace lhal::v2::display

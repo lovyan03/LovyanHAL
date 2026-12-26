@@ -4690,10 +4690,10 @@ TEST(EspidfSpiMaster, AdvanceTransferSkipsFillQueueWhenRemainingZero)
 
 TEST(EspidfSpiMaster, SharedMisoDcPinStaysInputWhenIdleAndReleasesOnEndAccess)
 {
-    constexpr int kShared          = 35;
-    constexpr int kNonSharedDc     = 15;
-    const uint64_t shared_bit      = 1ULL << static_cast<unsigned>(kShared);
-    const uint64_t non_shared_bit  = 1ULL << static_cast<unsigned>(kNonSharedDc);
+    constexpr int kShared         = 35;
+    constexpr int kNonSharedDc    = 15;
+    const uint64_t shared_bit     = 1ULL << static_cast<unsigned>(kShared);
+    const uint64_t non_shared_bit = 1ULL << static_cast<unsigned>(kNonSharedDc);
 
     // 1. BusConfig with pin_dc == pin_miso must leave the pin as input at init().
     lhal_hostharness::resetSpiMaster();

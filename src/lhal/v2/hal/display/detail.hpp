@@ -45,5 +45,16 @@ inline size_t stagingRequest(uint64_t want, size_t cap, size_t bpx) noexcept
     const size_t req = want < cap ? static_cast<size_t>(want) : cap;
     return bpx != 0u ? req - req % bpx : req;
 }
+
+// Same-build only async submission queue depth query (within
+// LHAL_IF_V2_DISPLAY_EXT_PRIVATE_BASE..END). Providers returning a non-null
+// pointer advertise how many non-blocking operations may stay in flight before
+// callers should drain earlier completions.
+inline constexpr uint32_t kPrivateDisplayAsyncQueueExtId = 0x4C480002u;
+inline constexpr uint32_t kPrivateBlitterAsyncQueueExtId = kPrivateDisplayAsyncQueueExtId;
+
+struct PrivateAsyncQueueExt {
+    uint32_t max_pending;
+};
 }  // namespace lhal::v2::display::detail
 #endif

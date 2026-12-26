@@ -15,6 +15,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -201,10 +203,13 @@ struct ManualAsyncDisplay {
     bool busy                          = false;  // the latest transfer is still running
     lhal_if_v2_status_t transfer_error = LHAL_IF_V2_OK;
     int writes                         = 0;
+    int flushes                        = 0;
     int blocking_flushes               = 0;
     uint32_t last_flush_timeout        = UINT32_MAX;
     uint32_t last_flush_flags          = 0u;
+    uint32_t async_depth               = 0u;  // 0 omits PrivateAsyncQueueExt
     const void* in_flight              = nullptr;
+    v2::display::detail::PrivateAsyncQueueExt depth_ext{0u};
 
     static lhal_if_v2_status_t opGetInfo(void* ctx, uint64_t, lhal_if_v2_display_info_t* out) noexcept
     {
@@ -230,7 +235,8 @@ struct ManualAsyncDisplay {
     static lhal_if_v2_status_t opFlush(void* ctx, uint64_t, const lhal_if_v2_image_rect_t*, uint32_t timeout_us,
                                        uint32_t flags) noexcept
     {
-        auto* self               = static_cast<ManualAsyncDisplay*>(ctx);
+        auto* self = static_cast<ManualAsyncDisplay*>(ctx);
+        ++self->flushes;
         self->last_flush_timeout = timeout_us;
         self->last_flush_flags   = flags;
         if (self->busy && timeout_us == 0u) return LHAL_IF_V2_BUSY;
@@ -239,9 +245,18 @@ struct ManualAsyncDisplay {
         self->in_flight = nullptr;
         return self->transfer_error;
     }
+    static const void* opQueryExt(void* ctx, uint64_t, uint32_t ext_id) noexcept
+    {
+        auto* self = static_cast<ManualAsyncDisplay*>(ctx);
+        if (ext_id == v2::display::detail::kPrivateDisplayAsyncQueueExtId && self->async_depth > 0u) {
+            self->depth_ext.max_pending = self->async_depth;
+            return &self->depth_ext;
+        }
+        return nullptr;
+    }
 
     static constexpr lhal_if_v2_display_ops_t kOps = {
-        &opGetInfo, &opWriteRect, nullptr, nullptr, &opFlush, nullptr, nullptr, nullptr,
+        &opGetInfo, &opWriteRect, nullptr, nullptr, &opFlush, &opQueryExt, nullptr, nullptr,
     };
 
     DisplayHandle handle() noexcept
@@ -290,7 +305,9 @@ TEST(StripSessionTest, NoPresentDisplayOverlapsFramesAndFinishWaits)
             disp.busy = false;
             ASSERT_EQ(strip.commit(), LHAL_IF_V2_OK);
         }
+        const int flushes_before_end = disp.flushes;
         ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+        EXPECT_EQ(disp.flushes, flushes_before_end);
         EXPECT_TRUE(disp.busy);
         EXPECT_EQ(disp.blocking_flushes, 0);
     }
@@ -315,21 +332,124 @@ TEST(StripSessionTest, NoPresentDisplayReportsTailErrorFromFinish)
     disp.transfer_error = LHAL_IF_V2_OK;
 }
 
-TEST(StripSessionTest, GenericOverlapEndFramePollsWithNoPresentFlag)
+TEST(StripSessionTest, GenericOverlapEndFrameSkipsFlushAndFinishWaits)
 {
     ManualAsyncDisplay disp;
     disp.caps = LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT;
-    StripSession session{disp.handle(), v2::display::StripSessionConfig{4u, 4u}};
+    // Use 32-row strips so the frame has 1 strip (commit() never polls either).
+    StripSession session{disp.handle(), v2::display::StripSessionConfig{32u, 4u}};
     ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
     while (auto strip = session.borrow()) {
         ASSERT_EQ(strip.commit(), LHAL_IF_V2_OK);
     }
+    ASSERT_EQ(disp.flushes, 0);
+    // Even if the tail transfer completes with an error before endFrame(),
+    // endFrame() skips flush(0) and finish() reports the error.
+    disp.busy           = false;
+    disp.transfer_error = LHAL_IF_V2_IO_ERROR;
     ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
-    EXPECT_EQ(disp.last_flush_timeout, 0u);
-    EXPECT_EQ(disp.last_flush_flags, static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT));
-    ASSERT_EQ(session.finish(), LHAL_IF_V2_OK);
+    EXPECT_EQ(disp.flushes, 0);
+    EXPECT_EQ(session.finish(), LHAL_IF_V2_IO_ERROR);
+    EXPECT_EQ(disp.flushes, 1);
     EXPECT_EQ(disp.last_flush_timeout, UINT32_MAX);
     EXPECT_EQ(disp.last_flush_flags, static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_FLUSH_NONE));
+}
+
+TEST(StripSessionTest, GenericOverlapConcurrentBorrowAndCommit)
+{
+    struct ConcurrentAsyncDisplay {
+        std::mutex mu;
+        std::set<const void*> active;
+        bool double_use = false;
+
+        static lhal_if_v2_status_t opGetInfo(void*, uint64_t, lhal_if_v2_display_info_t* out) noexcept
+        {
+            *out = {16u,
+                    32u,
+                    lhal_if_v2_pixel_format_rgb565_be(),
+                    LHAL_IF_V2_DISPLAY_CAP_ASYNC_WRITE | LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT,
+                    1u,
+                    1u};
+            return LHAL_IF_V2_OK;
+        }
+        static lhal_if_v2_status_t opWriteRect(void* ctx, uint64_t, uint16_t, uint16_t,
+                                               const lhal_if_v2_image_const_view_t* src, uint32_t) noexcept
+        {
+            auto* self = static_cast<ConcurrentAsyncDisplay*>(ctx);
+            std::lock_guard<std::mutex> lock{self->mu};
+            if (!self->active.insert(src->data).second) {
+                self->double_use = true;
+            }
+            return LHAL_IF_V2_OK;
+        }
+        static lhal_if_v2_status_t opFlush(void* ctx, uint64_t, const lhal_if_v2_image_rect_t*, uint32_t,
+                                           uint32_t) noexcept
+        {
+            auto* self = static_cast<ConcurrentAsyncDisplay*>(ctx);
+            std::lock_guard<std::mutex> lock{self->mu};
+            self->active.clear();
+            return LHAL_IF_V2_OK;
+        }
+        DisplayHandle handle() noexcept
+        {
+            static constexpr lhal_if_v2_display_ops_t kOps = {
+                &opGetInfo, &opWriteRect, nullptr, nullptr, &opFlush, nullptr, nullptr, nullptr,
+            };
+            return DisplayHandle{lhal_if_v2_display_handle_t{this, &kOps, 1u}};
+        }
+    } disp;
+
+    // 4 producers competing for 2 pool buffers forces fast-path, slow-path, and reclaim contention.
+    StripSession session{disp.handle(), v2::display::StripSessionConfig{4u, 2u}};
+    ASSERT_TRUE(session.valid());
+    ASSERT_EQ(session.stripCount(), 8u);
+    for (int f = 0; f < 40; ++f) {
+        ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+        std::vector<std::atomic<int>> seen(8u);
+        for (auto& s : seen) s.store(0, std::memory_order_relaxed);
+        std::mutex borrow_mu;
+        std::set<void*> borrowed_ptrs;
+        std::atomic<bool> ok{true};
+        auto worker = [&] {
+            while (auto strip = session.borrow()) {
+                {
+                    std::lock_guard<std::mutex> lock{borrow_mu};
+                    if (!borrowed_ptrs.insert(strip.data()).second) {
+                        ok.store(false, std::memory_order_relaxed);
+                    }
+                }
+                const uint16_t idx = strip.index();
+                if (idx >= seen.size() || seen[idx].fetch_add(1, std::memory_order_relaxed) != 0) {
+                    ok.store(false, std::memory_order_relaxed);
+                }
+                std::memset(strip.data(), static_cast<int>((f + idx) & 0xFF),
+                            static_cast<size_t>(strip.view().raw.stride_bytes) * strip.height());
+                {
+                    std::lock_guard<std::mutex> lock{borrow_mu};
+                    borrowed_ptrs.erase(strip.data());
+                }
+                if (strip.commit() != LHAL_IF_V2_OK) {
+                    ok.store(false, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        };
+        std::thread t1{worker};
+        std::thread t2{worker};
+        std::thread t3{worker};
+        worker();
+        t1.join();
+        t2.join();
+        t3.join();
+        ASSERT_TRUE(ok.load());
+        EXPECT_FALSE(disp.double_use);
+        for (size_t i = 0; i < seen.size(); ++i) {
+            EXPECT_EQ(seen[i].load(), 1) << "frame=" << f << " strip=" << i;
+        }
+        ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+    }
+    ASSERT_EQ(session.finish(), LHAL_IF_V2_OK);
+    EXPECT_FALSE(disp.double_use);
 }
 
 TEST(StripSessionTest, PortableSpiPipelineMultiFrameAndFinish)
@@ -810,6 +930,62 @@ TEST(StripSessionTest, GenericAsyncPreReclaimThreeProducersWhenNoFreeSlot)
     ASSERT_EQ(session.finish(), LHAL_IF_V2_OK);
 }
 
+TEST(StripSessionTest, GenericAsyncQueueDepthControlsPreReclaimThreshold)
+{
+    // Depth 4 with pool_blocks == 4: commit 3 (pending == 2, free_n == 1) must NOT block;
+    // commit 4 (pending == 3, free_n == 0) MUST pre-reclaim.
+    {
+        ManualAsyncDisplay disp;
+        disp.async_depth = 4u;
+        StripSession session{disp.handle(), v2::display::StripSessionConfig{4u, 4u}};
+        ASSERT_TRUE(session.valid());
+        ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+
+        for (int i = 1; i <= 3; ++i) {
+            auto strip = session.borrow();
+            ASSERT_TRUE(strip);
+            ASSERT_EQ(strip.commit(), LHAL_IF_V2_OK);
+            EXPECT_EQ(disp.blocking_flushes, 0) << "depth=4 commit=" << i;
+        }
+        auto s4 = session.borrow();
+        ASSERT_TRUE(s4);
+        ASSERT_EQ(s4.commit(), LHAL_IF_V2_OK);
+        EXPECT_EQ(disp.blocking_flushes, 1);
+
+        while (auto s = session.borrow()) {
+            ASSERT_EQ(s.commit(), LHAL_IF_V2_OK);
+        }
+        ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+        ASSERT_EQ(session.finish(), LHAL_IF_V2_OK);
+    }
+
+    // Depth 2 with pool_blocks == 4: commit 3 (pending == 2 == depth) pre-reclaims.
+    {
+        ManualAsyncDisplay disp;
+        disp.async_depth = 2u;
+        StripSession session{disp.handle(), v2::display::StripSessionConfig{4u, 4u}};
+        ASSERT_TRUE(session.valid());
+        ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+
+        for (int i = 1; i <= 2; ++i) {
+            auto strip = session.borrow();
+            ASSERT_TRUE(strip);
+            ASSERT_EQ(strip.commit(), LHAL_IF_V2_OK);
+            EXPECT_EQ(disp.blocking_flushes, 0) << "depth=2 commit=" << i;
+        }
+        auto s3 = session.borrow();
+        ASSERT_TRUE(s3);
+        ASSERT_EQ(s3.commit(), LHAL_IF_V2_OK);
+        EXPECT_EQ(disp.blocking_flushes, 1);
+
+        while (auto s = session.borrow()) {
+            ASSERT_EQ(s.commit(), LHAL_IF_V2_OK);
+        }
+        ASSERT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+        ASSERT_EQ(session.finish(), LHAL_IF_V2_OK);
+    }
+}
+
 struct FailingPreReclaimDisplay {
     bool fail_poll               = false;
     bool fail_block              = false;
@@ -887,6 +1063,145 @@ TEST(StripSessionTest, GenericAsyncPreReclaimFatalErrorSuppressesWriteAndKeepsPe
         // Allow finish() drain before destructor frees buffers.
         disp.fail_finish = false;
         EXPECT_EQ(session.finish(), LHAL_IF_V2_IO_ERROR);
+    }
+}
+
+TEST(StripSessionTest, GenericAsyncFailedWriteRetainsPendingSlotUntilFlushSucceeds)
+{
+    struct FailingWriteAsyncDisplay {
+        lhal_if_v2_status_t write_ret = LHAL_IF_V2_OK;
+        lhal_if_v2_status_t flush_ret = LHAL_IF_V2_OK;
+        int writes                    = 0;
+        int flushes                   = 0;
+
+        static lhal_if_v2_status_t opGetInfo(void*, uint64_t, lhal_if_v2_display_info_t* out) noexcept
+        {
+            *out = {16u, 16u, lhal_if_v2_pixel_format_rgb565_be(), LHAL_IF_V2_DISPLAY_CAP_ASYNC_WRITE, 1u, 1u};
+            return LHAL_IF_V2_OK;
+        }
+        static lhal_if_v2_status_t opWriteRect(void* ctx, uint64_t, uint16_t, uint16_t,
+                                               const lhal_if_v2_image_const_view_t*, uint32_t) noexcept
+        {
+            auto* self = static_cast<FailingWriteAsyncDisplay*>(ctx);
+            ++self->writes;
+            return self->write_ret;
+        }
+        static lhal_if_v2_status_t opFlush(void* ctx, uint64_t, const lhal_if_v2_image_rect_t*, uint32_t,
+                                           uint32_t) noexcept
+        {
+            auto* self = static_cast<FailingWriteAsyncDisplay*>(ctx);
+            ++self->flushes;
+            return self->flush_ret;
+        }
+        DisplayHandle handle() noexcept
+        {
+            static constexpr lhal_if_v2_display_ops_t kOps = {
+                &opGetInfo, &opWriteRect, nullptr, nullptr, &opFlush, nullptr, nullptr, nullptr,
+            };
+            return DisplayHandle{lhal_if_v2_display_handle_t{this, &kOps, 1u}};
+        }
+    };
+
+    // 1) writeRect returns IO_ERROR and flush keeps failing -> slot stays PendingAsync
+    //    and is NOT freed on destruction.
+    {
+        v2::memory::Allocator alloc;
+        const size_t rel_before  = alloc.tempReleaseCount();
+        const size_t used_before = alloc.usedBlocks();
+        FailingWriteAsyncDisplay disp;
+        disp.write_ret = LHAL_IF_V2_IO_ERROR;
+        disp.flush_ret = LHAL_IF_V2_IO_ERROR;
+        {
+            StripSession session{disp.handle(), 8u, 2u, lhal_if_v2_pixel_format_rgb565_be(), &alloc};
+            ASSERT_TRUE(session.valid());
+            ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+            auto s0 = session.borrow();
+            ASSERT_TRUE(s0);
+            EXPECT_EQ(s0.commit(), LHAL_IF_V2_IO_ERROR);
+            EXPECT_EQ(disp.writes, 1);
+            EXPECT_EQ(session.endFrame(), LHAL_IF_V2_IO_ERROR);
+            EXPECT_EQ(session.finish(), LHAL_IF_V2_IO_ERROR);
+        }
+        EXPECT_EQ(alloc.tempReleaseCount(), rel_before + 1u);  // Only the untouched slot is freed.
+        EXPECT_GT(alloc.usedBlocks(), used_before);
+    }
+
+    // 2) Once flush() succeeds, PendingAsync is cleared and all slots are freed.
+    {
+        v2::memory::Allocator alloc;
+        const size_t rel_before  = alloc.tempReleaseCount();
+        const size_t used_before = alloc.usedBlocks();
+        FailingWriteAsyncDisplay disp;
+        disp.write_ret = LHAL_IF_V2_IO_ERROR;
+        disp.flush_ret = LHAL_IF_V2_IO_ERROR;
+        {
+            StripSession session{disp.handle(), 8u, 2u, lhal_if_v2_pixel_format_rgb565_be(), &alloc};
+            ASSERT_TRUE(session.valid());
+            ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+            auto s0 = session.borrow();
+            ASSERT_TRUE(s0);
+            EXPECT_EQ(s0.commit(), LHAL_IF_V2_IO_ERROR);
+            EXPECT_EQ(session.endFrame(), LHAL_IF_V2_IO_ERROR);
+            EXPECT_EQ(session.finish(), LHAL_IF_V2_IO_ERROR);
+            disp.flush_ret = LHAL_IF_V2_OK;
+            EXPECT_EQ(session.finish(), LHAL_IF_V2_IO_ERROR);
+        }
+        EXPECT_EQ(alloc.tempReleaseCount(), rel_before + 2u);
+        EXPECT_EQ(alloc.usedBlocks(), used_before);
+    }
+
+    // 3) writeRect returns CLOSED (no transfer started / handle closed) -> all slots are freed.
+    {
+        v2::memory::Allocator alloc;
+        const size_t rel_before  = alloc.tempReleaseCount();
+        const size_t used_before = alloc.usedBlocks();
+        FailingWriteAsyncDisplay disp;
+        disp.write_ret = LHAL_IF_V2_CLOSED;
+        disp.flush_ret = LHAL_IF_V2_CLOSED;
+        {
+            StripSession session{disp.handle(), 8u, 2u, lhal_if_v2_pixel_format_rgb565_be(), &alloc};
+            ASSERT_TRUE(session.valid());
+            ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+            auto s0 = session.borrow();
+            ASSERT_TRUE(s0);
+            EXPECT_EQ(s0.commit(), LHAL_IF_V2_CLOSED);
+            EXPECT_EQ(disp.writes, 1);
+            EXPECT_EQ(session.endFrame(), LHAL_IF_V2_CLOSED);
+            EXPECT_EQ(session.finish(), LHAL_IF_V2_CLOSED);
+        }
+        EXPECT_EQ(alloc.tempReleaseCount(), rel_before + 2u);
+        EXPECT_EQ(alloc.usedBlocks(), used_before);
+    }
+
+    // 4) Local Allocator destroyed while a PendingAsync slot could not be drained:
+    //    the backing Temp pool stays alive so a late DMA read still sees intact pixels.
+    {
+        FailingWriteAsyncDisplay disp;
+        disp.write_ret         = LHAL_IF_V2_OK;
+        disp.flush_ret         = LHAL_IF_V2_IO_ERROR;
+        const uint8_t* dma_ptr = nullptr;
+        size_t dma_bytes       = 0u;
+        {
+            v2::memory::Allocator local_alloc;
+            StripSession session{disp.handle(), 16u, 2u, lhal_if_v2_pixel_format_rgb565_be(), &local_alloc};
+            ASSERT_TRUE(session.valid());
+            ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+            auto s0 = session.borrow();
+            ASSERT_TRUE(s0);
+            auto* bytes = static_cast<uint8_t*>(s0.view().raw.data);
+            dma_bytes   = static_cast<size_t>(s0.view().raw.stride_bytes) * static_cast<size_t>(s0.view().raw.height);
+            ASSERT_NE(bytes, nullptr);
+            ASSERT_GT(dma_bytes, 0u);
+            std::memset(bytes, 0x5A, dma_bytes);
+            dma_ptr = bytes;
+            EXPECT_EQ(s0.commit(), LHAL_IF_V2_OK);
+            EXPECT_EQ(session.endFrame(), LHAL_IF_V2_IO_ERROR);
+            EXPECT_EQ(session.finish(), LHAL_IF_V2_IO_ERROR);
+        }
+        // Both StripSession and local_alloc are now destroyed; verify retained storage.
+        for (size_t i = 0u; i < dma_bytes; ++i) {
+            EXPECT_EQ(dma_ptr[i], 0x5Au);
+        }
     }
 }
 

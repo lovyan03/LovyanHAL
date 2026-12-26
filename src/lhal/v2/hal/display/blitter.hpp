@@ -555,6 +555,13 @@ private:
         if (ext_id == LHAL_IF_V2_BLITTER_EXT_ASYNC && self->_primary.valid() && self->_primary.extAsync() != nullptr) {
             return &kExtAsync;
         }
+        if (ext_id == detail::kPrivateBlitterAsyncQueueExtId && self->_primary.valid() &&
+            self->_primary.extAsync() != nullptr) {
+            static_assert(detail::kPrivateBlitterAsyncQueueExtId >= LHAL_IF_V2_BLITTER_EXT_PRIVATE_BASE &&
+                          detail::kPrivateBlitterAsyncQueueExtId <= LHAL_IF_V2_BLITTER_EXT_PRIVATE_END &&
+                          detail::kPrivateBlitterAsyncQueueExtId != LHAL_IF_V2_BLITTER_EXT_ASYNC);
+            return self->_primary.queryExt(ext_id);
+        }
         return nullptr;
     }
 

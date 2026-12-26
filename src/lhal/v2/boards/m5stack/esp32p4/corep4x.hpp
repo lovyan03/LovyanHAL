@@ -9,6 +9,7 @@
 #include <lhal/v2/variants/frameworks/espidf/hal/display/esp_lcd_display.hpp>
 #include <lhal/v2/variants/frameworks/espidf/hal/display/esp_ppa_blitter.hpp>
 #include <esp_cache.h>
+#include <esp_idf_version.h>
 #include <esp_lcd_mipi_dsi.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
@@ -245,10 +246,15 @@ private:
         }
 
         esp_lcd_dpi_panel_config_t dpi_cfg{};
-        dpi_cfg.virtual_channel                = 0;
-        dpi_cfg.dpi_clk_src                    = MIPI_DSI_DPI_CLK_SRC_DEFAULT;
-        dpi_cfg.dpi_clock_freq_mhz             = 24;
-        dpi_cfg.pixel_format                   = LCD_COLOR_PIXEL_FORMAT_RGB565;
+        dpi_cfg.virtual_channel    = 0;
+        dpi_cfg.dpi_clk_src        = MIPI_DSI_DPI_CLK_SRC_DEFAULT;
+        dpi_cfg.dpi_clock_freq_mhz = 24;
+#if defined(ESP_IDF_VERSION) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+        dpi_cfg.in_color_format  = LCD_COLOR_FMT_RGB565;
+        dpi_cfg.out_color_format = LCD_COLOR_FMT_RGB565;
+#else
+        dpi_cfg.pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565;
+#endif
         dpi_cfg.num_fbs                        = 1;
         dpi_cfg.video_timing.h_size            = kScreenW;
         dpi_cfg.video_timing.v_size            = kScreenH;
@@ -258,7 +264,9 @@ private:
         dpi_cfg.video_timing.vsync_back_porch  = 8;
         dpi_cfg.video_timing.vsync_pulse_width = 4;
         dpi_cfg.video_timing.vsync_front_porch = 200;
-        dpi_cfg.flags.use_dma2d                = false;
+#if !defined(ESP_IDF_VERSION) || ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
+        dpi_cfg.flags.use_dma2d = false;
+#endif
         if (esp_lcd_new_panel_dpi(dsi_bus_, &dpi_cfg, &dpi_panel_) != ESP_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_new_panel_dpi failed");
             return false;

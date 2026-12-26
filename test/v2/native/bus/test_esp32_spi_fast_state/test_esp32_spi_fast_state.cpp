@@ -79,9 +79,9 @@ TEST(Esp32SpiFastState, IsrSpinTimeoutHandsOffToTask)
 {
     FastRingState ring{};
     FastStats stats{};
-    ring.active     = true;
-    ring.hw_running = true;
-    ring.tail       = 1u;
+    ring.active        = true;
+    ring.hw_running    = true;
+    ring.tail          = 1u;
     stats.dma_launches = 1u;
 
     EXPECT_EQ(ring.onIsrEntry(true, false, stats), IsrAction::HandoffToTask);

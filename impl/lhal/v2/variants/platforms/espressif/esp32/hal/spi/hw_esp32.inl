@@ -9,6 +9,12 @@
 constexpr uint32_t kSpiTransIntEn = (1u << 9);
 constexpr uint32_t kDmaBase       = SPI_OUT_EOF_MODE | SPI_OUTDSCR_BURST_EN | SPI_OUT_DATA_BURST_EN;
 constexpr uint32_t kDmaRst        = SPI_OUT_RST | SPI_IN_RST | SPI_AHBM_RST | SPI_AHBM_FIFO_RST;
+// SPI_DMA_RSTATUS_REG (SPI_DMA_OUT_STATUS) is exposed as a raw 32-bit field in
+// ESP-IDF's ESP32 soc/spi_reg.h without named subfields. Empirically on ESP32
+// rev 3 (matching ESP32-S2 SPI_DMA_OUTSTATUS_REG), bit 31 reads 1 after DMA
+// reset (0x80000000) and clears to 0 once the AHB DMA master prefetches
+// descriptor 0 into the TX out-FIFO.
+constexpr uint32_t kDmaOutFifoEmpty = (1u << 31);
 
 template <typename StateT>
 inline bool initHwRegs(StateT* st, ::spi_host_device_t host)
@@ -23,24 +29,27 @@ inline bool initHwRegs(StateT* st, ::spi_host_device_t host)
     } else {
         return false;
     }
-    st->spi_port        = static_cast<uint32_t>(host) + 1u;
-    st->cmd_reg         = regPtr(SPI_CMD_REG(st->spi_port));
-    st->user_reg        = regPtr(SPI_USER_REG(st->spi_port));
-    st->ctrl_reg        = regPtr(SPI_CTRL_REG(st->spi_port));
-    st->clock_reg       = regPtr(SPI_CLOCK_REG(st->spi_port));
-    st->dma_conf_reg    = regPtr(SPI_DMA_CONF_REG(st->spi_port));
-    st->dlen_reg        = regPtr(SPI_MOSI_DLEN_REG(st->spi_port));
-    st->w0_reg          = regPtr(SPI_W0_REG(st->spi_port));
-    st->hw.user1_reg    = regPtr(SPI_USER1_REG(st->spi_port));
-    st->hw.user2_reg    = regPtr(SPI_USER2_REG(st->spi_port));
-    st->hw.pin_reg      = regPtr(SPI_PIN_REG(st->spi_port));
-    st->hw.out_link_reg = regPtr(SPI_DMA_OUT_LINK_REG(st->spi_port));
-    st->hw.slave_reg    = regPtr(SPI_SLAVE_REG(st->spi_port));
+    st->spi_port           = static_cast<uint32_t>(host) + 1u;
+    st->cmd_reg            = regPtr(SPI_CMD_REG(st->spi_port));
+    st->user_reg           = regPtr(SPI_USER_REG(st->spi_port));
+    st->ctrl_reg           = regPtr(SPI_CTRL_REG(st->spi_port));
+    st->clock_reg          = regPtr(SPI_CLOCK_REG(st->spi_port));
+    st->dma_conf_reg       = regPtr(SPI_DMA_CONF_REG(st->spi_port));
+    st->dlen_reg           = regPtr(SPI_MOSI_DLEN_REG(st->spi_port));
+    st->w0_reg             = regPtr(SPI_W0_REG(st->spi_port));
+    st->hw.user1_reg       = regPtr(SPI_USER1_REG(st->spi_port));
+    st->hw.user2_reg       = regPtr(SPI_USER2_REG(st->spi_port));
+    st->hw.pin_reg         = regPtr(SPI_PIN_REG(st->spi_port));
+    st->hw.out_link_reg    = regPtr(SPI_DMA_OUT_LINK_REG(st->spi_port));
+    st->hw.dma_rstatus_reg = regPtr(SPI_DMA_RSTATUS_REG(st->spi_port));
+    st->hw.slave_reg       = regPtr(SPI_SLAVE_REG(st->spi_port));
     return true;
 }
 
 // Interrupt enable is armed atomically per DMA launch in SPI_SLAVE_REG.
-inline void updateIntLocked(Esp32SpiHwRegs&, const detail_esp32_spi::FastRingState&) {}
+inline void updateIntLocked(Esp32SpiHwRegs&, const detail_esp32_spi::FastRingState&)
+{
+}
 
 inline void quiesceHwDisable(Esp32SpiHwRegs& hw)
 {
@@ -61,6 +70,12 @@ inline bool launchHwImpl(StateT* st, uint32_t max_cycles)
     *st->hw.out_link_reg = SPI_OUTLINK_START | (reinterpret_cast<uintptr_t>(slot.descs) & 0xFFFFFu);
     st->dma_used         = true;
     *st->dlen_reg        = static_cast<uint32_t>(slot.len * 8u - 1u);
+    // Wait briefly (capped to kMaxIsrSpinCycles ~= 10 us at 240 MHz) for AHB DMA
+    // to populate the TX out-FIFO before asserting SPI_USR; starting SPI_USR while
+    // the out-FIFO is still empty shifts/corrupts the leading bytes of the burst.
+    // Fail-open on timeout so an unexpected silicon/config behavior of the
+    // header-undocumented bit 31 can never stall transmission or starve ticks.
+    (void)waitMaskClearBounded(st->hw.dma_rstatus_reg, kDmaOutFifoEmpty, kMaxIsrSpinCycles);
     // Atomic store while idle: clears trans_done=0 and arms trans_inten=1 (no R-M-W).
     *st->hw.slave_reg   = kSpiTransIntEn;
     *st->cmd_reg        = SPI_USR;
@@ -83,11 +98,12 @@ inline void disableDmaForFifo(volatile uint32_t* dma_conf_reg, Esp32SpiHwRegs& h
     *dma_conf_reg    = 0u;
 }
 
-inline void triggerFifoStart(Esp32SpiHwRegs& hw, volatile uint32_t* cmd_reg)
+inline bool triggerFifoStart(Esp32SpiHwRegs& hw, volatile uint32_t* cmd_reg, uint32_t)
 {
     // Atomic store while idle: keep trans_inten=0 so CPU FIFO ops never fire ISR.
     *hw.slave_reg = 0u;
     *cmd_reg      = SPI_USR;
+    return true;
 }
 
 // Intentionally NOT marked IRAM_ATTR (allocated with ESP_INTR_FLAG_INTRDISABLED).

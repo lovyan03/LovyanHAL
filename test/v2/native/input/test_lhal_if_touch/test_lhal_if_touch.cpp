@@ -385,9 +385,9 @@ TEST_F(Touch, ArrayReadAndFirstTouchContact)
     ASSERT_NE(first, nullptr);
     EXPECT_EQ(first, &buf[0]);
 
-    buf[0].size  = 0;
-    buf[0].flags = LHAL_IF_V2_TOUCH_POINT_FLAG_HOVER;
-    buf[1].size  = 1;
+    buf[0].size        = 0;
+    buf[0].flags       = LHAL_IF_V2_TOUCH_POINT_FLAG_HOVER;
+    buf[1].size        = 1;
     const auto* second = firstTouchContact(buf, 2);
     ASSERT_NE(second, nullptr);
     EXPECT_EQ(second, &buf[1]);

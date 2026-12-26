@@ -102,6 +102,14 @@ public:
     /// Same as Allocator::deallocate() on the allocator it came from.
     void deallocate(void* ptr) const;
 
+    /// Releases this handle without decrementing the shared reference count,
+    /// keeping the underlying temp pool storage alive forever. Use only when
+    /// an async DMA transfer cannot be confirmed idle before teardown.
+    void leak() noexcept
+    {
+        _state = nullptr;
+    }
+
     explicit operator bool() const
     {
         return _state != nullptr;

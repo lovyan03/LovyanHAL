@@ -47,12 +47,12 @@ struct gpio_config_t {
 };
 
 namespace lhal_hostharness {
-inline int gpioFailLevelPin                           = -1;
-inline int gpioFailLevel                              = -1;
-inline uint64_t gpioConfiguredMask                    = 0;
-inline uint64_t gpioConfigCalledMask                  = 0;
-inline uint64_t gpioHighMask                          = 0;  ///< Last level set on each pin below 64.
-inline void (*gpioDirectionHook)(int, gpio_mode_t)    = nullptr;
+inline int gpioFailLevelPin                        = -1;
+inline int gpioFailLevel                           = -1;
+inline uint64_t gpioConfiguredMask                 = 0;
+inline uint64_t gpioConfigCalledMask               = 0;
+inline uint64_t gpioHighMask                       = 0;  ///< Last level set on each pin below 64.
+inline void (*gpioDirectionHook)(int, gpio_mode_t) = nullptr;
 }  // namespace lhal_hostharness
 inline esp_err_t gpio_config(const gpio_config_t* cfg)
 {

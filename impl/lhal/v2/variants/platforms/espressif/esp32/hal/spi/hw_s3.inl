@@ -13,9 +13,12 @@ inline int searchGdmaOutCh(int peri_sel)
     constexpr int kGdmaPairs = SOC_GDMA_PAIRS_PER_GROUP_MAX;
 #elif defined(SOC_GDMA_PAIRS_PER_GROUP)
     constexpr int kGdmaPairs = SOC_GDMA_PAIRS_PER_GROUP;
+#elif defined(GDMA_LL_AHB_PAIRS_PER_GROUP)
+    constexpr int kGdmaPairs = GDMA_LL_AHB_PAIRS_PER_GROUP;
 #else
     constexpr int kGdmaPairs = 0;
 #endif
+    static_assert(kGdmaPairs > 0, "Unknown GDMA pair count for ESP32-S3");
     for (int i = 0; i < kGdmaPairs; ++i) {
         const uint32_t sel =
             *regPtr(GDMA_OUT_PERI_SEL_CH0_REG + static_cast<size_t>(i) * kStride) & GDMA_PERI_OUT_SEL_CH0_M;
@@ -32,8 +35,8 @@ inline bool initHwRegs(StateT* st, ::spi_host_device_t host)
     if (st->hw.gdma_ch >= 0) {
         return true;
     }
-    const int peri  = (host == SPI3_HOST) ? SOC_GDMA_TRIG_PERIPH_SPI3 : SOC_GDMA_TRIG_PERIPH_SPI2;
-    st->hw.gdma_ch  = searchGdmaOutCh(peri);
+    const int peri = (host == SPI3_HOST) ? SOC_GDMA_TRIG_PERIPH_SPI3 : SOC_GDMA_TRIG_PERIPH_SPI2;
+    st->hw.gdma_ch = searchGdmaOutCh(peri);
     if (st->hw.gdma_ch < 0) {
         return false;
     }
@@ -67,6 +70,12 @@ inline void quiesceHwDisable(Esp32SpiHwRegs& hw)
 {
     *hw.out_int_ena = 0u;
     *hw.out_int_clr = GDMA_OUT_TOTAL_EOF_CH0_INT_CLR;
+}
+
+inline bool applyConfigBounded(volatile uint32_t* cmd_reg, uint32_t max_cycles)
+{
+    *cmd_reg = SPI_UPDATE;
+    return waitMaskClearBounded(cmd_reg, SPI_UPDATE, max_cycles);
 }
 
 template <typename StateT>
@@ -103,7 +112,12 @@ inline bool launchHwImpl(StateT* st, uint32_t max_cycles)
         ++st->stats.spin_handoffs;
         return false;
     }
-    *st->cmd_reg        = SPI_USR | SPI_UPDATE;
+    if (!applyConfigBounded(st->cmd_reg, max_cycles)) {
+        st->ring.spin_handoff_pending = true;
+        ++st->stats.spin_handoffs;
+        return false;
+    }
+    *st->cmd_reg        = SPI_USR;
     st->ring.hw_running = true;
     ++st->stats.dma_launches;
     updateIntLocked(st->hw, st->ring);
@@ -123,9 +137,13 @@ inline void disableDmaForFifo(volatile uint32_t* dma_conf_reg, Esp32SpiHwRegs&)
     *dma_conf_reg = 0u;
 }
 
-inline void triggerFifoStart(Esp32SpiHwRegs&, volatile uint32_t* cmd_reg)
+inline bool triggerFifoStart(Esp32SpiHwRegs&, volatile uint32_t* cmd_reg, uint32_t max_cycles)
 {
-    *cmd_reg = SPI_USR | SPI_UPDATE;
+    if (!applyConfigBounded(cmd_reg, max_cycles)) {
+        return false;
+    }
+    *cmd_reg = SPI_USR;
+    return true;
 }
 
 // Intentionally NOT marked IRAM_ATTR (allocated with flags = 0).
