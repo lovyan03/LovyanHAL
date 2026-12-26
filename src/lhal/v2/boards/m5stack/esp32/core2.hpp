@@ -33,21 +33,22 @@ public:
         return probeIds(hal, 21, 22, 400000, {{0x34, 0x03, 0x03}});
     }
 
-    bool begin(Hal& hal = getDefaultHal())
+    result_t<void> begin(Hal& hal = getDefaultHal())
     {
         end();
         hal_              = &hal;
         const auto status = hal.begin();
         if (!status.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
-            return false;
+            return status;
         }
-        if (!initCore2PowerAndReset(hal)) return false;
+        const auto power = initCore2PowerAndReset(hal);
+        if (!power.has_value()) return power;
         panel_state_ = initDisplay(hal) ? SlotState::Ready : SlotState::Failed;
         if (panel_state_ == SlotState::Ready) display_ = display_device_.handle();
         // FT6336U vendor ID reads stabilize after the display has initialized.
         touch_state_ = initTouch(hal) ? SlotState::Ready : SlotState::Failed;
-        return true;
+        return {};
     }
 
     void end() noexcept
@@ -82,13 +83,13 @@ private:
     spi::BusHandle spi_bus_{};
     display::PortableSpiDisplay display_device_{};
 
-    bool initCore2PowerAndReset(Hal& hal)
+    result_t<void> initCore2PowerAndReset(Hal& hal)
     {
         auto i2c =
             bus::detail::PoolBusAcquisition::acquire(hal.I2C, i2c::BusConfig{}.setPinSda(21).setPinScl(22), i2c_owned_);
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
-            return false;
+            return make_unexpected(i2c.error());
         }
         i2c_bus_ = i2c.value();
 
@@ -101,20 +102,22 @@ private:
 
         // AXP192 @ 0x34: enable LDO2 (LCD/Touch 3.3V), DCDC3 (backlight), pulse GPIO4 LCD reset
         i2c::MasterAccessor axp{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
-        bool ok = true;
-        ok      = ok && checkUpdate(last_error_, axp.modifyRegister8(0x95, 0x8D, 0x84));  // GPIO4 output
-        ok      = ok && checkUpdate(last_error_, axp.modifyRegister8(0x28, 0x00, 0xF0));  // LDO2 3.3V
-        ok      = ok && checkUpdate(last_error_, axp.modifyRegister8(0x12, 0x00, 0x06));  // LDO2 + DCDC3 enable
-        ok      = ok && checkUpdate(last_error_, axp.modifyRegister8(
-                                                0x27, 0x7F, static_cast<uint8_t>((200 >> 3) + 72)));  // DCDC3 backlight
-        ok      = ok && checkUpdate(last_error_, axp.modifyRegister8(0x92, 0x07, 0x00));
-        ok      = ok && checkUpdate(last_error_, axp.modifyRegister8(0x96, 0x02, 0x00));  // LCD_RST low
-        ok      = ok && checkUpdate(last_error_, axp.modifyRegister8(0x94, 0x02, 0x00));
+        result_t<void> res{};
+        const auto step = [&](const result_t<void>& s) {
+            if (res.has_value()) res = checkUpdate(last_error_, s);
+        };
+        step(axp.modifyRegister8(0x95, 0x8D, 0x84));                                   // GPIO4 output
+        step(axp.modifyRegister8(0x28, 0x00, 0xF0));                                   // LDO2 3.3V
+        step(axp.modifyRegister8(0x12, 0x00, 0x06));                                   // LDO2 + DCDC3 enable
+        step(axp.modifyRegister8(0x27, 0x7F, static_cast<uint8_t>((200 >> 3) + 72)));  // DCDC3 backlight
+        step(axp.modifyRegister8(0x92, 0x07, 0x00));
+        step(axp.modifyRegister8(0x96, 0x02, 0x00));  // LCD_RST low
+        step(axp.modifyRegister8(0x94, 0x02, 0x00));
         vTaskDelay(pdMS_TO_TICKS(20));
-        ok = ok && checkUpdate(last_error_, axp.modifyRegister8(0x96, 0x00, 0x02));  // LCD_RST high
-        ok = ok && checkUpdate(last_error_, axp.modifyRegister8(0x94, 0x00, 0x02));
+        step(axp.modifyRegister8(0x96, 0x00, 0x02));  // LCD_RST high
+        step(axp.modifyRegister8(0x94, 0x00, 0x02));
         vTaskDelay(pdMS_TO_TICKS(300));
-        return ok;
+        return res;
     }
 
     static bool readTouchIntActive(void* ctx) noexcept

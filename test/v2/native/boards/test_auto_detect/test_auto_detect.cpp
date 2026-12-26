@@ -41,14 +41,14 @@ struct alignas(32) Fake : BoardDevices {
     {
         return I == 0 ? "A" : I == 1 ? "B" : "C";
     }
-    bool begin(Hal& hal)
+    lhal::v2::result_t<void> begin(Hal& hal)
     {
         events += static_cast<char>('a' + I);
         calls.started = &hal;
         ++calls.begins;
         if (calls.fail) {
             std::snprintf(last_error_, sizeof last_error_, "power");
-            return false;
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::IO_ERROR);
         }
         static const lhal_if_v2_touch_ops_t ops{
             [](void*, uint64_t, lhal_if_v2_touch_info_t*) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; },
@@ -74,7 +74,7 @@ struct alignas(32) Fake : BoardDevices {
             display_     = lhal_if_v2_display_handle_t{this, &displayOps, 2};
             panel_state_ = SlotState::Ready;
         }
-        return true;
+        return {};
     }
     void end()
     {
@@ -92,6 +92,7 @@ using C   = Fake<2>;
 using All = ConcatBoardLists<BoardList<A>, BoardList<>, BoardList<B, C>>;
 static_assert(std::is_same_v<All, BoardList<A, B, C>>);
 static_assert(!std::is_copy_constructible_v<AutoBoard<All>>);
+static_assert(std::is_same_v<lhal::v2::boards::m5stack::AutoBoard, AutoBoard<lhal::v2::boards::m5stack::Candidates>>);
 class Detection : public testing::Test {
     void SetUp() override
     {

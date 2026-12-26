@@ -21,14 +21,15 @@
 #endif
 
 #include <LovyanHAL.hpp>
-#include <lhal/v2/boards/auto_detect.hpp>
 #include <lhal/v2/boards/m5stack/candidates.hpp>
 
 #include <cstdint>
 
 namespace {
 
-lhal::v2::boards::AutoBoard<lhal::v2::boards::m5stack::Candidates> g_board;
+constexpr uint16_t kMaxTouchPoints = 5u;
+
+lhal::v2::boards::m5stack::AutoBoard g_board;
 lhal::v2::display::DisplayHandle g_display{};
 lhal::v2::input::TouchHandle g_touch{};
 
@@ -74,6 +75,14 @@ void setup()
 
     g_display = g_board.display(0);
     g_touch   = g_board.touchForDisplay(0);
+    if (g_touch.valid()) {
+        lhal_if_v2_touch_info_t tinfo{};
+        if (g_touch.getInfo(tinfo) != LHAL_IF_V2_OK || tinfo.max_points > kMaxTouchPoints) {
+            LHAL_LOGW("app", "Touch disabled (max_points=%u exceeds buffer=%u)",
+                      static_cast<unsigned>(tinfo.max_points), static_cast<unsigned>(kMaxTouchPoints));
+            g_touch = {};
+        }
+    }
 
     if (g_display.valid()) {
         lhal_if_v2_display_info_t info{};
@@ -91,12 +100,13 @@ void setup()
 void loop()
 {
     if (g_touch.valid()) {
-        lhal_if_v2_touch_point_t points[2]{};
+        lhal_if_v2_touch_point_t points[kMaxTouchPoints]{};
         lhal_if_v2_touch_frame_t frame{};
-        if (g_touch.read(points, 2, frame) == LHAL_IF_V2_OK && frame.count > 0 &&
-            lhal_if::v2::isTouchContact(points[0])) {
-            LHAL_LOGI("app", "Touch: (%u, %u) count=%u", static_cast<unsigned>(points[0].x),
-                      static_cast<unsigned>(points[0].y), static_cast<unsigned>(frame.count));
+        if (g_touch.read(points, frame) == LHAL_IF_V2_OK) {
+            if (const auto* contact = lhal_if::v2::firstTouchContact(points, frame.count)) {
+                LHAL_LOGI("app", "Touch: (%d, %d) count=%u", static_cast<int>(contact->x),
+                          static_cast<int>(contact->y), static_cast<unsigned>(frame.count));
+            }
         }
     }
     lhal::v2::runtime::delayMs(50);

@@ -42,20 +42,21 @@ public:
         return probeIds(hal, 11, 9, 100000, {{0x6E, 0x00, 0x50}});
     }
 
-    bool begin(Hal& hal = getDefaultHal())
+    result_t<void> begin(Hal& hal = getDefaultHal())
     {
         end();
         hal_              = &hal;
         const auto status = hal.begin();
         if (!status.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
-            return false;
+            return status;
         }
-        if (!initCoreP4XPowerAndBacklight(hal)) return false;
+        const auto power = initCoreP4XPowerAndBacklight(hal);
+        if (!power.has_value()) return power;
         touch_state_ = initTouch(hal) ? SlotState::Ready : SlotState::Failed;
         panel_state_ = initDisplay() ? SlotState::Ready : SlotState::Failed;
         if (panel_state_ == SlotState::Ready) display_ = display_device_.handle();
-        return true;
+        return {};
     }
 
     void end() noexcept
@@ -109,51 +110,61 @@ private:
     std::optional<display::FallbackBlitter> blitter_{};
     EspLcdDisplay display_device_{};
 
-    bool i2cWrite16Le(i2c::MasterAccessor& device, uint8_t reg, uint16_t value)
+    result_t<void> i2cWrite16Le(i2c::MasterAccessor& device, uint8_t reg, uint16_t value)
     {
         const uint8_t bytes[] = {reg, static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8)};
         const auto status     = device.write(bytes, sizeof(bytes));
         if (!status.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C write16 0x%02x=0x%04x err=%d", reg, value,
                           static_cast<int>(status.error()));
+            return make_unexpected(status.error());
         }
-        return status.has_value();
+        return {};
     }
 
-    bool initCoreP4XPowerAndBacklight(Hal& hal)
+    result_t<void> initCoreP4XPowerAndBacklight(Hal& hal)
     {
         auto i2c =
             bus::detail::PoolBusAcquisition::acquire(hal.I2C, i2c::BusConfig{}.setPinSda(11).setPinScl(9), i2c_owned_);
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
-            return false;
+            return make_unexpected(i2c.error());
         }
         i2c_bus_ = i2c.value();
 
         i2c::MasterAccessor pm1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x6E).setFreq(100000)};
         i2c::MasterAccessor ioe1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x4F).setFreq(100000)};
 
-        bool ok = true;
-        ok      = ok && i2cWrite8(last_error_, pm1, 0x09, 0x00);
-        ok      = ok && i2cWrite8(last_error_, pm1, 0x0A, 0x00);
-        ok      = ok && checkUpdate(last_error_, pm1.modifyRegister8(0x06, 0x00, 0x08));
+        result_t<void> res{};
+        const auto upd = [&](const result_t<void>& s) {
+            if (res.has_value()) res = checkUpdate(last_error_, s);
+        };
+        const auto wr = [&](i2c::MasterAccessor& dev, uint8_t reg, uint8_t val) {
+            if (res.has_value()) res = i2cWrite8(last_error_, dev, reg, val);
+        };
+        const auto wr16 = [&](i2c::MasterAccessor& dev, uint8_t reg, uint16_t val) {
+            if (res.has_value()) res = i2cWrite16Le(dev, reg, val);
+        };
+        wr(pm1, 0x09, 0x00);
+        wr(pm1, 0x0A, 0x00);
+        upd(pm1.modifyRegister8(0x06, 0x00, 0x08));
 
-        ok = ok && i2cWrite8(last_error_, ioe1, 0x23, 0x00);
-        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x13, 0x80, 0x00));
-        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x14, 0x07, 0x00));
-        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x14, 0x08, 0x00));
-        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x03, 0x00, 0x80));
-        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x04, 0x00, 0x07));
-        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x04, 0x00, 0x08));
-        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x05, 0x00, 0x80));
-        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x06, 0x00, 0x07));
-        ok = ok && checkUpdate(last_error_, ioe1.modifyRegister8(0x06, 0x00, 0x08));
-        ok = ok && i2cWrite16Le(ioe1, 0x25, 1000u);
+        wr(ioe1, 0x23, 0x00);
+        upd(ioe1.modifyRegister8(0x13, 0x80, 0x00));
+        upd(ioe1.modifyRegister8(0x14, 0x07, 0x00));
+        upd(ioe1.modifyRegister8(0x14, 0x08, 0x00));
+        upd(ioe1.modifyRegister8(0x03, 0x00, 0x80));
+        upd(ioe1.modifyRegister8(0x04, 0x00, 0x07));
+        upd(ioe1.modifyRegister8(0x04, 0x00, 0x08));
+        upd(ioe1.modifyRegister8(0x05, 0x00, 0x80));
+        upd(ioe1.modifyRegister8(0x06, 0x00, 0x07));
+        upd(ioe1.modifyRegister8(0x06, 0x00, 0x08));
+        wr16(ioe1, 0x25, 1000u);
         // Backlight brightness = 90/255
         const uint16_t duty = static_cast<uint16_t>((90u << 4) | (90u >> 4));
-        ok                  = ok && i2cWrite16Le(ioe1, 0x1B, static_cast<uint16_t>(0x8000u | duty));
+        wr16(ioe1, 0x1B, static_cast<uint16_t>(0x8000u | duty));
         vTaskDelay(pdMS_TO_TICKS(150));
-        return ok;
+        return res;
     }
 
     static bool readTouchIntActive(void* ctx) noexcept

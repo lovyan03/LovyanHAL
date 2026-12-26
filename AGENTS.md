@@ -41,7 +41,7 @@ Look at `examples/v2/` before writing boilerplate from scratch:
 | To do this | Read |
 |---|---|
 | Acquire GPIO / I2C / SPI / UART / I2S / PDM | `src/LovyanHAL.hpp`, `examples/v2/HowToUse/` |
-| Auto-detect a supported board (display + touch) | `src/lhal/v2/boards/auto_detect.hpp`, `src/lhal/v2/boards/m5stack/candidates.hpp`, `examples/v2/HowToUse/BoardAutoDetect/` |
+| Auto-detect a supported board (display + touch) | `src/lhal/v2/boards/m5stack/candidates.hpp` (`m5stack::AutoBoard`), `src/lhal/v2/boards/auto_detect.hpp`, `examples/v2/HowToUse/BoardAutoDetect/` |
 | Drive an SPI or `esp_lcd` display | `src/lhal_if/v2/image/display.hpp`, `examples/v2/HowToUse/Display/` |
 | Stream strips or draw without a full framebuffer | [README.md](README.md#drawing-without-a-full-size-buffer), `src/lhal/v2/hal/display/strip_session.hpp`, `src/lhal/v2/hal/data/waiting_fifo.hpp` |
 | Use a hardware 2D blitter (e.g. ESP32-P4 PPA) | `src/lhal_if/v2/image/blitter.h`, `src/lhal_if/v2/image/blitter.hpp` |
@@ -65,9 +65,15 @@ Look at `examples/v2/` before writing boilerplate from scratch:
 - **Release what you acquire**: close buses with `close()` when they are only needed for
   bring-up (see `examples/v2/HowToUse/I2SAudio/`), and scope `ScopedAccess` / accessors tightly
   so other peripherals on a shared bus are not starved.
-- **Check `AutoBoard::begin()`'s `AutoDetectStatus`**: returns `Ok`, `NotFound`, `Ambiguous`,
-  `Indeterminate`, or `InitFailed` (`NotRun` before `begin()` / after `end()`); on any status
-  other than `Ok`, inspect `lastError()` (see `src/lhal/v2/boards/auto_detect.hpp`).
+- **Check `AutoBoard::begin()` vs individual board `begin()`**: `AutoBoard::begin()` returns
+  `AutoDetectStatus` (`Ok`, `NotFound`, `Ambiguous`, `Indeterminate`, or `InitFailed`; `NotRun`
+  before `begin()` / after `end()`), while concrete boards (e.g. `Core2::begin()`) return
+  `lhal::v2::result_t<void>` matching other LovyanHAL APIs. Inspect `lastError()` on failure
+  (see `src/lhal/v2/boards/auto_detect.hpp`).
+- **Touch `read()` buffer contract**: `TouchHandle::read()` requires `capacity >= info.max_points`
+  (smaller buffers return `LHAL_IF_V2_BUFFER_OVERFLOW` before I/O). Check `getInfo()` once and
+  use `TouchHandle::read(points, frame)` with `firstTouchContact(points, frame.count)` for
+  single-touch apps (see `src/lhal_if/v2/input/touch.hpp`).
 - **ESP32-P4 `esp_lcd` component `REQUIRES`**: in ESP-IDF on ESP32-P4, `CMakeLists.txt`
   automatically adds `esp_lcd` (and PPA/MM helpers when present) to public `REQUIRES`, which
   makes `SpiDisplay` default to `EspLcdSpiDisplay` unless `LHAL_CONFIG_DISPLAY_ESP_LCD=0`

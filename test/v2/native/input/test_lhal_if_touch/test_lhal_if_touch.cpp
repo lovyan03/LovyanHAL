@@ -369,6 +369,34 @@ TEST_F(Touch, Contact)
     EXPECT_FALSE(isTouchHover(p[0]));
 }
 
+TEST_F(Touch, ArrayReadAndFirstTouchContact)
+{
+    using lhal_if::v2::firstTouchContact;
+    EXPECT_EQ(firstTouchContact(nullptr, 2), nullptr);
+    EXPECT_EQ(firstTouchContact(p, 0), nullptr);
+
+    lhal_if_v2_touch_point_t small_buf[1]{};
+    EXPECT_EQ(h.read(small_buf, f), LHAL_IF_V2_BUFFER_OVERFLOW);
+
+    lhal_if_v2_touch_point_t buf[2]{};
+    ASSERT_EQ(h.read(buf, f), LHAL_IF_V2_OK);
+    ASSERT_EQ(f.count, 2);
+    const auto* first = firstTouchContact(buf, f.count);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first, &buf[0]);
+
+    buf[0].size  = 0;
+    buf[0].flags = LHAL_IF_V2_TOUCH_POINT_FLAG_HOVER;
+    buf[1].size  = 1;
+    const auto* second = firstTouchContact(buf, 2);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second, &buf[1]);
+
+    buf[1].size  = 0;
+    buf[1].flags = LHAL_IF_V2_TOUCH_POINT_FLAG_HOVER;
+    EXPECT_EQ(firstTouchContact(buf, 2), nullptr);
+}
+
 TEST(TouchTransform, FloorBeforeRotation)
 {
     const lhal_if_v2_touch_affine_t m{0, 1, -1, 1, 0, 1, 1, {}};

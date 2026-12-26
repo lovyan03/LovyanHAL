@@ -33,20 +33,21 @@ public:
         return probeIds(hal, 12, 11, 400000, {{0x58, 0x10, 0x23}, {0x34, 0x03, 0x4A}});
     }
 
-    bool begin(Hal& hal = getDefaultHal())
+    result_t<void> begin(Hal& hal = getDefaultHal())
     {
         end();
         hal_              = &hal;
         const auto status = hal.begin();
         if (!status.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
-            return false;
+            return status;
         }
-        if (!initCoreS3PowerAndReset(hal)) return false;
+        const auto power = initCoreS3PowerAndReset(hal);
+        if (!power.has_value()) return power;
         touch_state_ = initTouch(hal) ? SlotState::Ready : SlotState::Failed;
         panel_state_ = initDisplay(hal) ? SlotState::Ready : SlotState::Failed;
         if (panel_state_ == SlotState::Ready) display_ = display_device_.handle();
-        return true;
+        return {};
     }
 
     void end() noexcept
@@ -81,13 +82,13 @@ private:
     spi::BusHandle spi_bus_{};
     display::PortableSpiDisplay display_device_{};
 
-    bool initCoreS3PowerAndReset(Hal& hal)
+    result_t<void> initCoreS3PowerAndReset(Hal& hal)
     {
         auto i2c =
             bus::detail::PoolBusAcquisition::acquire(hal.I2C, i2c::BusConfig{}.setPinSda(12).setPinScl(11), i2c_owned_);
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
-            return false;
+            return make_unexpected(i2c.error());
         }
         i2c_bus_ = i2c.value();
 
@@ -100,29 +101,35 @@ private:
         i2c::MasterAccessor aw{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x58).setFreq(400000)};
         i2c::MasterAccessor axp{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
 
-        bool ok = true;
-        ok      = ok && checkUpdate(last_error_, axp.modifyRegister8(0x23, 0x1F, 0x00));
-        ok      = ok && checkUpdate(last_error_, aw.modifyRegister8(0x02, 0x00, 0x05));
-        ok      = ok && checkUpdate(last_error_, aw.modifyRegister8(0x03, 0x00, 0x03));
-        ok      = ok && i2cWrite8(last_error_, aw, 0x04, 0x18);
-        ok      = ok && i2cWrite8(last_error_, aw, 0x05, 0x0C);
-        ok      = ok && i2cWrite8(last_error_, aw, 0x11, 0x10);
-        ok      = ok && i2cWrite8(last_error_, aw, 0x12, 0xFF);
-        ok      = ok && i2cWrite8(last_error_, aw, 0x13, 0xFF);
-        ok      = ok && i2cWrite8(last_error_, axp, 0x90, 0x3F);
-        ok      = ok && i2cWrite8(last_error_, axp, 0x94, 28);
-        ok      = ok && i2cWrite8(last_error_, axp, 0x95, 28);
-        ok      = ok && checkUpdate(last_error_, aw.modifyRegister8(0x03, 0x02, 0x00));
+        result_t<void> res{};
+        const auto upd = [&](const result_t<void>& s) {
+            if (res.has_value()) res = checkUpdate(last_error_, s);
+        };
+        const auto wr = [&](i2c::MasterAccessor& dev, uint8_t reg, uint8_t val) {
+            if (res.has_value()) res = i2cWrite8(last_error_, dev, reg, val);
+        };
+        upd(axp.modifyRegister8(0x23, 0x1F, 0x00));
+        upd(aw.modifyRegister8(0x02, 0x00, 0x05));
+        upd(aw.modifyRegister8(0x03, 0x00, 0x03));
+        wr(aw, 0x04, 0x18);
+        wr(aw, 0x05, 0x0C);
+        wr(aw, 0x11, 0x10);
+        wr(aw, 0x12, 0xFF);
+        wr(aw, 0x13, 0xFF);
+        wr(axp, 0x90, 0x3F);
+        wr(axp, 0x94, 28);
+        wr(axp, 0x95, 28);
+        upd(aw.modifyRegister8(0x03, 0x02, 0x00));
         vTaskDelay(pdMS_TO_TICKS(20));
-        ok = ok && checkUpdate(last_error_, aw.modifyRegister8(0x03, 0x00, 0x02));
+        upd(aw.modifyRegister8(0x03, 0x00, 0x02));
         vTaskDelay(pdMS_TO_TICKS(120));
         const uint8_t bl_v = static_cast<uint8_t>((200 + 641) >> 5);
-        ok                 = ok && checkUpdate(last_error_, axp.modifyRegister8(0x90, 0x00, 0x80));
-        ok                 = ok && i2cWrite8(last_error_, axp, 0x99, bl_v);
+        upd(axp.modifyRegister8(0x90, 0x00, 0x80));
+        wr(axp, 0x99, bl_v);
         // Clear any latched AW9523B port interrupts so GPIO21 starts idle HIGH
         (void)aw.readRegister8(0x00);
         (void)aw.readRegister8(0x01);
-        return ok;
+        return res;
     }
 
     static bool readTouchIntActive(void* ctx) noexcept
