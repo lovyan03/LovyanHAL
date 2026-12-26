@@ -507,7 +507,8 @@ public:
     void adoptPortableProvider(std::unique_ptr<ILocalPortableProvider> provider);
     void adoptSlaveProvider(std::unique_ptr<ILocalSlaveProvider> provider);
 
-    result_t<void> ensureKindRegistered(types::bus_kind_t kind, KindRegistrarFn registrar) override;
+    result_t<void> ensureKindRegistered(types::bus_kind_t kind, KindRegistrationAxis axis,
+                                        KindRegistrarFn registrar) override;
 
     uint8_t ownerDomainId(void) const override
     {
@@ -578,10 +579,10 @@ private:
         std::unique_ptr<ILocalKindAdapter> owned_adapter;
         std::unique_ptr<ILocalPortableProvider> owned_provider;
         std::unique_ptr<ILocalSlaveProvider> owned_slave_provider;
-        /// One-shot latch for the pull registration (a registrar that
-        /// registers nothing — kind without a selected variant — must not
-        /// be retried on every call).
-        std::atomic<bool> registration_attempted{false};
+        /// One-shot bitmask latch per KindRegistrationAxis (a registrar that
+        /// registers nothing — axis without a selected variant — must not
+        /// be retried on every call; failed runs leave the bit unset).
+        std::atomic<uint8_t> registered_axes{0u};
     };
     KindSlot _slots[kMaxKinds];
     runtime::Mutex _registration_mutex;

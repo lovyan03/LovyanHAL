@@ -8,6 +8,8 @@
 #include "support/bus_handle_peek.hpp"
 #include "support/gtest_watchdog.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <new>
@@ -1722,8 +1724,7 @@ TEST(FacadeCapabilitiesSnapshot, ReaderStaysConsistentWhileWriterHoldsSequenceOd
 
     uint32_t seen = 0;
     while (seen < kGenerations) {
-        auto caps = lhal::v2::bus::detail::snapshotFacadeCapabilities(sequence, features, present, limits,
-                                                                         generation);
+        auto caps = lhal::v2::bus::detail::snapshotFacadeCapabilities(sequence, features, present, limits, generation);
         seen      = caps.generation();
         if (seen != 0) {
             auto limit = caps.limit(static_cast<BusLimit>(0));
@@ -1732,6 +1733,459 @@ TEST(FacadeCapabilitiesSnapshot, ReaderStaysConsistentWhileWriterHoldsSequenceOd
         }
     }
     writer.join();
+}
+
+TEST(LocalBackendPullRegistration, AllSixAxisOrdersRegisterIndependently)
+{
+    using Axis = lhal::v2::bus::KindRegistrationAxis;
+    struct State {
+        int portable = 0;
+        int logical  = 0;
+        int slave    = 0;
+    };
+    static State* s_state = nullptr;
+    auto reg_p            = [](lhal::v2::bus::LocalBackend&) -> lhal::v2::result_t<void> {
+        ++s_state->portable;
+        return {};
+    };
+    auto reg_l = [](lhal::v2::bus::LocalBackend&) -> lhal::v2::result_t<void> {
+        ++s_state->logical;
+        return {};
+    };
+    auto reg_s = [](lhal::v2::bus::LocalBackend&) -> lhal::v2::result_t<void> {
+        ++s_state->slave;
+        return {};
+    };
+
+    std::array<int, 3> order{0, 1, 2};
+    do {
+        State st{};
+        s_state = &st;
+        lhal::v2::bus::LocalBackend backend;
+        for (int idx : order) {
+            const Axis axis = idx == 0 ? Axis::Portable : (idx == 1 ? Axis::Logical : Axis::Slave);
+            auto fn         = idx == 0 ? reg_p : (idx == 1 ? reg_l : reg_s);
+            ASSERT_TRUE(backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, axis, fn).has_value());
+            ASSERT_TRUE(backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, axis, fn).has_value());
+        }
+        EXPECT_EQ(st.portable, 1);
+        EXPECT_EQ(st.logical, 1);
+        EXPECT_EQ(st.slave, 1);
+    } while (std::next_permutation(order.begin(), order.end()));
+    s_state = nullptr;
+}
+
+TEST(LocalBackendPullRegistration, OomRetryIsPerAxisAndPreservesOtherAxes)
+{
+    using Axis = lhal::v2::bus::KindRegistrationAxis;
+    struct State {
+        int portable  = 0;
+        int logical   = 0;
+        bool fail_log = true;
+    };
+    static State* s_state = nullptr;
+    auto reg_p            = [](lhal::v2::bus::LocalBackend&) -> lhal::v2::result_t<void> {
+        ++s_state->portable;
+        return {};
+    };
+    auto reg_l = [](lhal::v2::bus::LocalBackend&) -> lhal::v2::result_t<void> {
+        ++s_state->logical;
+        if (s_state->fail_log) {
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::OUT_OF_RESOURCE);
+        }
+        return {};
+    };
+
+    State st{};
+    s_state = &st;
+    lhal::v2::bus::LocalBackend backend;
+    ASSERT_TRUE(backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, Axis::Portable, reg_p).has_value());
+    auto first = backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, Axis::Logical, reg_l);
+    ASSERT_FALSE(first.has_value());
+    EXPECT_EQ(first.error(), lhal::v2::error::error_t::OUT_OF_RESOURCE);
+    st.fail_log = false;
+    ASSERT_TRUE(backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, Axis::Logical, reg_l).has_value());
+    ASSERT_TRUE(backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, Axis::Portable, reg_p).has_value());
+    ASSERT_TRUE(backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, Axis::Logical, reg_l).has_value());
+    EXPECT_EQ(st.portable, 1);
+    EXPECT_EQ(st.logical, 2);
+    s_state = nullptr;
+}
+
+TEST(LocalBackendPullRegistration, NullRegistrarIsNoopAndInvalidAxisRejected)
+{
+    using Axis = lhal::v2::bus::KindRegistrationAxis;
+    lhal::v2::bus::LocalBackend backend;
+
+    // nullptr on a valid axis succeeds without latching that axis.
+    auto noop = backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, Axis::Portable, nullptr);
+    EXPECT_TRUE(noop.has_value());
+
+    static int s_portable_calls = 0;
+    s_portable_calls            = 0;
+    auto reg_p                  = [](lhal::v2::bus::LocalBackend&) -> lhal::v2::result_t<void> {
+        ++s_portable_calls;
+        return {};
+    };
+    EXPECT_TRUE(backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, Axis::Portable, reg_p).has_value());
+    EXPECT_EQ(s_portable_calls, 1);
+
+    // Zero and multi-bit axes are rejected even when registrar is nullptr.
+    auto zero_null = backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, static_cast<Axis>(0u), nullptr);
+    ASSERT_FALSE(zero_null.has_value());
+    EXPECT_EQ(zero_null.error(), lhal::v2::error::error_t::INVALID_ARGUMENT);
+
+    auto zero_fn = backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, static_cast<Axis>(0u), reg_p);
+    ASSERT_FALSE(zero_fn.has_value());
+    EXPECT_EQ(zero_fn.error(), lhal::v2::error::error_t::INVALID_ARGUMENT);
+
+    auto multi_bit = backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, static_cast<Axis>(3u), reg_p);
+    ASSERT_FALSE(multi_bit.has_value());
+    EXPECT_EQ(multi_bit.error(), lhal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(s_portable_calls, 1);
+}
+
+TEST(LocalBackendPullRegistration, BorrowedRegistrationsSurviveAdopt)
+{
+    struct FakeSlaveProvider final : public lhal::v2::bus::ILocalSlaveProvider {
+        int calls = 0;
+        lhal::v2::types::bus_kind_t kind(void) const override
+        {
+            return lhal::v2::types::bus_kind_t::SPI;
+        }
+        lhal::v2::result_t<lhal::v2::bus::BusHandleToken> acquire(lhal::v2::bus::LocalBackend&,
+                                                                  const lhal::v2::bus::ResourceKey&,
+                                                                  const lhal::v2::bus::IBusConfig&) override
+        {
+            ++calls;
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_STATE);
+        }
+    };
+
+    lhal::v2::bus::LocalBackend backend;
+    FakeSlaveProvider borrowed_slave;
+    backend.registerSlaveProvider(borrowed_slave);
+    std::unique_ptr<lhal::v2::bus::ILocalSlaveProvider> owned_slave{new (std::nothrow) FakeSlaveProvider{}};
+    ASSERT_TRUE(owned_slave != nullptr);
+    backend.adoptSlaveProvider(std::move(owned_slave));
+
+    const auto key = lhal::v2::bus::ResourceKey::fromPins(lhal::v2::types::bus_kind_t::SPI, {1, 2, 3});
+    lhal::v2::spi::BusConfig cfg{};
+    auto res = backend.acquireSlaveBus(lhal::v2::types::bus_kind_t::SPI, key, cfg);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error(), lhal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(borrowed_slave.calls, 1);
+}
+
+TEST(LocalBackendPullRegistration, CloseSkipsEnsure)
+{
+    struct CountingBackend final : public lhal::v2::bus::IHalBackend {
+        int ensure_calls = 0;
+        int close_calls  = 0;
+        uint8_t ownerDomainId(void) const override
+        {
+            return 1;
+        }
+        lhal::v2::result_t<void> ensureKindRegistered(lhal::v2::types::bus_kind_t, lhal::v2::bus::KindRegistrationAxis,
+                                                      KindRegistrarFn) override
+        {
+            ++ensure_calls;
+            return {};
+        }
+        lhal::v2::result_t<lhal::v2::bus::BusHandleToken> acquireBusLogical(
+            lhal::v2::types::bus_kind_t, const lhal::v2::bus::ResourceKey&,
+            const lhal::v2::bus::AllocationRequest&) override
+        {
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::NOT_IMPLEMENTED);
+        }
+        lhal::v2::result_t<void> commitBuses(lhal::v2::types::bus_kind_t, lhal::v2::bus::Wait) override
+        {
+            return {};
+        }
+        lhal::v2::result_t<void> closeBus(lhal::v2::types::bus_kind_t, lhal::v2::bus::BusHandleToken) override
+        {
+            ++close_calls;
+            return {};
+        }
+    };
+
+    CountingBackend counting;
+    lhal::v2::spi::BusView spi_view{&counting};
+    lhal::v2::bus::BusHandleToken spi_tok{0, static_cast<uint8_t>(lhal::v2::types::bus_kind_t::SPI),
+                                          static_cast<uint8_t>(lhal::v2::bus::BusRole::Master), 0, 1};
+    lhal::v2::spi::BusHandle valid_spi{spi_tok};
+    EXPECT_TRUE(spi_view.close(valid_spi).has_value());
+    EXPECT_EQ(counting.ensure_calls, 0);
+    EXPECT_EQ(counting.close_calls, 1);
+
+    lhal::v2::i2c::BusView i2c_view{&counting};
+    lhal::v2::bus::BusHandleToken i2c_tok{0, static_cast<uint8_t>(lhal::v2::types::bus_kind_t::I2C),
+                                          static_cast<uint8_t>(lhal::v2::bus::BusRole::Master), 0, 1};
+    lhal::v2::i2c::BusHandle valid_i2c{i2c_tok};
+    EXPECT_TRUE(i2c_view.close(valid_i2c).has_value());
+    EXPECT_EQ(counting.ensure_calls, 0);
+    EXPECT_EQ(counting.close_calls, 2);
+}
+
+TEST(LocalBackendPullRegistration, ConcurrentFirstEnsureRunsEachAxisOnce)
+{
+    using Axis = lhal::v2::bus::KindRegistrationAxis;
+    static std::atomic<int> s_counts[3];
+    for (auto& c : s_counts) {
+        c.store(0, std::memory_order_relaxed);
+    }
+    auto reg_p = [](lhal::v2::bus::LocalBackend&) -> lhal::v2::result_t<void> {
+        s_counts[0].fetch_add(1, std::memory_order_relaxed);
+        return {};
+    };
+    auto reg_l = [](lhal::v2::bus::LocalBackend&) -> lhal::v2::result_t<void> {
+        s_counts[1].fetch_add(1, std::memory_order_relaxed);
+        return {};
+    };
+    auto reg_s = [](lhal::v2::bus::LocalBackend&) -> lhal::v2::result_t<void> {
+        s_counts[2].fetch_add(1, std::memory_order_relaxed);
+        return {};
+    };
+
+    constexpr int kThreads = 6;
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    lhal::v2::bus::LocalBackend backend;
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i) {
+        threads.emplace_back([&, i] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            // Start every thread on the same axis to maximize contention on the
+            // first unlatched bit before sweeping the remaining axes.
+            for (int step = 0; step < 3; ++step) {
+                const int idx   = (step == 0) ? 0 : ((i + step) % 3);
+                const Axis axis = idx == 0 ? Axis::Portable : (idx == 1 ? Axis::Logical : Axis::Slave);
+                auto fn         = idx == 0 ? reg_p : (idx == 1 ? reg_l : reg_s);
+                EXPECT_TRUE(backend.ensureKindRegistered(lhal::v2::types::bus_kind_t::SPI, axis, fn).has_value());
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < kThreads) {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& t : threads) {
+        t.join();
+    }
+    EXPECT_EQ(s_counts[0].load(), 1);
+    EXPECT_EQ(s_counts[1].load(), 1);
+    EXPECT_EQ(s_counts[2].load(), 1);
+}
+
+TEST(LocalBackendPullRegistration, BusViewAxisMappingAndSlaveOrder)
+{
+    using Axis = lhal::v2::bus::KindRegistrationAxis;
+    using Kind = lhal::v2::types::bus_kind_t;
+    struct EnsureRecord {
+        Kind kind;
+        Axis axis;
+        lhal::v2::bus::IHalBackend::KindRegistrarFn registrar;
+    };
+    struct RecordingBackend final : public lhal::v2::bus::IHalBackend {
+        std::vector<EnsureRecord> ensures;
+        std::vector<std::string> events;
+        Axis fail_axis      = static_cast<Axis>(0u);
+        int fail_calls      = 0;
+        int slave_acq_calls = 0;
+        int close_calls     = 0;
+        void reset()
+        {
+            ensures.clear();
+            events.clear();
+            fail_axis       = static_cast<Axis>(0u);
+            fail_calls      = 0;
+            slave_acq_calls = 0;
+            close_calls     = 0;
+        }
+        uint8_t ownerDomainId(void) const override
+        {
+            return 1;
+        }
+        lhal::v2::result_t<void> ensureKindRegistered(Kind kind, Axis axis, KindRegistrarFn registrar) override
+        {
+            ensures.push_back({kind, axis, registrar});
+            if (axis == Axis::Portable) {
+                events.push_back("ensure:P");
+            } else if (axis == Axis::Logical) {
+                events.push_back("ensure:L");
+            } else if (axis == Axis::Slave) {
+                events.push_back("ensure:S");
+            }
+            if (axis == fail_axis) {
+                ++fail_calls;
+                return lhal::v2::make_unexpected(lhal::v2::error::error_t::OUT_OF_RESOURCE);
+            }
+            return {};
+        }
+        lhal::v2::result_t<lhal::v2::bus::BusHandleToken> acquireBusPortable(Kind, const lhal::v2::bus::ResourceKey&,
+                                                                             const lhal::v2::bus::IBusConfig&) override
+        {
+            events.push_back("acq:P");
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_STATE);
+        }
+        lhal::v2::result_t<lhal::v2::bus::BusHandleToken> acquireBusLogical(
+            Kind, const lhal::v2::bus::ResourceKey&, const lhal::v2::bus::AllocationRequest&) override
+        {
+            events.push_back("acq:L");
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_STATE);
+        }
+        lhal::v2::result_t<void> commitBuses(Kind, lhal::v2::bus::Wait) override
+        {
+            events.push_back("commit");
+            return {};
+        }
+        lhal::v2::result_t<int8_t> claimController(Kind, const lhal::v2::types::AllocationIntent&) override
+        {
+            events.push_back("claim");
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::NOT_IMPLEMENTED);
+        }
+        lhal::v2::result_t<void> releaseClaimedController(Kind, int8_t) override
+        {
+            events.push_back("release");
+            return {};
+        }
+        uint8_t hardwareInUse(Kind) const override
+        {
+            return 0;
+        }
+        lhal::v2::result_t<lhal::v2::bus::BusHandleToken> acquireSlaveBus(Kind, const lhal::v2::bus::ResourceKey&,
+                                                                          const lhal::v2::bus::IBusConfig&) override
+        {
+            ++slave_acq_calls;
+            events.push_back("acq:S");
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_STATE);
+        }
+        lhal::v2::result_t<void> closeBus(Kind, lhal::v2::bus::BusHandleToken) override
+        {
+            ++close_calls;
+            events.push_back("close");
+            return {};
+        }
+    };
+
+    RecordingBackend rb;
+
+    // SPI managed view axis mapping.
+    lhal::v2::spi::BusView spi_view{&rb};
+    (void)spi_view.acquire(lhal::v2::spi::BusConfig{}.setPinClk(1).setPinMosi(2).setPinMiso(3));
+    ASSERT_EQ(rb.ensures.size(), 1u);
+    EXPECT_EQ(rb.ensures[0].kind, Kind::SPI);
+    EXPECT_EQ(rb.ensures[0].axis, Axis::Portable);
+    EXPECT_EQ(rb.ensures[0].registrar, &lhal::v2::spi::BusTraits::registerLocalPortable);
+
+    rb.reset();
+    (void)spi_view.acquire(lhal::v2::spi::LogicalBusConfig{}.setPinClk(1).setPinMosi(2).setPinMiso(3));
+    (void)spi_view.commitBuses(lhal::v2::bus::WaitForever{});
+    (void)spi_view.claimController();
+    (void)spi_view.releaseClaimedController(0);
+    (void)spi_view.hardwareInUse();
+    ASSERT_EQ(rb.ensures.size(), 5u);
+    for (const auto& e : rb.ensures) {
+        EXPECT_EQ(e.kind, Kind::SPI);
+        EXPECT_EQ(e.axis, Axis::Logical);
+        EXPECT_EQ(e.registrar, &lhal::v2::spi::BusTraits::registerLocalLogical);
+    }
+
+    // I2C managed view axis mapping.
+    rb.reset();
+    lhal::v2::i2c::BusView i2c_view{&rb};
+    (void)i2c_view.acquire(lhal::v2::i2c::BusConfig{}.setPinScl(1).setPinSda(2));
+    ASSERT_EQ(rb.ensures.size(), 1u);
+    EXPECT_EQ(rb.ensures[0].kind, Kind::I2C);
+    EXPECT_EQ(rb.ensures[0].axis, Axis::Portable);
+    EXPECT_EQ(rb.ensures[0].registrar, &lhal::v2::i2c::BusTraits::registerLocalPortable);
+
+    rb.reset();
+    (void)i2c_view.acquire(lhal::v2::i2c::LogicalBusConfig{}.setPinScl(1).setPinSda(2));
+    (void)i2c_view.commitBuses(lhal::v2::bus::WaitForever{});
+    (void)i2c_view.claimController();
+    (void)i2c_view.releaseClaimedController(0);
+    (void)i2c_view.hardwareInUse();
+    ASSERT_EQ(rb.ensures.size(), 5u);
+    for (const auto& e : rb.ensures) {
+        EXPECT_EQ(e.kind, Kind::I2C);
+        EXPECT_EQ(e.axis, Axis::Logical);
+        EXPECT_EQ(e.registrar, &lhal::v2::i2c::BusTraits::registerLocalLogical);
+    }
+
+    // Non-managed kinds do not ensure Logical on commitBuses / claimController.
+    rb.reset();
+    lhal::v2::uart::BusView uart_view{&rb};
+    lhal::v2::i2s::BusView i2s_view{&rb};
+    lhal::v2::pdm::BusView pdm_view{&rb};
+    (void)uart_view.commitBuses(lhal::v2::bus::WaitForever{});
+    (void)uart_view.claimController();
+    (void)i2s_view.commitBuses(lhal::v2::bus::WaitForever{});
+    (void)i2s_view.claimController();
+    (void)pdm_view.commitBuses(lhal::v2::bus::WaitForever{});
+    (void)pdm_view.claimController();
+    EXPECT_TRUE(rb.ensures.empty());
+
+    // acquireSlave order: Logical -> Slave -> acquireSlaveBus, and early stop on failure.
+    lhal::v2::spi::SlaveBusConfig spi_scfg{};
+    spi_scfg.pin_clk  = 1;
+    spi_scfg.pin_mosi = 2;
+    spi_scfg.pin_miso = 3;
+    rb.reset();
+    auto sr_ok = spi_view.acquireSlave(spi_scfg);
+    EXPECT_FALSE(sr_ok.has_value());
+    EXPECT_EQ(sr_ok.error(), lhal::v2::error::error_t::INVALID_STATE);
+    ASSERT_EQ(rb.events.size(), 3u);
+    EXPECT_EQ(rb.events[0], "ensure:L");
+    EXPECT_EQ(rb.events[1], "ensure:S");
+    EXPECT_EQ(rb.events[2], "acq:S");
+    EXPECT_EQ(rb.ensures[0].registrar, &lhal::v2::spi::BusTraits::registerLocalLogical);
+    EXPECT_EQ(rb.ensures[1].registrar, &lhal::v2::spi::BusTraits::registerLocalSlave);
+
+    rb.reset();
+    rb.fail_axis = Axis::Logical;
+    auto sr_fl   = spi_view.acquireSlave(spi_scfg);
+    ASSERT_FALSE(sr_fl.has_value());
+    EXPECT_EQ(sr_fl.error(), lhal::v2::error::error_t::OUT_OF_RESOURCE);
+    ASSERT_EQ(rb.events.size(), 1u);
+    EXPECT_EQ(rb.events[0], "ensure:L");
+    EXPECT_EQ(rb.slave_acq_calls, 0);
+
+    rb.reset();
+    rb.fail_axis = Axis::Slave;
+    auto sr_fs   = spi_view.acquireSlave(spi_scfg);
+    ASSERT_FALSE(sr_fs.has_value());
+    EXPECT_EQ(sr_fs.error(), lhal::v2::error::error_t::OUT_OF_RESOURCE);
+    ASSERT_EQ(rb.events.size(), 2u);
+    EXPECT_EQ(rb.events[0], "ensure:L");
+    EXPECT_EQ(rb.events[1], "ensure:S");
+    EXPECT_EQ(rb.slave_acq_calls, 0);
+
+    lhal::v2::i2c::SlaveBusConfig i2c_scfg{};
+    i2c_scfg.pin_scl = 1;
+    i2c_scfg.pin_sda = 2;
+    rb.reset();
+    auto ir_ok = i2c_view.acquireSlave(i2c_scfg);
+    EXPECT_FALSE(ir_ok.has_value());
+    ASSERT_EQ(rb.events.size(), 3u);
+    EXPECT_EQ(rb.events[0], "ensure:L");
+    EXPECT_EQ(rb.events[1], "ensure:S");
+    EXPECT_EQ(rb.events[2], "acq:S");
+    EXPECT_EQ(rb.ensures[0].registrar, &lhal::v2::i2c::BusTraits::registerLocalLogical);
+    EXPECT_EQ(rb.ensures[1].registrar, &lhal::v2::i2c::BusTraits::registerLocalSlave);
+
+    rb.reset();
+    lhal::v2::bus::BusHandleToken spi_stok{0, static_cast<uint8_t>(Kind::SPI),
+                                           static_cast<uint8_t>(lhal::v2::bus::BusRole::Slave), 0, 1};
+    lhal::v2::bus::BusHandleToken i2c_stok{0, static_cast<uint8_t>(Kind::I2C),
+                                           static_cast<uint8_t>(lhal::v2::bus::BusRole::Slave), 0, 1};
+    EXPECT_TRUE(spi_view.close(lhal::v2::spi::SlaveBusHandle{spi_stok}).has_value());
+    EXPECT_TRUE(i2c_view.close(lhal::v2::i2c::SlaveBusHandle{i2c_stok}).has_value());
+    EXPECT_TRUE(rb.ensures.empty());
+    EXPECT_EQ(rb.close_calls, 2);
 }
 
 int main(int argc, char** argv)

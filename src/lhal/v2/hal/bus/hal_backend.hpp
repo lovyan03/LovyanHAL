@@ -61,6 +61,19 @@ struct AllocationRequest {
 
 //-------------------------------------------------------------------------
 /*!
+  @brief Independent pull-registration axes for a local bus kind.
+
+  Each axis is latched separately per kind so callers using only portable
+  `acquire(IBusConfig)` do not link the logical allocator (`Bus_software` +
+  controller pool) or slave backend.
+ */
+enum class KindRegistrationAxis : uint8_t {
+    Portable = 1u << 0,
+    Logical  = 1u << 1,
+    Slave    = 1u << 2,
+};
+
+/*!
   @brief Allocation seam shared by every BusView.
 
   A BusView holds an `IHalBackend*` and forwards acquisition to it. Every
@@ -80,7 +93,7 @@ struct AllocationRequest {
  */
 struct IHalBackend {
     /*!
-      @brief Kind-typed registrar installed on first use of a kind (see
+      @brief Axis-typed registrar installed on first use of a kind axis (see
              `ensureKindRegistered`). Defined per kind in the library TU;
              receives the `LocalBackend` to register into. Returns
              `OUT_OF_RESOURCE` when construction fails (nothing is published
@@ -99,24 +112,26 @@ struct IHalBackend {
     virtual uint8_t ownerDomainId(void) const = 0;
 
     /*!
-      @brief Ensure the kind's local adapter/provider are registered (pull
+      @brief Ensure one axis of a kind's local backend graph is registered (pull
              registration).
 
-      A BusView passes its kind's registrar on every backend-touching entry
-      point. Only `LocalBackend` overrides this: it runs `registrar` once per
-      kind, constructing that kind's adapter/portable provider on first use.
-      Because the registrar reference originates from the kind-typed BusView
-      call site, a consumer that never uses a kind never references that
-      kind's backend graph and `--gc-sections` can drop it entirely.
+      A BusView passes the registrar for the axis being entered. Only
+      `LocalBackend` overrides this: it runs `registrar` once per (kind, axis),
+      latching each axis bit independently on success. Because the registrar
+      reference originates from the call site of that axis, unused kinds and
+      unused axes (such as logical allocation or slave providers on portable-
+      only builds) stay collectable by `--gc-sections`.
       Default: no-op success (remote/server backends have no local
       registration). `LocalBackend` propagates registrar and mutex failures
       (`OUT_OF_RESOURCE` / lock errors) and latches only successful runs,
       so a failed registration is retried on the next use instead of being
       misreported as `NOT_IMPLEMENTED`.
      */
-    virtual result_t<void> ensureKindRegistered(types::bus_kind_t kind, KindRegistrarFn registrar)
+    virtual result_t<void> ensureKindRegistered(types::bus_kind_t kind, KindRegistrationAxis axis,
+                                                KindRegistrarFn registrar)
     {
         (void)kind;
+        (void)axis;
         (void)registrar;
         return {};
     }
