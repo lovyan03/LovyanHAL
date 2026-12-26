@@ -141,7 +141,9 @@ inline FakeSpiMaster& fakeSpiMaster()
 
 inline void resetSpiMaster()
 {
-    fakeSpiMaster() = {};
+    fakeSpiMaster()       = {};
+    gpioConfigCalledMask  = 0;
+    gpioDirectionHook     = nullptr;
 }
 
 inline bool validSpiMasterLengths(const FakeSpiMaster& state, const spi_transaction_t& transaction)

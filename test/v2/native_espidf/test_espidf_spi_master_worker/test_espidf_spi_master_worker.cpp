@@ -4687,3 +4687,87 @@ TEST(EspidfSpiMaster, AdvanceTransferSkipsFillQueueWhenRemainingZero)
     ASSERT_TRUE(r4.has_value());
     EXPECT_TRUE(harness.accessor.endAccess().has_value());
 }
+
+TEST(EspidfSpiMaster, SharedMisoDcPinStaysInputWhenIdleAndReleasesOnEndAccess)
+{
+    constexpr int kShared          = 35;
+    constexpr int kNonSharedDc     = 15;
+    const uint64_t shared_bit      = 1ULL << static_cast<unsigned>(kShared);
+    const uint64_t non_shared_bit  = 1ULL << static_cast<unsigned>(kNonSharedDc);
+
+    // 1. BusConfig with pin_dc == pin_miso must leave the pin as input at init().
+    lhal_hostharness::resetSpiMaster();
+    lhal_hostharness::gpioLevelTrace     = {};
+    lhal_hostharness::gpioConfiguredMask = 0;
+    lhal_hostharness::gpioHighMask       = 0;
+    struct HookGuard {
+        ~HookGuard()
+        {
+            lhal_hostharness::gpioDirectionHook = nullptr;
+        }
+    } hook_guard;
+    lhal_hostharness::gpioDirectionHook = [](int pin, gpio_mode_t mode) {
+        if (pin != kShared) return;
+        if (mode == GPIO_MODE_INPUT) {
+            lhal_hostharness::fakeSpiMaster().call_order.emplace_back("gpio_set_direction:in");
+        } else if (mode == GPIO_MODE_INPUT_OUTPUT) {
+            lhal_hostharness::fakeSpiMaster().call_order.emplace_back("gpio_set_direction:inout");
+        }
+    };
+    auto& driver = lhal_hostharness::fakeSpiMaster();
+    ProbeBus bus;
+    ASSERT_TRUE(bus.init(busConfig().setPinMiso(kShared).setPinDc(kShared)).has_value());
+    EXPECT_EQ(lhal_hostharness::gpioConfiguredMask & shared_bit, 0u);
+    EXPECT_EQ(lhal_hostharness::gpioConfigCalledMask & shared_bit, 0u);
+
+    // 2. Active DcMode::Pin Access with unbounded wait holds the SDK bus and
+    //    switches the shared pin to output via gpio_set_direction (preserving pulls).
+    spi::MasterAccessConfig acc_cfg = accessConfig().setupWithPinDc(kShared);
+    ProbeAccessor acc{bus, acc_cfg};
+    ASSERT_TRUE(acc.beginAccess(bus::WaitForever{}).has_value());
+    EXPECT_NE(lhal_hostharness::gpioConfiguredMask & shared_bit, 0u);
+    EXPECT_EQ(lhal_hostharness::gpioConfigCalledMask & shared_bit, 0u);
+
+    spi::TransferDesc desc{};
+    desc.command_bytes = 1;
+    desc.command       = 0x2C;
+    desc.data_dc_level = 1;
+    const std::array<uint8_t, 4> tx{1, 2, 3, 4};
+    ASSERT_TRUE(acc.transfer(desc, {tx.data(), tx.size()}, {}).has_value());
+
+    // 3. endAccess() restores the shared pin to GPIO_MODE_INPUT strictly before
+    //    releasing the SDK bus (prevents dual-core push-pull contention).
+    driver.call_order.clear();
+    ASSERT_TRUE(acc.endAccess().has_value());
+    EXPECT_EQ(lhal_hostharness::gpioConfiguredMask & shared_bit, 0u);
+    EXPECT_EQ(lhal_hostharness::gpioConfigCalledMask & shared_bit, 0u);
+    const auto dir_in_idx  = callIndex(driver.call_order, "gpio_set_direction:in");
+    const auto release_idx = callIndex(driver.call_order, "spi_device_release_bus");
+    ASSERT_LT(dir_in_idx, driver.call_order.size());
+    ASSERT_LT(release_idx, driver.call_order.size());
+    EXPECT_LT(dir_in_idx, release_idx);
+
+    // 4. A subsequent Access re-configures it to output and releases it again.
+    driver.call_order.clear();
+    ASSERT_TRUE(acc.beginAccess(bus::WaitForever{}).has_value());
+    EXPECT_NE(lhal_hostharness::gpioConfiguredMask & shared_bit, 0u);
+    EXPECT_EQ(lhal_hostharness::gpioConfigCalledMask & shared_bit, 0u);
+    ASSERT_TRUE(acc.transfer(desc, {tx.data(), tx.size()}, {}).has_value());
+    ASSERT_TRUE(acc.endAccess().has_value());
+    EXPECT_EQ(lhal_hostharness::gpioConfiguredMask & shared_bit, 0u);
+    EXPECT_LT(callIndex(driver.call_order, "gpio_set_direction:in"),
+              callIndex(driver.call_order, "spi_device_release_bus"));
+    EXPECT_FALSE(lhal_hostharness::gpioLevelTrace.direct_write_to_unconfigured_pin);
+
+    // 5. A non-shared D/C accessor on the same bus keeps its D/C output
+    //    configured across endAccess() while the shared pin stays input.
+    spi::MasterAccessConfig non_shared_cfg = accessConfig().setupWithPinDc(kNonSharedDc);
+    ProbeAccessor non_shared_acc{bus, non_shared_cfg};
+    ASSERT_TRUE(non_shared_acc.beginAccess(bus::WaitForever{}).has_value());
+    EXPECT_NE(lhal_hostharness::gpioConfiguredMask & non_shared_bit, 0u);
+    EXPECT_NE(lhal_hostharness::gpioConfigCalledMask & non_shared_bit, 0u);
+    EXPECT_EQ(lhal_hostharness::gpioConfiguredMask & shared_bit, 0u);
+    ASSERT_TRUE(non_shared_acc.endAccess().has_value());
+    EXPECT_NE(lhal_hostharness::gpioConfiguredMask & non_shared_bit, 0u);
+    EXPECT_EQ(lhal_hostharness::gpioConfiguredMask & shared_bit, 0u);
+}

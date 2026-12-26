@@ -227,8 +227,11 @@ private:
 
     bool initDisplay(Hal& hal)
     {
+        // Keep MISO wired (GPIO 35, shared with LCD D/C): SPI2 is shared with microSD
+        // and M-Bus on CoreS3. Bus_espidf restores the shared pin to High-Z MISO input
+        // on endAccess() so SD and external libraries can coexist on the same bus.
         auto spi = bus::detail::PoolBusAcquisition::acquire(
-            hal.SPI, spi::BusConfig{}.setPinClk(36).setPinMosi(37).setPinMiso(-1), spi_owned_);
+            hal.SPI, spi::BusConfig{}.setPinClk(36).setPinMosi(37).setPinMiso(35), spi_owned_);
         if (!spi.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "SPI.acquire err=%d", static_cast<int>(spi.error()));
             return false;

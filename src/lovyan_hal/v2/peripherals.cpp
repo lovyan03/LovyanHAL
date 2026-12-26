@@ -45,9 +45,11 @@ namespace v2 {
 
 namespace {
 
-#if ((LHAL_V2_SELECTED_VARIANT_I2C == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF) && \
-     (LHAL_ESPIDF_I2C_SLAVE_LL || LHAL_ESPIDF_I2C_SLAVE_LL_BE)) ||            \
-    ((LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF) && LHAL_ESPIDF_SPI_HAS_SLAVE)
+#if ((LHAL_V2_SELECTED_VARIANT_I2C == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF) &&  \
+     (LHAL_ESPIDF_I2C_SLAVE_LL || LHAL_ESPIDF_I2C_SLAVE_LL_BE)) ||             \
+    (((LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF) || \
+      (LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_PLATFORM_ESP32)) &&  \
+     LHAL_ESPIDF_SPI_HAS_SLAVE)
 template <typename SlaveBusT, types::bus_kind_t Kind>
 struct OwnedEspidfSlaveBus final : public SlaveBusT {
     bus::LocalBackend* backend = nullptr;
@@ -211,7 +213,9 @@ bool i2cSlaveConfigMatches(const i2c::SlaveBusConfig& existing_cfg, const i2c::S
 }
 #endif
 
-#if (LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF) && LHAL_ESPIDF_SPI_HAS_SLAVE
+#if ((LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF) || \
+     (LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_PLATFORM_ESP32)) &&  \
+    LHAL_ESPIDF_SPI_HAS_SLAVE
 bool spiSlaveConfigMatches(const spi::SlaveBusConfig& existing_cfg, const spi::SlaveBusConfig& cfg)
 {
     const bool same_ctrl = cfg.controller == -1 || existing_cfg.controller == cfg.controller;
@@ -355,7 +359,9 @@ result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
         return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
 #endif
-#if (LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF) && LHAL_ESPIDF_SPI_HAS_SLAVE
+#if ((LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF) || \
+     (LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_PLATFORM_ESP32)) &&  \
+    LHAL_ESPIDF_SPI_HAS_SLAVE
     using EspidfSpiSlaveProvider =
         EspidfSlaveProvider<SpiSlaveBus_espidf, SlaveBusConfig, types::bus_kind_t::SPI, &spiSlaveConfigMatches>;
     std::unique_ptr<bus::ILocalSlaveProvider> slave_provider{new (std::nothrow) EspidfSpiSlaveProvider{}};
@@ -367,7 +373,9 @@ result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
 #if LHAL_V2_SELECTED_VARIANT_SPI != LHAL_V2_VARIANT_ID_NONE
     backend.adoptPortableProvider(std::move(portable));
 #endif
-#if (LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF) && LHAL_ESPIDF_SPI_HAS_SLAVE
+#if ((LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF) || \
+     (LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_PLATFORM_ESP32)) &&  \
+    LHAL_ESPIDF_SPI_HAS_SLAVE
     backend.adoptSlaveProvider(std::move(slave_provider));
 #endif
     return {};
