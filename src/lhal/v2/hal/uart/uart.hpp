@@ -1229,8 +1229,8 @@ struct BusTraits {
                current.pin_rts == requested.pin_rts && current.pin_cts == requested.pin_cts &&
                current.rx_buffer_size == requested.rx_buffer_size && current.tx_buffer_size == requested.tx_buffer_size;
     }
-    /*! @brief Pull-registration hook (see `i2c::BusTraits::registerLocal`). */
-    static result_t<void> registerLocal(bus::LocalBackend& backend);
+    /*! @brief Pull-registration hook (see `i2c::BusTraits::registerLocalPortable`). */
+    static result_t<void> registerLocalPortable(bus::LocalBackend& backend);
 };
 
 /*!

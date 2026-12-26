@@ -1609,8 +1609,10 @@ struct BusTraits {
                current.pin_d4 == requested.pin_d4 && current.pin_d5 == requested.pin_d5 &&
                current.pin_d6 == requested.pin_d6 && current.pin_d7 == requested.pin_d7;
     }
-    /*! @brief Pull-registration hook (see `i2c::BusTraits::registerLocal`). */
-    static result_t<void> registerLocal(bus::LocalBackend& backend);
+    /*! @brief Pull-registration hooks (see `i2c::BusTraits::registerLocal*`). */
+    static result_t<void> registerLocalPortable(bus::LocalBackend& backend);
+    static result_t<void> registerLocalLogical(bus::LocalBackend& backend);
+    static result_t<void> registerLocalSlave(bus::LocalBackend& backend);
 };
 
 /*!

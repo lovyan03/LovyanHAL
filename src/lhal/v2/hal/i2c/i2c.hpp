@@ -1546,10 +1546,12 @@ struct BusTraits {
     {
         return current.pin_scl == requested.pin_scl && current.pin_sda == requested.pin_sda;
     }
-    /*! @brief Pull-registration hook: installs this kind's local adapter /
-               portable provider into a LocalBackend on first use (defined in
-               the library TU; see `IHalBackend::ensureKindRegistered`). */
-    static result_t<void> registerLocal(bus::LocalBackend& backend);
+    /*! @brief Pull-registration hooks: install each axis independently into a
+               LocalBackend on first use (defined in the library TU; see
+               `IHalBackend::ensureKindRegistered`). */
+    static result_t<void> registerLocalPortable(bus::LocalBackend& backend);
+    static result_t<void> registerLocalLogical(bus::LocalBackend& backend);
+    static result_t<void> registerLocalSlave(bus::LocalBackend& backend);
 };
 
 /*!

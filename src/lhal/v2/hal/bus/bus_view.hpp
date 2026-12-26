@@ -123,9 +123,11 @@ public:
         if (_backend == nullptr) {
             return lhal::v2::make_unexpected(error::error_t::NOT_CONNECTED);
         }
-        auto ensured = ensureLocalKind();
-        if (!ensured.has_value()) {
-            return acquireError(ensured.error(), "Check which bus providers are enabled");
+        if constexpr (Traits::MANAGED_ALLOCATION) {
+            auto ensured = ensureLocalLogical();
+            if (!ensured.has_value()) {
+                return acquireError(ensured.error(), "Check which bus providers are enabled");
+            }
         }
         // Let the backend complete/validate the request (e.g. a low-power
         // controller's fixed-pin auto-fill) BEFORE identity derivation, so
@@ -165,9 +167,11 @@ public:
         if (_backend == nullptr) {
             return lhal::v2::make_unexpected(error::error_t::NOT_CONNECTED);
         }
-        auto ensured = ensureLocalKind();
-        if (!ensured.has_value()) {
-            return lhal::v2::make_unexpected(ensured.error());
+        if constexpr (Traits::MANAGED_ALLOCATION) {
+            auto ensured = ensureLocalLogical();
+            if (!ensured.has_value()) {
+                return lhal::v2::make_unexpected(ensured.error());
+            }
         }
         return _backend->commitBuses(KIND, wait);
     }
@@ -194,10 +198,8 @@ public:
         if (!handle.valid()) {
             return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
-        auto ensured = ensureLocalKind();
-        if (!ensured.has_value()) {
-            return lhal::v2::make_unexpected(ensured.error());
-        }
+        // closeBus operates directly on GlobalBusRegistry and never consults
+        // LocalBackend registration slots.
         return _backend->closeBus(KIND, handle.token());
     }
 
@@ -305,9 +307,11 @@ public:
         if (_backend == nullptr) {
             return lhal::v2::make_unexpected(error::error_t::NOT_CONNECTED);
         }
-        auto ensured = ensureLocalKind();
-        if (!ensured.has_value()) {
-            return lhal::v2::make_unexpected(ensured.error());
+        if constexpr (Traits::MANAGED_ALLOCATION) {
+            auto ensured = ensureLocalLogical();
+            if (!ensured.has_value()) {
+                return lhal::v2::make_unexpected(ensured.error());
+            }
         }
         return _backend->claimController(KIND, intent);
     }
@@ -318,9 +322,11 @@ public:
         if (_backend == nullptr) {
             return lhal::v2::make_unexpected(error::error_t::NOT_CONNECTED);
         }
-        auto ensured = ensureLocalKind();
-        if (!ensured.has_value()) {
-            return lhal::v2::make_unexpected(ensured.error());
+        if constexpr (Traits::MANAGED_ALLOCATION) {
+            auto ensured = ensureLocalLogical();
+            if (!ensured.has_value()) {
+                return lhal::v2::make_unexpected(ensured.error());
+            }
         }
         return _backend->releaseClaimedController(KIND, controller);
     }
@@ -333,7 +339,7 @@ public:
             }
             // The uint8_t surface cannot carry an ensure failure; an
             // unregistered kind legitimately reports zero controllers in use.
-            if (!ensureLocalKind().has_value()) {
+            if (!ensureLocalLogical().has_value()) {
                 return 0;
             }
             return _backend->hardwareInUse(KIND);
@@ -356,7 +362,7 @@ private:
         if (_backend == nullptr) {
             return lhal::v2::make_unexpected(error::error_t::NOT_CONNECTED);
         }
-        auto ensured = ensureLocalKind();
+        auto ensured = ensureLocalPortable();
         if (!ensured.has_value()) {
             return acquireError(ensured.error(), "Check which bus providers are enabled");
         }
@@ -389,10 +395,10 @@ private:
         if (_backend == nullptr) {
             return lhal::v2::make_unexpected(error::error_t::NOT_CONNECTED);
         }
-        auto ensured = ensureLocalKind();
-        if (!ensured.has_value()) {
-            return acquireError(ensured.error(), "Check which bus providers are enabled");
-        }
+        // NativeProvider specializations claim directly from localResourceDomain()
+        // and publish via GlobalBusRegistry without touching LocalBackend slots,
+        // so native acquires skip pull registration to avoid linking unused
+        // portable factories.
         auto acquired =
             Traits::template NativeProvider<PolicyT>::acquire(*_backend, cfg, std::forward<Policy>(policy), output...);
         if (!acquired.has_value()) {
@@ -431,19 +437,27 @@ private:
     }
 
     /*!
-      @brief Pull registration: hand this kind's registrar to the backend.
+      @brief Pull registration: hand the axis registrar to the backend.
 
-      The `&Traits::registerLocal` reference here is the ONLY path from
-      kind-neutral code into a kind's local backend graph. A consumer that
-      never touches this kind's BusView never references its registrar, so
-      the whole kind graph stays collectable by `--gc-sections`. A failure
-      (registrar OOM, registration mutex error) is propagated by the caller
-      instead of degrading into `NOT_IMPLEMENTED` on an empty slot.
+      These references are the ONLY paths from kind-neutral code into a kind's
+      local backend graphs. Unused kinds and unused axes (such as logical
+      allocation or slave providers in portable-only builds) stay collectable
+      by `--gc-sections`. Registrar failures (OOM, mutex errors) are propagated
+      by the caller instead of degrading into `NOT_IMPLEMENTED`.
      */
 protected:
-    result_t<void> ensureLocalKind(void) const
+    result_t<void> ensureLocalPortable(void) const
     {
-        return _backend->ensureKindRegistered(KIND, &Traits::registerLocal);
+        return _backend->ensureKindRegistered(KIND, KindRegistrationAxis::Portable, &Traits::registerLocalPortable);
+    }
+
+    result_t<void> ensureLocalLogical(void) const
+    {
+        if constexpr (Traits::MANAGED_ALLOCATION) {
+            return _backend->ensureKindRegistered(KIND, KindRegistrationAxis::Logical, &Traits::registerLocalLogical);
+        } else {
+            return {};
+        }
     }
 
     IHalBackend* _backend;
