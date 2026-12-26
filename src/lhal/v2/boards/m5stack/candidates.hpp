@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "../auto_detect.hpp"
 #include "../board.hpp"
 #ifdef ESP_PLATFORM
 #include <sdkconfig.h>
@@ -24,3 +25,7 @@ namespace lhal::v2::boards::m5stack {
 using Candidates = BoardList<>;
 }
 #endif
+
+namespace lhal::v2::boards::m5stack {
+using AutoBoard = lhal::v2::boards::AutoBoard<Candidates>;
+}

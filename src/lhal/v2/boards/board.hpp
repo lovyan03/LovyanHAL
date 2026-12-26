@@ -7,7 +7,7 @@
 
 namespace lhal::v2::boards {
 enum class ProbeResult : uint8_t { NoMatch, Match, Indeterminate };
-// Ok and a true board begin() indicate platform initialization only.
+// Ok and a succeeded board begin() indicate platform initialization only.
 // Check displayCount(), panelState() and touchState() for device availability.
 // The supplied Hal must outlive the board or remain alive until end().
 enum class AutoDetectStatus : uint8_t { NotRun, Ok, NotFound, Ambiguous, Indeterminate, InitFailed };

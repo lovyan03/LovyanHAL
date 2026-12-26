@@ -11,7 +11,7 @@ template <class List>
 class AutoBoard;
 
 // Candidates publicly derive from BoardDevices, are default constructible,
-// and provide static probe(Hal&), bool begin(Hal&), end() and name().
+// and provide static probe(Hal&), result_t<void> begin(Hal&), end() and name().
 // Handles may only be used while their board is alive.
 // The selected type stays fixed across restarts.
 template <class... Boards>
@@ -119,7 +119,7 @@ private:
                 b->end();
                 b->~B();
             };
-            const bool ok = board->begin(h);
+            const bool ok = board->begin(h).has_value();
             self.name_    = board->name();
             return ok;
         };

@@ -3,6 +3,7 @@
 
 #include "../../../../lhal_if/v2/image/display.h"
 #include "../data.hpp"
+#include "detail.hpp"
 
 namespace lhal::v2::display::detail {
 
@@ -12,6 +13,9 @@ namespace lhal::v2::display::detail {
 inline constexpr uint32_t kPrivateDeferredStreamExtId = LHAL_IF_V2_DISPLAY_EXT_PRIVATE_BASE + 1u;
 static_assert(kPrivateDeferredStreamExtId >= LHAL_IF_V2_DISPLAY_EXT_PRIVATE_BASE &&
               kPrivateDeferredStreamExtId <= LHAL_IF_V2_DISPLAY_EXT_PRIVATE_END);
+static_assert(kPrivateDisplayAsyncQueueExtId >= LHAL_IF_V2_DISPLAY_EXT_PRIVATE_BASE &&
+              kPrivateDisplayAsyncQueueExtId <= LHAL_IF_V2_DISPLAY_EXT_PRIVATE_END &&
+              kPrivateDisplayAsyncQueueExtId != kPrivateDeferredStreamExtId);
 
 struct DeferredStreamExt {
     memory::Allocator* (*allocator)(void*, uint64_t) noexcept;

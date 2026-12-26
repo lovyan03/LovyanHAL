@@ -343,6 +343,12 @@ static_assert(LHAL_CONFIG_VARIANT_UART == LHAL_CONFIG_VARIANT_UART,
 #define LHAL_V2_SELECTED_VARIANT_UART      LHAL_V2_VARIANT_ID_NONE
 #endif
 
+// Bind the pool's SPI hardware factory now that LHAL_V2_SELECTED_VARIANT_SPI
+// is finalized.
+#if defined(LHAL_DETAIL_SPI_HAS_HARDWARE_BACKEND_) && LHAL_FRAMEWORK_HAS_ESPIDF && LHAL_ESPIDF_SPI_HAS_MASTER
+#include "./lhal/v2/variants/frameworks/espidf/hal/spi/hardware_factory.hpp"
+#endif
+
 // ----- LHAL_V2_TARGET_IS_PC convenience macro -----
 //
 // True when the build targets a POSIX host (PC), not an MCU.

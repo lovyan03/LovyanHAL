@@ -14,6 +14,7 @@
 enum gpio_num_t : int {};
 
 enum gpio_mode_t {
+    GPIO_MODE_INPUT,
     GPIO_MODE_INPUT_OUTPUT_OD,
     GPIO_MODE_INPUT_OUTPUT,
     GPIO_MODE_OUTPUT,
@@ -46,15 +47,18 @@ struct gpio_config_t {
 };
 
 namespace lhal_hostharness {
-inline int gpioFailLevelPin        = -1;
-inline int gpioFailLevel           = -1;
-inline uint64_t gpioConfiguredMask = 0;
-inline uint64_t gpioHighMask       = 0;  ///< Last level set on each pin below 64.
+inline int gpioFailLevelPin                        = -1;
+inline int gpioFailLevel                           = -1;
+inline uint64_t gpioConfiguredMask                 = 0;
+inline uint64_t gpioConfigCalledMask               = 0;
+inline uint64_t gpioHighMask                       = 0;  ///< Last level set on each pin below 64.
+inline void (*gpioDirectionHook)(int, gpio_mode_t) = nullptr;
 }  // namespace lhal_hostharness
 inline esp_err_t gpio_config(const gpio_config_t* cfg)
 {
     if (cfg == nullptr) return ESP_ERR_INVALID_ARG;
     lhal_hostharness::gpioConfiguredMask |= cfg->pin_bit_mask;
+    lhal_hostharness::gpioConfigCalledMask |= cfg->pin_bit_mask;
     return ESP_OK;
 }
 inline esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level)
@@ -70,8 +74,19 @@ inline esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level)
     }
     return ESP_OK;
 }
-inline esp_err_t gpio_set_direction(gpio_num_t, gpio_mode_t)
+inline esp_err_t gpio_set_direction(gpio_num_t pin, gpio_mode_t mode)
 {
+    if (static_cast<int>(pin) >= 0 && static_cast<int>(pin) < 64) {
+        const uint64_t bit = 1ULL << static_cast<unsigned>(pin);
+        if (mode == GPIO_MODE_INPUT) {
+            lhal_hostharness::gpioConfiguredMask &= ~bit;
+        } else if (mode == GPIO_MODE_INPUT_OUTPUT || mode == GPIO_MODE_OUTPUT) {
+            lhal_hostharness::gpioConfiguredMask |= bit;
+        }
+    }
+    if (lhal_hostharness::gpioDirectionHook != nullptr) {
+        lhal_hostharness::gpioDirectionHook(static_cast<int>(pin), mode);
+    }
     return ESP_OK;
 }
 inline esp_err_t gpio_set_pull_mode(gpio_num_t, gpio_pull_mode_t)

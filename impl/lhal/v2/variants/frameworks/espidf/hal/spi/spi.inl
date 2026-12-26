@@ -27,6 +27,11 @@
 #if __has_include(<soc/soc_caps.h>)
 #include <soc/soc_caps.h>
 #endif
+#if __has_include(<soc/spi_periph.h>) && __has_include(<esp_rom_gpio.h>)
+#include <esp_rom_gpio.h>
+#include <soc/spi_periph.h>
+#define LHAL_SPI_HAS_PERIPH_SIGNAL 1
+#endif
 #if __has_include(<esp_memory_utils.h>)
 #include <esp_memory_utils.h>
 #define LHAL_SPI_TX_DMA_PTR_CHECK 1
@@ -115,6 +120,43 @@ result_t<void> setPinOutput(types::gpio_number_t pin, bool level)
     if (error::isError(mapped)) return lhal::v2::make_unexpected(mapped);
     return setPinLevel(pin, level);
 }
+
+// Enable output on a pin shared between MISO and LCD D/C without resetting
+// internal pull-up/pull-down configuration (gpio_config() clears pulls on
+// every beginAccess()). gpio_set_direction(GPIO_MODE_INPUT_OUTPUT) switches
+// IOMUX to PIN_FUNC_GPIO, enables output, and fails on input-only pins.
+result_t<void> setPinOutputPreservePull(types::gpio_number_t pin, bool level)
+{
+    if (pin < 0) return {};
+    if (pin >= 64) return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    auto pre = setPinLevel(pin, level);
+    if (!pre.has_value()) return pre;
+    const auto mapped = mapEspErr(::gpio_set_direction(static_cast<::gpio_num_t>(pin), GPIO_MODE_INPUT_OUTPUT));
+    if (error::isError(mapped)) return lhal::v2::make_unexpected(mapped);
+    return setPinLevel(pin, level);
+}
+
+// Restore a pin shared between MISO and LCD D/C (e.g. CoreS3 GPIO 35) back
+// to High-Z MISO input before releasing the SDK bus so other host devices
+// (e.g. sdspi) can read MISO without push-pull contention. Restoration
+// reconnects spiq_in through the GPIO matrix rather than restoring IOMUX
+// (shared pins such as CoreS3 GPIO 35 are routed via the GPIO matrix).
+void setPinInputForMiso(types::gpio_number_t pin, ::spi_host_device_t host)
+{
+    if (pin < 0 || pin >= 64) return;
+    (void)::gpio_set_direction(static_cast<::gpio_num_t>(pin), GPIO_MODE_INPUT);
+#if defined(LHAL_SPI_HAS_PERIPH_SIGNAL) && defined(SOC_SPI_PERIPH_NUM)
+    const auto idx = static_cast<size_t>(host);
+    if (idx < SOC_SPI_PERIPH_NUM) {
+        ::esp_rom_gpio_connect_in_signal(static_cast<uint32_t>(pin), ::spi_periph_signal[idx].spiq_in, false);
+    }
+#else
+    (void)host;
+#endif
+}
+#if defined(LHAL_SPI_HAS_PERIPH_SIGNAL)
+#undef LHAL_SPI_HAS_PERIPH_SIGNAL
+#endif
 
 // True when this bus instance switched `pin` to output through gpio_config.
 bool isConfiguredOutput(uint64_t configured_out_pins, types::gpio_number_t pin)
@@ -548,6 +590,9 @@ result_t<void> Bus_espidf::_advanceTransfer()
             break;
         }
     }
+    if (_tx_remaining == 0 && _rx_remaining == 0) {
+        return {};
+    }
     auto filled = _fillQueue();
     if (!filled.has_value()) {
         _failTransfer(filled.error());
@@ -673,7 +718,7 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, ::spi_host_devi
     }
     _owns_bus = true;
 
-    if (_config.pin_dc >= 0) {
+    if (_config.pin_dc >= 0 && _config.pin_dc != _config.pin_miso) {
         auto pin = _setPinOutputCached(_config.pin_dc, true);
         if (!pin.has_value()) {
             (void)resetForInitialization();
@@ -691,6 +736,9 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, ::spi_host_devi
 
 bus::CloseOutcome Bus_espidf::teardownBackend(void)
 {
+    if (_abandoned_dma) {
+        return bus::CloseOutcome::partialOrUnknown(error::error_t::TIMEOUT_ERROR);
+    }
     auto drained = _finishTransfer();
     if (_queued_count == 0 && _dma_slots) {
         for (auto& slot : _dma_slots->slots) {
@@ -703,7 +751,10 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
         // A transfer cut short with nothing queued (e.g. a deferred TX that
         // ran out of input) leaves nothing with the driver: give the SDK bus
         // back as for a stuck CS. Descriptors still queued keep it.
-        if (_queued_count == 0) _releaseSdkBus();
+        if (_queued_count == 0) {
+            _releaseSharedMisoDc();
+            _releaseSdkBus();
+        }
         return bus::CloseOutcome::partialOrUnknown(drained.error());
     }
     _clearTransfer();
@@ -713,6 +764,7 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
             // Nothing is queued any more: give the SDK bus back as
             // endOperationBackend does for a stuck CS, so other drivers on
             // the host (and the PM lock) do not wait for a close retry.
+            _releaseSharedMisoDc();
             _releaseSdkBus();
             return bus::CloseOutcome::partialOrUnknown(released.error());
         }
@@ -720,6 +772,7 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
         _active_cs_pin      = -1;
     }
 
+    _releaseSharedMisoDc();
     _releaseSdkBus();
     const auto teardown = detail_espidf_spi::releaseDriver(
         _owns_bus, ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 0, 0),
@@ -901,8 +954,23 @@ result_t<void> Bus_espidf::_setPinOutputCached(types::gpio_number_t pin, bool le
     return r;
 }
 
+void Bus_espidf::_releaseSharedMisoDc()
+{
+    if (_access_dc_pin >= 0 && _access_dc_pin == _config.pin_miso) {
+        impl_espidf::setPinInputForMiso(_access_dc_pin, _host);
+        if (_access_dc_pin < 64) {
+            _configured_out_pins &= ~(1ULL << static_cast<unsigned>(_access_dc_pin));
+        }
+        _access_dc_configured = false;
+        _access_dc_pin        = -1;
+    }
+}
+
 result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
 {
+    if (_abandoned_dma) {
+        return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
+    }
     const auto& cfg = context.config;
     // The previous Access ended with nothing queued unless it was left
     // Stuck, and the recovery before this begin drained it: the drain below
@@ -949,6 +1017,7 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::Mast
         settle.length              = 1;
         auto mapped                = impl_espidf::mapEspErr(::spi_device_polling_transmit(_device, &settle));
         if (error::isError(mapped)) {
+            _releaseSharedMisoDc();
             _releaseSdkBus();
             return lhal::v2::make_unexpected(mapped);
         }
@@ -978,6 +1047,11 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::Mast
     if (selected.has_value() && dc_pin >= 0) {
         if (impl_espidf::isConfiguredOutput(_configured_out_pins, dc_pin)) {
             selected = impl_espidf::setResolvedDC(true, dc_pin, 1);
+        } else if (dc_pin == _config.pin_miso) {
+            selected = impl_espidf::setPinOutputPreservePull(dc_pin, true);
+            if (selected.has_value() && dc_pin < 64) {
+                _configured_out_pins |= (1ULL << static_cast<unsigned>(dc_pin));
+            }
         } else {
             selected = _setPinOutputCached(dc_pin, true);
         }
@@ -999,6 +1073,7 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::Mast
         }
         // Nothing is queued yet: give the SDK bus back as before (see
         // endOperationBackend for why a stuck CS does not keep it).
+        _releaseSharedMisoDc();
         _releaseSdkBus();
         return selected;
     }
@@ -1011,18 +1086,23 @@ result_t<void> Bus_espidf::recoverAccessBackend(const bus::OperationRuntime&)
     auto drained = _finishTransfer();
     if (!drained.has_value()) {
         // Same rule as teardownBackend: nothing queued, give the SDK bus back.
-        if (_queued_count == 0) _releaseSdkBus();
+        if (_queued_count == 0) {
+            _releaseSharedMisoDc();
+            _releaseSdkBus();
+        }
         return drained;
     }
     _clearTransfer();
     // Recover CS only once all driver-owned descriptors have returned.
     auto released = impl_espidf::setPinLevel(_active_cs_pin, true);
     if (!released.has_value()) {
+        _releaseSharedMisoDc();
         _releaseSdkBus();
         return released;
     }
     _transaction_active = false;
     _active_cs_pin      = -1;
+    _releaseSharedMisoDc();
     _releaseSdkBus();
     return {};
 }
@@ -1054,12 +1134,14 @@ result_t<void> Bus_espidf::endOperationBackend(bus::OperationContext<spi::Master
         // locking the bus had before the Access-wide hold.
         context.runtime.ending       = bus::EndState::Stuck;
         context.runtime.ending_error = released.error();
+        _releaseSharedMisoDc();
         _releaseSdkBus();
         return finished;
     }
     _transaction_active    = false;
     _active_cs_pin         = -1;
     context.runtime.ending = bus::EndState::Released;
+    _releaseSharedMisoDc();
     _releaseSdkBus();
     return finished;
 }

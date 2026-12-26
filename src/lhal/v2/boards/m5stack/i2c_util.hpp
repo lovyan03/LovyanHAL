@@ -47,20 +47,21 @@ ProbeResult probeIds(Hal& hal, types::gpio_number_t sda, types::gpio_number_t sc
 }
 
 template <size_t N>
-bool i2cWrite8(char (&error)[N], i2c::MasterAccessor& device, uint8_t reg, uint8_t value)
+result_t<void> i2cWrite8(char (&error)[N], i2c::MasterAccessor& device, uint8_t reg, uint8_t value)
 {
     const auto status = device.writeRegister8(reg, value);
     if (!status.has_value()) {
         std::snprintf(error, N, "I2C write 0x%02x=0x%02x err=%d", reg, value, static_cast<int>(status.error()));
+        return make_unexpected(status.error());
     }
-    return status.has_value();
+    return {};
 }
 
 template <size_t N>
-bool checkUpdate(char (&error)[N], const result_t<void>& status)
+result_t<void> checkUpdate(char (&error)[N], const result_t<void>& status)
 {
     if (!status.has_value()) std::snprintf(error, N, "I2C update err=%d", static_cast<int>(status.error()));
-    return status.has_value();
+    return status;
 }
 
 }  // namespace lhal::v2::boards::m5stack

@@ -432,7 +432,8 @@ public:
         _token               = 0u;
         _access_depth        = 0u;
         _access_sticky_error = LHAL_IF_V2_OK;
-        bool closed_cleanly  = false;
+        invalidateWindowCache();
+        bool closed_cleanly = false;
         if (_dev.has_value() && _dev->inAccess()) {
             auto ended     = _dev->endAccess();
             closed_cleanly = ended.has_value() && !_dev->inAccess();
@@ -577,7 +578,12 @@ private:
         if (!_dev.has_value()) {
             return false;
         }
-        return spi::detail::DeferredTx::waitStep(*_dev);
+        auto r = spi::detail::DeferredTx::waitStep(*_dev);
+        if (!r.has_value()) {
+            // Defensive invalidation if an outer Access stays open after failure.
+            invalidateWindowCache();
+        }
+        return r;
     }
 
     lhal_if_v2_status_t streamLastError() noexcept
@@ -811,8 +817,17 @@ private:
         return (_access_depth > 0u) ? _access_sticky_error : static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK);
     }
 
+    void invalidateWindowCache() noexcept
+    {
+        _window_valid = false;
+    }
+
     lhal_if_v2_status_t recordAccessError(lhal_if_v2_status_t st) noexcept
     {
+        if (st != LHAL_IF_V2_OK) {
+            // Defensive invalidation for non-OK results; BUSY remains non-sticky.
+            invalidateWindowCache();
+        }
         if (_access_depth > 0u && st != LHAL_IF_V2_OK && st != LHAL_IF_V2_BUSY &&
             _access_sticky_error == LHAL_IF_V2_OK) {
             _access_sticky_error = st;
@@ -918,6 +933,9 @@ private:
         if (const lhal_if_v2_status_t dst = drainAsyncIfPending(); dst != LHAL_IF_V2_OK) {
             return dst;
         }
+        // Required invalidation before any control command (MADCTL/SLEEP/POWER),
+        // regardless of outcome (BUSY is non-sticky and wire delivery may be unknown).
+        invalidateWindowCache();
         lhal_if_v2_status_t st = sendCmd(*_dev, cmd, params, len);
         if (_access_depth > 0u) {
             st = drainInScope(st);
@@ -938,14 +956,22 @@ private:
         const uint16_t y0 = static_cast<uint16_t>(y + _cfg.offset_y);
         const uint16_t y1 = static_cast<uint16_t>(y0 + h - 1u);
 
-        _caset_buf[0] = static_cast<uint8_t>(x0 >> 8);
-        _caset_buf[1] = static_cast<uint8_t>(x0 & 0xFFu);
-        _caset_buf[2] = static_cast<uint8_t>(x1 >> 8);
-        _caset_buf[3] = static_cast<uint8_t>(x1 & 0xFFu);
-        _raset_buf[0] = static_cast<uint8_t>(y0 >> 8);
-        _raset_buf[1] = static_cast<uint8_t>(y0 & 0xFFu);
-        _raset_buf[2] = static_cast<uint8_t>(y1 >> 8);
-        _raset_buf[3] = static_cast<uint8_t>(y1 & 0xFFu);
+        const uint8_t new_caset[4] = {
+            static_cast<uint8_t>(x0 >> 8),
+            static_cast<uint8_t>(x0 & 0xFFu),
+            static_cast<uint8_t>(x1 >> 8),
+            static_cast<uint8_t>(x1 & 0xFFu),
+        };
+        const uint8_t new_raset[4] = {
+            static_cast<uint8_t>(y0 >> 8),
+            static_cast<uint8_t>(y0 & 0xFFu),
+            static_cast<uint8_t>(y1 >> 8),
+            static_cast<uint8_t>(y1 & 0xFFu),
+        };
+
+        const bool cache_enabled = (_cfg.window_cache == WindowCache::PerAxis) && (_access_depth > 0u);
+        const bool send_caset    = !(cache_enabled && _window_valid && std::memcmp(_caset_buf, new_caset, 4u) == 0);
+        const bool send_raset    = !(cache_enabled && _window_valid && std::memcmp(_raset_buf, new_raset, 4u) == 0);
 
         spi::MasterAccessor& dev = *_dev;
         if (_access_depth == 0u) {
@@ -957,13 +983,34 @@ private:
             // descriptors could not be drained, confirming DMA released `_deferred_stage`.
             releaseDeferredStage();
         }
-        lhal_if_v2_status_t st = sendCmd(dev, kCmdCaset, _caset_buf, 4u);
-        if (st == LHAL_IF_V2_OK) {
+
+        if (!send_caset && !send_raset) {
+            // Both axes match the active window inside an open Access scope; no new
+            // coordinate command is emitted, so no coordinate-phase drain is needed.
+            return LHAL_IF_V2_OK;
+        }
+
+        // Required invalidation before emitting coordinates; only mark valid after
+        // every required command and drainInScope() succeed.
+        invalidateWindowCache();
+        lhal_if_v2_status_t st = LHAL_IF_V2_OK;
+        if (send_caset) {
+            std::memcpy(_caset_buf, new_caset, 4u);
+            st = sendCmd(dev, kCmdCaset, _caset_buf, 4u);
+        }
+        if (st == LHAL_IF_V2_OK && send_raset) {
+            std::memcpy(_raset_buf, new_raset, 4u);
             st = sendCmd(dev, kCmdRaset, _raset_buf, 4u);
         }
         if (st == LHAL_IF_V2_OK) {
             st = drainInScope(st);
-            if (st == LHAL_IF_V2_OK || _access_depth > 0u) {
+            if (st == LHAL_IF_V2_OK) {
+                if (cache_enabled) {
+                    _window_valid = true;
+                }
+                return st;
+            }
+            if (_access_depth > 0u) {
                 return st;
             }
         }
@@ -1335,6 +1382,9 @@ private:
         self->_async_src.reset();
         self->_access_depth        = 1u;
         self->_access_sticky_error = LHAL_IF_V2_OK;
+        // Required invalidation on outermost Access open: window registers are
+        // not assumed preserved across separate Access scopes.
+        self->invalidateWindowCache();
         return LHAL_IF_V2_OK;
     }
 
@@ -1358,6 +1408,8 @@ private:
             return LHAL_IF_V2_OK;
         }
         auto ended = self->_dev->endAccess();
+        // Defensive invalidation on outermost Access close (including failed close).
+        self->invalidateWindowCache();
         if (self->_dev->inAccess()) {
             // The underlying Access is still open (e.g. called from a Source/Sink
             // callback): keep the nesting count and sticky error so the scope can
@@ -1589,6 +1641,7 @@ private:
     SpiPanelConfig _cfg = SpiPanelConfig::withDcBit(0u, 0u);
     uint8_t _caset_buf[4]{};
     uint8_t _raset_buf[4]{};
+    bool _window_valid     = false;
     gpio::GPIOGroup* _gpio = nullptr;
     std::shared_ptr<void> _resources_lifetime;  // the bus domain's resources, while held
     gpio::Pin _rst_pin{};

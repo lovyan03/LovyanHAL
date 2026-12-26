@@ -417,26 +417,28 @@ public:
 
         end();
 
-        _cfg                   = cfg;
-        _cfg.align_x           = (cfg.align_x == 0u) ? 1u : cfg.align_x;
-        _cfg.align_y           = (cfg.align_y == 0u) ? 1u : cfg.align_y;
-        _transform             = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
-        _async_pending         = false;
-        _has_direct_fb         = false;
-        _has_fb_backing        = false;
-        _num_fbs               = 0u;
-        _presented_fb          = 0u;
-        _draw_fb               = 0u;
-        _draw_dirty            = false;
-        _draw_cpu_dirty        = false;
-        _draw_blitter_dirty    = false;
-        _blitter_dma_vis       = false;
-        _blitter_async         = false;
-        _blitter_async_pending = false;
-        _pending_vsync_wait    = false;
-        _pending_vsync_rem     = 0u;
-        _vsync_guard_edges     = (_cfg.vsync_guard_edges == 1u) ? 1u : 2u;
-        _fb_stride             = 0;
+        _cfg                         = cfg;
+        _cfg.align_x                 = (cfg.align_x == 0u) ? 1u : cfg.align_x;
+        _cfg.align_y                 = (cfg.align_y == 0u) ? 1u : cfg.align_y;
+        _transform                   = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+        _async_pending               = false;
+        _has_direct_fb               = false;
+        _has_fb_backing              = false;
+        _num_fbs                     = 0u;
+        _presented_fb                = 0u;
+        _draw_fb                     = 0u;
+        _draw_dirty                  = false;
+        _draw_cpu_dirty              = false;
+        _draw_blitter_dirty          = false;
+        _blitter_dma_vis             = false;
+        _blitter_async               = false;
+        _blitter_async_pending       = false;
+        _blitter_async_depth         = 1u;
+        _ext_async_queue.max_pending = 1u;
+        _pending_vsync_wait          = false;
+        _pending_vsync_rem           = 0u;
+        _vsync_guard_edges           = (_cfg.vsync_guard_edges == 1u) ? 1u : 2u;
+        _fb_stride                   = 0;
         for (size_t i = 0u; i < EspLcdDisplayConfig::kMaxFrameBuffers; ++i) {
             _fb_released_seq[i] = 0u;
             _fb_has_released[i] = false;
@@ -448,6 +450,14 @@ public:
                 _blitter_dma_vis = (binfo.caps & LHAL_IF_V2_BLITTER_CAP_DMA_VISIBLE) != 0u;
             }
             _blitter_async = (_cfg.blitter.extAsync() != nullptr);
+            if (_blitter_async) {
+                const auto* aq = static_cast<const lhal::v2::display::detail::PrivateAsyncQueueExt*>(
+                    _cfg.blitter.queryExt(lhal::v2::display::detail::kPrivateBlitterAsyncQueueExtId));
+                if (aq != nullptr && aq->max_pending >= 1u) {
+                    _blitter_async_depth         = aq->max_pending;
+                    _ext_async_queue.max_pending = aq->max_pending;
+                }
+            }
         }
 
         if (_cfg.num_frame_buffers >= 2u) {
@@ -519,18 +529,20 @@ public:
             _fb.end();
             _has_fb_backing = false;
         }
-        _has_direct_fb      = false;
-        _num_fbs            = 0u;
-        _presented_fb       = 0u;
-        _draw_fb            = 0u;
-        _draw_dirty         = false;
-        _draw_cpu_dirty     = false;
-        _draw_blitter_dirty = false;
-        _blitter_dma_vis    = false;
-        _blitter_async      = false;
-        _pending_vsync_wait = false;
-        _pending_vsync_rem  = 0u;
-        _cfg.panel          = nullptr;
+        _has_direct_fb               = false;
+        _num_fbs                     = 0u;
+        _presented_fb                = 0u;
+        _draw_fb                     = 0u;
+        _draw_dirty                  = false;
+        _draw_cpu_dirty              = false;
+        _draw_blitter_dirty          = false;
+        _blitter_dma_vis             = false;
+        _blitter_async               = false;
+        _blitter_async_depth         = 1u;
+        _ext_async_queue.max_pending = 1u;
+        _pending_vsync_wait          = false;
+        _pending_vsync_rem           = 0u;
+        _cfg.panel                   = nullptr;
     }
 
     lhal_if::v2::DisplayHandle handle() noexcept
@@ -644,6 +656,9 @@ private:
         }
         if (self->_num_fbs >= 2u) {
             caps |= LHAL_IF_V2_DISPLAY_CAP_DOUBLE_BUFFERED;
+        } else if (self->advertisesNoPresent()) {
+            // The blitter writes straight into the scanned-out framebuffer.
+            caps |= LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT;
         }
         out_info->width         = self->logicalWidth();
         out_info->height        = self->logicalHeight();
@@ -719,11 +734,13 @@ private:
                 if (dst_drain != LHAL_IF_V2_OK) {
                     return dst_drain;
                 }
+#if LHAL_V2_ESP_LCD_HAS_CACHE_MSYNC
                 const lhal_if_v2_status_t sst = self->syncDrawFbCpuCache(draw_ptr);
                 if (sst != LHAL_IF_V2_OK) {
                     return sst;
                 }
                 self->_draw_cpu_dirty = false;
+#endif
             }
             lhal_if_v2_image_view_t dst_view{
                 draw_ptr, self->_cfg.native_format, self->_fb_stride, src->width, src->height, dst_x, dst_y};
@@ -752,8 +769,35 @@ private:
                 const lhal_if_v2_status_t fst =
                     self->_fb.handle().writeRect(dst_x, dst_y, lhal_if::v2::ImageConstView{*src}, 0u);
                 if (fst == LHAL_IF_V2_OK) {
-                    self->_draw_dirty     = true;
-                    self->_draw_cpu_dirty = true;
+                    self->_draw_dirty = true;
+                    if (self->advertisesNoPresent()) {
+#if LHAL_V2_ESP_LCD_HAS_CACHE_MSYNC
+                        const lhal_if_v2_status_t sst = self->syncDrawFbCpuCache(draw_ptr);
+                        if (sst != LHAL_IF_V2_OK) {
+                            self->_draw_cpu_dirty = true;
+                            return sst;
+                        }
+                        self->_draw_cpu_dirty = false;
+#else
+                        const esp_err_t err = esp_lcd_panel_draw_bitmap(self->_cfg.panel, 0, 0, self->_cfg.width,
+                                                                        self->_cfg.height, self->_cfg.direct_fb);
+                        if (err != ESP_OK) {
+                            self->_draw_cpu_dirty = true;
+                            return mapEspErr(err);
+                        }
+                        if (self->_cfg.wait_done_cb != nullptr) {
+                            self->_async_pending          = true;
+                            const lhal_if_v2_status_t wst = self->waitSyncIfNeeded(UINT32_MAX);
+                            if (wst != LHAL_IF_V2_OK) {
+                                self->_draw_cpu_dirty = true;
+                                return wst;
+                            }
+                        }
+                        self->_draw_cpu_dirty = false;
+#endif
+                    } else {
+                        self->_draw_cpu_dirty = true;
+                    }
                 }
                 return fst;
             }
@@ -1202,6 +1246,10 @@ private:
         if (ext_id == LHAL_IF_V2_DISPLAY_EXT_SOURCE && self->_cfg.write_from_cb != nullptr) {
             return &kExtSource;
         }
+        if (ext_id == lhal::v2::display::detail::kPrivateDisplayAsyncQueueExtId && self->_has_fb_backing &&
+            self->_blitter_async && self->_blitter_dma_vis && self->_blitter_async_depth > 1u) {
+            return &self->_ext_async_queue;
+        }
         return nullptr;
     }
 
@@ -1402,6 +1450,11 @@ private:
         &EspLcdDisplay::extWriteRectFrom,
     };
 
+    bool advertisesNoPresent() const noexcept
+    {
+        return _num_fbs < 2u && _has_fb_backing && _blitter_async && _blitter_dma_vis && _cfg.present_cb == nullptr;
+    }
+
     void* currentDrawFbPtr() const noexcept
     {
         return (_num_fbs >= 2u) ? _cfg.frame_buffers[_draw_fb] : _cfg.direct_fb;
@@ -1498,16 +1551,18 @@ private:
     uint8_t _vsync_guard_edges = 2u;
     uint32_t _fb_released_seq[EspLcdDisplayConfig::kMaxFrameBuffers]{};
     bool _fb_has_released[EspLcdDisplayConfig::kMaxFrameBuffers]{};
-    bool _async_pending         = false;
-    bool _has_direct_fb         = false;
-    bool _has_fb_backing        = false;
-    bool _draw_dirty            = false;
-    bool _draw_cpu_dirty        = false;
-    bool _draw_blitter_dirty    = false;
-    bool _blitter_dma_vis       = false;
-    bool _blitter_async         = false;
-    bool _blitter_async_pending = false;
-    bool _pending_vsync_wait    = false;
+    bool _async_pending           = false;
+    bool _has_direct_fb           = false;
+    bool _has_fb_backing          = false;
+    bool _draw_dirty              = false;
+    bool _draw_cpu_dirty          = false;
+    bool _draw_blitter_dirty      = false;
+    bool _blitter_dma_vis         = false;
+    bool _blitter_async           = false;
+    bool _blitter_async_pending   = false;
+    bool _pending_vsync_wait      = false;
+    uint32_t _blitter_async_depth = 1u;
+    lhal::v2::display::detail::PrivateAsyncQueueExt _ext_async_queue{1u};
 };
 
 }  // namespace lhal::v2::variants::frameworks::espidf::display

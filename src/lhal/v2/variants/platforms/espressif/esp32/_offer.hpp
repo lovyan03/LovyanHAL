@@ -16,4 +16,14 @@
 // platform's GPIO and activates the W1TS / W1TC direct-register
 // fast path (the `_writePinEncodedHigh/Low` overrides).
 #define LHAL_VARIANT_CURRENT_HAS_HAL_GPIO_ 1
+
+// Platform SPI fast path (ESP32-S3 GDMA TX / dual-core ESP32 SPI_TRANS_DONE).
+// Configuration and target participation live in hal/spi/config.hpp.
+#include "hal/spi/config.hpp"
+#if LHAL_CONFIG_PLATFORM_ESP32_SPI && LHAL_DETAIL_ESP32_SPI_TARGET_SUPPORTED
+#include "../../../frameworks/espidf/detail/espidf_version.hpp"
+#if LHAL_ESPIDF_SPI_HAS_MASTER
+#define LHAL_VARIANT_CURRENT_HAS_HAL_SPI_ 1
+#endif
+#endif
 // clang-format on

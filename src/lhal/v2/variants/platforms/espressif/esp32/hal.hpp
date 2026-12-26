@@ -6,6 +6,7 @@
 #include "hal/gpio/lowlevel.hpp"
 #include "hal/gpio/gpio.hpp"
 #include "hal/gpio/pin_backup.hpp"
+#include "hal/spi/spi.hpp"
 
 // Chip-level types (placed outside the hal sub-namespace so they do not
 // collide with using-directive of ::lhal::v2 inside hal).
