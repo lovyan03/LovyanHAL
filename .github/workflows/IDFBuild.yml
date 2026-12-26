@@ -1,0 +1,171 @@
+name: IDFBuild
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'src/**'
+      - 'impl/**'
+      - 'examples/v2/Test/build_test/**'
+      - 'test/idf_component_build/**'
+      - 'test/idf_consumer_build/**'
+      - 'CMakeLists.txt'
+      - 'idf_component.yml'
+      - '.github/workflows/IDFBuild.yml'
+  pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  idf-build:
+    name: idf ${{ matrix.idf }} ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container: espressif/idf:${{ matrix.idf }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Minimum declared ESP-IDF floor (pre-5.3 monolithic driver component).
+          - idf: v5.0
+            target: esp32
+          - idf: v5.0
+            target: esp32s3
+          - idf: v5.0
+            target: esp32c3
+          # Intermediate minor versions covering I2C / SPI / UART API evolution.
+          - idf: v5.2.6
+            target: esp32
+          - idf: v5.2.6
+            target: esp32s3
+          - idf: v5.4.5
+            target: esp32s3
+          - idf: v5.5.7
+            target: esp32c6
+          - idf: v5.5.7
+            target: esp32p4
+          # IDF 6.0.x (covers >= 6.0.0 && < 6.1.1 branches on esp32p4 and preview SoCs).
+          - idf: v6.0.3
+            target: esp32p4
+          - idf: v6.0.3
+            target: esp32h21
+            preview: --preview
+          - idf: v6.0.3
+            target: esp32h4
+            preview: --preview
+          # Full official 10-chip family on latest pinned release (>= 6.1.1 branches).
+          - idf: v6.1.1
+            target: esp32
+          - idf: v6.1.1
+            target: esp32s2
+          - idf: v6.1.1
+            target: esp32s3
+          - idf: v6.1.1
+            target: esp32c2
+          - idf: v6.1.1
+            target: esp32c3
+          - idf: v6.1.1
+            target: esp32c5
+          - idf: v6.1.1
+            target: esp32c6
+          - idf: v6.1.1
+            target: esp32c61
+          - idf: v6.1.1
+            target: esp32h2
+          - idf: v6.1.1
+            target: esp32p4
+    steps:
+      - name: Checkout LovyanHAL
+        uses: actions/checkout@v6
+        with:
+          path: LovyanHAL
+
+      - name: Build component fixture
+        env:
+          IDF_COMPONENT_MANAGER: "0"
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py --version
+          cd LovyanHAL/test/idf_component_build
+          idf.py ${{ matrix.preview }} set-target ${{ matrix.target }} build
+
+      - name: Verify backend symbol fences
+        env:
+          IDF_TAG: ${{ matrix.idf }}
+          IDF_TARGET: ${{ matrix.target }}
+        run: |
+          archive="LovyanHAL/test/idf_component_build/build/esp-idf/LovyanHAL/libLovyanHAL.a"
+          if [ ! -f "$archive" ]; then
+            echo "Error: component archive not found: $archive" >&2
+            exit 1
+          fi
+          nm -u "$archive" > /tmp/lhal_syms.txt
+          # I2C master fence: legacy command-link on 5.0/5.1, gen5 driver from 5.2.
+          # Mixing both drivers in one image aborts at runtime, so forbid the opposite API.
+          case "$IDF_TAG" in
+            v5.0*|v5.1*)
+              syms="i2c_param_config"
+              forbid="i2c_new_master_bus"
+              ;;
+            *)
+              syms="i2c_new_master_bus"
+              forbid="i2c_param_config"
+              ;;
+          esac
+          # I2C slave fence: classic ESP32 from 5.2, other slave-capable SoCs from 5.4.
+          case "$IDF_TAG:$IDF_TARGET" in
+            v5.0*:*|v5.1*:*|*:esp32c2) ;;
+            v5.2*:esp32|v5.3*:esp32) syms="$syms i2c_periph_signal" ;;
+            v5.2*:*|v5.3*:*|v5.*:esp32h4) ;;
+            *) syms="$syms i2c_periph_signal" ;;
+          esac
+          # SPI slave fence: SpiSlaveBus_espidf starts at 5.5 (esp32h4 from 6.0).
+          case "$IDF_TAG:$IDF_TARGET" in
+            v5.0*:*|v5.1*:*|v5.2*:*|v5.3*:*|v5.4*:*|v5.*:esp32h4) ;;
+            *) syms="$syms spi_slave_disable" ;;
+          esac
+          missing=""
+          for s in $syms; do
+            grep -q " U ${s}$" /tmp/lhal_syms.txt || missing="$missing $s"
+          done
+          if [ -n "$missing" ]; then
+            echo "Error: missing expected backend symbols ($IDF_TAG / $IDF_TARGET):$missing" >&2
+            exit 1
+          fi
+          unexpected=""
+          for s in $forbid; do
+            grep -q " U ${s}$" /tmp/lhal_syms.txt && unexpected="$unexpected $s"
+          done
+          if [ -n "$unexpected" ]; then
+            echo "Error: unexpected backend symbols ($IDF_TAG / $IDF_TARGET):$unexpected" >&2
+            exit 1
+          fi
+          echo "Symbol fences OK ($IDF_TAG / $IDF_TARGET): $syms (forbidden: $forbid)"
+
+  idf-consumer:
+    name: idf consumer v5.5.7 esp32
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container: espressif/idf:v5.5.7
+    steps:
+      - name: Checkout LovyanHAL
+        uses: actions/checkout@v6
+        with:
+          path: LovyanHAL
+
+      - name: Resolve idf_component.yml path dependency and build
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py --version
+          cd LovyanHAL/test/idf_consumer_build
+          idf.py set-target esp32 build

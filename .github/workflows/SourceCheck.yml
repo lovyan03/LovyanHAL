@@ -1,0 +1,64 @@
+name: SourceCheck
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '**.ino'
+      - '**.cpp'
+      - '**.hpp'
+      - '**.h'
+      - '**.c'
+      - '**.inl'
+      - '.clang-format'
+      - 'library.properties'
+      - 'library.json'
+      - 'idf_component.yml'
+      - 'examples/**'
+      - 'README.md'
+      - '.github/workflows/SourceCheck.yml'
+  pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  INCLUDE_REGEX: ^.*\.((((c|C)(c|pp|xx|\+\+)?$)|((h|H)h?(pp|xx|\+\+)?$))|(inl|ino|pde|proto|cu))$
+
+jobs:
+  clang-format:
+    name: clang-format (${{ matrix.path }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        path: [src, impl]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run clang-format-18 style check
+        uses: jidicula/clang-format-action@6cd220de46c89139a0365edae93eee8eb30ca8fe # v4.16.0
+        with:
+          clang-format-version: '18'
+          check-path: ${{ matrix.path }}
+          include-regex: ${{ env.INCLUDE_REGEX }}
+
+  arduino-lint:
+    name: arduino-lint (strict)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run arduino-lint
+        uses: arduino/arduino-lint-action@4de5fc895deecbda2f6b1cc05de7a8fdd5c4c51f # v2
+        with:
+          library-manager: false
+          compliance: strict
+          project-type: all

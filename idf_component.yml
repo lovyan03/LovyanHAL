@@ -28,6 +28,7 @@ files:
     - "test/**"
     - "scripts/**"
     - ".github/**"
+    - ".generated/**"
     - "platformio.ini"
     - "library.json"
     - "library.properties"

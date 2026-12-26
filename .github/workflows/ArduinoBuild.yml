@@ -1,0 +1,153 @@
+name: ArduinoBuild
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'src/**'
+      - 'impl/**'
+      - 'examples/**'
+      - 'scripts/check-examples.sh'
+      - 'library.properties'
+      - 'library.json'
+      - '.github/workflows/ArduinoBuild.yml'
+  pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  ESP32_INDEX_URL: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+
+jobs:
+  build-test:
+    name: build_test (${{ matrix.fqbn }} @ ${{ matrix.esp32_version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fqbn: esp32:esp32:esp32
+            esp32_version: 3.0.7
+          - fqbn: esp32:esp32:esp32s3
+            esp32_version: 3.0.7
+          - fqbn: esp32:esp32:esp32c6
+            esp32_version: 3.0.7
+          - fqbn: esp32:esp32:esp32
+            esp32_version: 3.3.13
+          - fqbn: esp32:esp32:esp32s3
+            esp32_version: 3.3.13
+          - fqbn: esp32:esp32:esp32p4
+            esp32_version: 3.3.13
+          - fqbn: esp32:esp32:esp32
+            esp32_version: 4.0.0
+          - fqbn: esp32:esp32:esp32s3
+            esp32_version: 4.0.0
+          - fqbn: esp32:esp32:esp32c6
+            esp32_version: 4.0.0
+          - fqbn: esp32:esp32:esp32p4
+            esp32_version: 4.0.0
+          - fqbn: esp32:esp32:esp32p4:ChipVariant=prev3
+            esp32_version: 4.0.0
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup arduino-cli
+        uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2
+        with:
+          version: 1.1.1
+
+      - name: Install ESP32 Arduino core
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls "$ESP32_INDEX_URL"
+          arduino-cli core update-index
+          arduino-cli core install "esp32:esp32@${{ matrix.esp32_version }}"
+          arduino-cli core list
+
+      - name: Link library and compile build_test
+        run: |
+          mkdir -p "$HOME/Arduino/libraries"
+          ln -sfn "$GITHUB_WORKSPACE" "$HOME/Arduino/libraries/LovyanHAL"
+          arduino-cli compile --warnings default --fqbn "${{ matrix.fqbn }}" examples/v2/Test/build_test/build_test.ino
+
+  pio-core2:
+    name: build_test (PIO espressif32@6.12.0 / core 2.x + C++17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Cache PlatformIO and pip
+        uses: actions/cache@v5
+        continue-on-error: true
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: ${{ runner.os }}-lhal-pio-core2-py3.14-6.12.0
+          restore-keys: |
+            ${{ runner.os }}-lhal-pio-core2-py3.14-
+
+      - name: Install PlatformIO
+        run: pip3 install -U platformio
+
+      - name: Compile BuildTest.cpp under core 2.x with -std=gnu++17
+        run: |
+          proj="$(mktemp -d "${RUNNER_TEMP}/lhal-pio-core2.XXXXXX")"
+          mkdir -p "$proj/src"
+          cat > "$proj/platformio.ini" <<EOF
+          [env:esp32_core2]
+          platform = espressif32@6.12.0
+          board = esp32dev
+          framework = arduino
+          build_unflags = -std=gnu++11
+          build_flags = -std=gnu++17 -Wall -Wextra
+          lib_deps = symlink://${GITHUB_WORKSPACE}
+          EOF
+          ln -s "${GITHUB_WORKSPACE}/examples/v2/Test/build_test/BuildTest.cpp" "$proj/src/BuildTest.cpp"
+          pio run -d "$proj"
+
+  examples:
+    name: examples HowToUse+Advanced (${{ matrix.fqbn }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        fqbn:
+          - esp32:esp32:esp32
+          - esp32:esp32:esp32s3
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup arduino-cli
+        uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2
+        with:
+          version: 1.1.1
+
+      - name: Install ESP32 Arduino core 3.3.13
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls "$ESP32_INDEX_URL"
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli core list
+
+      - name: Compile HowToUse and Advanced examples
+        run: bash scripts/check-examples.sh --fqbn "${{ matrix.fqbn }}" HowToUse Advanced
