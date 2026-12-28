@@ -49,6 +49,8 @@ Look at `examples/v2/` before writing boilerplate from scratch:
 | Stream strips or draw without a full framebuffer | [README.md](README.md#drawing-without-a-full-size-buffer), `src/lhal/v2/hal/display/strip_session.hpp`, `src/lhal/v2/hal/display/strip_ring.hpp`, `src/lhal/v2/hal/data/waiting_fifo.hpp` |
 | Use a hardware 2D blitter (e.g. ESP32-P4 PPA) | `src/lhal_if/v2/image/blitter.h`, `src/lhal_if/v2/image/blitter.hpp` |
 | Convert pixel rows between formats (or add a custom format) | `src/lhal/v2/hal/display/pixel_convert.hpp`, `LHAL_IF_V2_PIXEL_FMT_EXT_CONVERT` in `src/lhal_if/v2/image/pixel_format.h` |
+| Draw with alpha, opacity or a color key (`BlitterHandle::compose()`) | `CpuBlitter::handleWithCompose()` in `src/lhal/v2/hal/display/blitter.hpp`, contract `LHAL_IF_V2_BLITTER_EXT_COMPOSE` in `src/lhal_if/v2/image/blitter.h` |
+| Scroll or move an overlapping area inside a framebuffer | `src/lhal/v2/hal/display/copy_rect.hpp` |
 | Read touch input and apply axis transforms | `src/lhal_if/v2/input/touch.h`, `src/lhal_if/v2/input/touch.hpp`, `src/lhal_if/v2/input/touch_transform.h` |
 | Share buses/displays/touch across libraries via C-ABI | `src/lhal_if/v2/common.h`, `src/lhal_if/v2/bus/i2c.h`, `src/lhal_if/v2/image/display.h`, `src/lhal_if/v2/input/touch.h` |
 | Control remote devices over serial or TCP | `src/LovyanHAL_remote.hpp`, `examples/v2/Remote/` |

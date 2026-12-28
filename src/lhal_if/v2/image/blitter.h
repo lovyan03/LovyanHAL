@@ -47,6 +47,7 @@ enum {
 /* Extension IDs for query_ext(). */
 enum {
     LHAL_IF_V2_BLITTER_EXT_ASYNC        = 0x02000001u,
+    LHAL_IF_V2_BLITTER_EXT_COMPOSE      = 0x02000002u,
     LHAL_IF_V2_BLITTER_EXT_PRIVATE_BASE = 0x4C480000u, /* Reserved for same-build internal extensions */
     LHAL_IF_V2_BLITTER_EXT_PRIVATE_END  = 0x4C48FFFFu
 };
@@ -62,7 +63,8 @@ enum {
     LHAL_IF_V2_BLITTER_FLAG_ROT_270  = ((1u << 0) | (1u << 1)),
     LHAL_IF_V2_BLITTER_FLAG_ROT_MASK = 0x03u,
     LHAL_IF_V2_BLITTER_FLAG_MIRROR_X = (1u << 2),
-    LHAL_IF_V2_BLITTER_FLAG_MIRROR_Y = (1u << 3)
+    LHAL_IF_V2_BLITTER_FLAG_MIRROR_Y = (1u << 3),
+    LHAL_IF_V2_BLITTER_FLAG_FAST     = (1u << 4) /* Lower bits of widened channels may be anything (see blit()) */
 };
 
 typedef struct lhal_if_v2_blitter_info_s {
@@ -104,6 +106,10 @@ typedef struct lhal_if_v2_blitter_ops_s {
      *   the result does not depend on which one ran. A provider that widens
      *   differently MUST return LHAL_IF_V2_UNSUPPORTED for them. Channel
      *   widening under scaling is provider-defined.
+     * - FLAG_FAST trades that promise for speed: each widened channel only
+     *   keeps the upper bits the source format holds (5/6/5 for RGB565), and
+     *   the bits below them may differ between providers (white may become
+     *   F8 FC F8). Providers without a faster path ignore the flag.
      * - On LHAL_IF_V2_OK return, `dst` writes are complete and `src->data`
      *   may be reused immediately. If CAP_DMA_VISIBLE is reported, `dst`
      *   writes are also guaranteed visible in physical memory to DMA/scan-out.
@@ -146,11 +152,13 @@ typedef struct lhal_if_v2_blitter_ops_s {
  * - Unsupported format/alignment/transform returns LHAL_IF_V2_UNSUPPORTED
  *   without side effects (same pre-submission guarantee as blit()).
  * - Pixel results follow the same rules as blit(), including channel widening.
- * - Synchronous blit() / fill_rect() returning LHAL_IF_V2_OK guarantee that
+ * - Synchronous blit() / fill_rect() / compose() returning LHAL_IF_V2_OK guarantee that
  *   all prior pending async operations on the same handle have completed
  *   (including empty-rect no-ops). Non-OK returns (e.g. UNSUPPORTED) do NOT
  *   guarantee drain; callers falling back to CPU writes MUST call wait_idle()
  *   first.
+ * - After wait_idle() returns LHAL_IF_V2_OK, the CPU may also read the written
+ *   `dst` pixels (providers invalidate cached lines where needed).
  * - wait_idle(timeout_us == 0) is a non-blocking poll returning
  *   LHAL_IF_V2_BUSY while operations remain in flight; finite `timeout_us`
  *   returns LHAL_IF_V2_TIMEOUT_ERROR on expiry; `UINT32_MAX` waits
@@ -161,6 +169,60 @@ typedef struct lhal_if_v2_blitter_ext_async_s {
                                        const lhal_if_v2_image_const_view_t* src, uint32_t flags);
     lhal_if_v2_status_t (*wait_idle)(void* ctx, uint64_t token, uint32_t timeout_us);
 } lhal_if_v2_blitter_ext_async_t;
+
+/* Additional bits of lhal_if_v2_compose_params_t::flags. Bits 0-7 belong to LHAL_IF_V2_BLITTER_FLAG_*. */
+enum {
+    LHAL_IF_V2_COMPOSE_FLAG_OPACITY   = (1u << 8), /* `opacity` is valid (otherwise 255) */
+    LHAL_IF_V2_COMPOSE_FLAG_COLOR_KEY = (1u << 9)  /* `color_key` is valid (otherwise no key) */
+};
+
+/* All zero = draw `src` over `dst` with the alpha of `src`, fully opaque, without a color key. */
+typedef struct lhal_if_v2_compose_params_s {
+    uint32_t flags;      /* LHAL_IF_V2_BLITTER_FLAG_ROT_* / MIRROR_* | LHAL_IF_V2_COMPOSE_FLAG_* */
+    uint32_t color_key;  /* Raw `src` pixel, encoded like fill_rect()'s raw_color; 0 without COLOR_KEY */
+    uint8_t opacity;     /* 0 (nothing drawn) - 255 (as is); 0 without OPACITY */
+    uint8_t reserved[3]; /* Must be 0 */
+} lhal_if_v2_compose_params_t;
+
+/*
+ * Optional composition extension (`LHAL_IF_V2_BLITTER_EXT_COMPOSE`). A non-NULL
+ * query_ext() result means it is available (there is no capability flag);
+ * `compose` is then never NULL.
+ *
+ * compose() draws `src` over the pixels already in `dst`, which must be
+ * readable. Views, sizes, orientation, overlap, completion and DMA visibility
+ * follow blit(). For each pixel, in this order:
+ * 1. A source pixel whose raw value, alpha bits included, equals `color_key`
+ *    leaves `dst` unchanged.
+ * 2. A = (alpha * (opacity + 1)) >> 8, with alpha 255 for formats without one.
+ *    A == 0 leaves `dst` unchanged.
+ * 3. Both pixels are widened by bit replication and mixed. Alpha is straight
+ *    (not premultiplied). An opaque `dst` pixel, which includes every format
+ *    without alpha, stays opaque and each color channel becomes
+ *    round((src * A + dst * (255 - A)) / 255). For a `dst` pixel with alpha D,
+ *    using W = 255 * A + D * (255 - A), the alpha becomes round(W / 255) and
+ *    each color channel round((src * 255 * A + dst * D * (255 - A)) / W). Halves
+ *    round up.
+ * 4. The result is stored like a blit() from RGBA8888.
+ * Without source alpha and opacity nothing is mixed, so this also copies between
+ * equal formats that cannot be widened, such as INDEX8.
+ *
+ * Contract:
+ * - These values are exact: a provider that computes anything else MUST return
+ *   LHAL_IF_V2_UNSUPPORTED.
+ * - LHAL_IF_V2_INVALID_ARGUMENT: invalid views as for blit(), NULL `params`,
+ *   unknown flags, non-zero `reserved`, a non-zero `opacity` / `color_key`
+ *   without its flag, or `color_key` bits beyond the source pixel. Two empty
+ *   views return LHAL_IF_V2_OK once these checks pass.
+ * - LHAL_IF_V2_UNSUPPORTED: scaling, FLAG_FAST, or a format the provider
+ *   cannot compose. `dst` is not modified, so retrying elsewhere is safe. After
+ *   any other error `dst` may already be drawn; drawing again would mix twice.
+ * - To add fields later, define a new extension ID with a new struct.
+ */
+typedef struct lhal_if_v2_blitter_ext_compose_s {
+    lhal_if_v2_status_t (*compose)(void* ctx, uint64_t token, const lhal_if_v2_image_view_t* dst,
+                                   const lhal_if_v2_image_const_view_t* src, const lhal_if_v2_compose_params_t* params);
+} lhal_if_v2_blitter_ext_compose_t;
 
 /*
  * Value-type borrowed blitter handle (trivially copyable).

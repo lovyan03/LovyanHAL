@@ -10,6 +10,7 @@
 #include "aligned_framebuffer.hpp"
 #include "backlight.hpp"
 #include "blitter.hpp"
+#include "copy_rect.hpp"
 #include "framebuffer.hpp"
 #include "spi_display.hpp"
 #include "spi_panel_config.hpp"

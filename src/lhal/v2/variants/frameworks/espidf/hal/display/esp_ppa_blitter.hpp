@@ -460,13 +460,13 @@ private:
         }
 
         // PPA widens RGB565 by a left shift (0xFFFF becomes F8 FC F8), while
-        // blit() promises bit replication unless it scales. Leave those to the
-        // CPU; scaled copies have no CPU path and stay on PPA.
+        // blit() promises bit replication unless it scales or FLAG_FAST is set.
+        // Leave those to the CPU; scaled copies have no CPU path and stay on PPA.
         const bool swap_wh       = (flags & LHAL_IF_V2_BLITTER_FLAG_ROT_90) != 0u;
         const uint32_t eff_dst_w = swap_wh ? dst->height : dst->width;
         const uint32_t eff_dst_h = swap_wh ? dst->width : dst->height;
-        if (in_cm == PPA_SRM_COLOR_MODE_RGB565 && out_cm != PPA_SRM_COLOR_MODE_RGB565 && eff_dst_w == src->width &&
-            eff_dst_h == src->height) {
+        if ((flags & LHAL_IF_V2_BLITTER_FLAG_FAST) == 0u && in_cm == PPA_SRM_COLOR_MODE_RGB565 &&
+            out_cm != PPA_SRM_COLOR_MODE_RGB565 && eff_dst_w == src->width && eff_dst_h == src->height) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
 

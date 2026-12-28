@@ -17,6 +17,38 @@
 
 namespace lhal_if::v2 {
 
+/// Settings for `BlitterHandle::compose()`. The default draws with the alpha of the source.
+/// Each function returns a changed copy:
+/// `ComposeParams{}.colorKey(0xF81Fu).transform(LHAL_IF_V2_BLITTER_FLAG_MIRROR_X)`.
+struct ComposeParams {
+    lhal_if_v2_compose_params_t raw{};
+
+    /// 0 draws nothing, 255 keeps the alpha of the source.
+    [[nodiscard]] constexpr ComposeParams opacity(uint8_t value) const noexcept
+    {
+        ComposeParams p = *this;
+        p.raw.opacity   = value;
+        p.raw.flags |= LHAL_IF_V2_COMPOSE_FLAG_OPACITY;
+        return p;
+    }
+    /// Raw source pixel that is not drawn, first byte in the lowest bits like `fillRect()`:
+    /// magenta is 0xF81F for RGB565_LE and 0x1FF8 for RGB565_BE. Alpha bits must match too.
+    [[nodiscard]] constexpr ComposeParams colorKey(uint32_t raw_color) const noexcept
+    {
+        ComposeParams p = *this;
+        p.raw.color_key = raw_color;
+        p.raw.flags |= LHAL_IF_V2_COMPOSE_FLAG_COLOR_KEY;
+        return p;
+    }
+    /// Adds `LHAL_IF_V2_BLITTER_FLAG_ROT_*` / `MIRROR_*` flags.
+    [[nodiscard]] constexpr ComposeParams transform(uint32_t blitter_flags) const noexcept
+    {
+        ComposeParams p = *this;
+        p.raw.flags |= blitter_flags;
+        return p;
+    }
+};
+
 /// Non-owning C++ wrapper around `lhal_if_v2_blitter_handle_t`.
 class BlitterHandle {
 public:
@@ -83,6 +115,29 @@ public:
             return nullptr;
         }
         return ext;
+    }
+
+    const lhal_if_v2_blitter_ext_compose_t* extCompose() const noexcept
+    {
+        const auto* ext =
+            static_cast<const lhal_if_v2_blitter_ext_compose_t*>(queryExt(LHAL_IF_V2_BLITTER_EXT_COMPOSE));
+        return (ext == nullptr || ext->compose == nullptr) ? nullptr : ext;
+    }
+
+    /// Draws `src` over `dst`. `LHAL_IF_V2_UNSUPPORTED` means nothing was drawn: either the
+    /// provider has no composition (`extCompose()` is null; `CpuBlitter` offers it through
+    /// `handleWithCompose()`), or not for these formats, sizes or flags.
+    lhal_if_v2_status_t compose(const ImageView& dst, const ImageConstView& src,
+                                const ComposeParams& params = {}) const noexcept
+    {
+        if (!valid()) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        const auto* ext = extCompose();
+        if (ext == nullptr) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+        return ext->compose(_h.ctx, _h.token, &dst.raw, &src.raw, &params.raw);
     }
 
     lhal_if_v2_status_t submitBlit(const ImageView& dst, const ImageConstView& src,

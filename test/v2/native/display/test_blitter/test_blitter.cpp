@@ -12,6 +12,7 @@
 using lhal::v2::display::BlitterHandle;
 using lhal::v2::display::CpuBlitter;
 using lhal::v2::display::FallbackBlitter;
+using lhal_if::v2::ComposeParams;
 using lhal_if::v2::ImageConstView;
 using lhal_if::v2::ImageView;
 
@@ -452,6 +453,350 @@ TEST(BlitterTest, CpuBlitterTransformRejectsScalingAndSubByteFormats)
     ImageView d(out.data(), lhal_if_v2_pixel_format_gray4_msb(), 4u, 4u, 2);
     EXPECT_EQ(cpu.handle().blit(d, s), LHAL_IF_V2_OK);
     EXPECT_EQ(cpu.handle().blit(d, s, LHAL_IF_V2_BLITTER_FLAG_MIRROR_Y), LHAL_IF_V2_UNSUPPORTED);
+}
+
+namespace {
+
+struct Rgba {
+    uint32_t v[4];
+};
+
+// blitter.h, step 2 and 3 of compose(), written out for one pixel. False = `dst` unchanged.
+bool composeReference(Rgba& out, const Rgba& src, const Rgba& dst, uint32_t opacity)
+{
+    const uint32_t a = (src.v[3] * (opacity + 1u)) >> 8;
+    if (a == 0u) {
+        return false;
+    }
+    const uint64_t w = 255u * a + dst.v[3] * (255u - a);
+    for (int c = 0; c < 3; ++c) {
+        const uint64_t sum = uint64_t{src.v[c]} * 255u * a + uint64_t{dst.v[c]} * dst.v[3] * (255u - a);
+        out.v[c]           = static_cast<uint32_t>((sum + w / 2u) / w);
+    }
+    out.v[3] = static_cast<uint32_t>((w + 127u) / 255u);
+    return true;
+}
+
+lhal_if_v2_status_t rawCompose(BlitterHandle h, TestImage& dst, TestImage& src, const ComposeParams& params)
+{
+    const auto d    = dst.view<lhal_if_v2_image_view_t>();
+    const auto s    = src.view<lhal_if_v2_image_const_view_t>();
+    const auto* ext = h.extCompose();
+    return ext == nullptr ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_UNSUPPORTED)
+                          : ext->compose(h.raw().ctx, h.raw().token, &d, &s, &params.raw);
+}
+
+uint32_t rawValue(TestImage& image, uint32_t x, uint32_t y)
+{
+    uint32_t raw = 0u;
+    std::memcpy(&raw, image.pixel(x, y), image.format->bytes_per_pixel);  // little-endian host
+    return raw;
+}
+
+void fillNoise(TestImage& image, uint32_t seed)
+{
+    for (uint8_t& b : image.bytes) {
+        seed = seed * 1664525u + 1013904223u;
+        b    = static_cast<uint8_t>(seed >> 24);
+    }
+}
+
+}  // namespace
+
+TEST(BlitterTest, ComposeMatchesContractForEveryOrientation)
+{
+    CpuBlitter cpu;
+    const lhal_if_v2_pixel_format_t sources[] = {lhal_if_v2_pixel_format_rgba8888(), lhal_if_v2_pixel_format_bgra8888(),
+                                                 lhal_if_v2_pixel_format_rgb565_le(), lhal_if_v2_pixel_format_rgb888(),
+                                                 lhal_if_v2_pixel_format_rgb332()};
+    const lhal_if_v2_pixel_format_t targets[] = {lhal_if_v2_pixel_format_rgb565_le(),
+                                                 lhal_if_v2_pixel_format_rgb565_be(), lhal_if_v2_pixel_format_rgb888(),
+                                                 lhal_if_v2_pixel_format_rgba8888(), lhal_if_v2_pixel_format_gray8()};
+    constexpr uint32_t kW                     = 37u;
+    constexpr uint32_t kH                     = 34u;
+    for (const auto sf : sources) {
+        for (const auto df : targets) {
+            for (uint32_t flags = 0u; flags < 16u; ++flags) {
+                for (uint32_t variant = 0u; variant < 4u; ++variant) {
+                    const bool keyed       = (variant & 1u) != 0u;
+                    const uint32_t opacity = (variant & 2u) != 0u ? 90u + flags * 11u : 255u;
+                    TestImage src(sf, kW, kH, variant & 1u, variant, (flags & 4u) == 0u);
+                    fillNoise(src, flags * 4u + variant);
+                    if ((sf->flags & LHAL_IF_V2_PIXEL_FMT_FLAG_HAS_ALPHA) != 0u) {
+                        for (uint32_t x = 0u; x < kW; ++x) {  // whole runs of alpha 0 and 255
+                            src.pixel(x, 0u)[3] = 0u;
+                            src.pixel(x, 1u)[3] = 255u;
+                        }
+                    }
+                    for (uint32_t x = 0u; x < kW; x += 3u) {  // the key appears often
+                        std::memcpy(src.pixel(x, 5u), src.pixel(0u, 5u), sf->bytes_per_pixel);
+                    }
+                    const uint32_t key = rawValue(src, 0u, 5u);
+                    const bool turned  = (flags & LHAL_IF_V2_BLITTER_FLAG_ROT_90) != 0u;
+                    TestImage got(df, turned ? kH : kW, turned ? kW : kH, variant, variant * 3u, (flags & 8u) == 0u);
+                    fillNoise(got, 1000u + flags);
+                    TestImage want = got;
+
+                    // Orientation and widening are covered by the blit() tests; reuse them here.
+                    TestImage raw(sf, got.width, got.height, 0u, 0u, true);
+                    TestImage over(lhal_if_v2_pixel_format_rgba8888(), got.width, got.height, 0u, 0u, true);
+                    TestImage back  = over;
+                    TestImage mixed = over;
+                    ASSERT_EQ(rawBlit(cpu.handle(), raw, src, flags), LHAL_IF_V2_OK);
+                    ASSERT_EQ(rawBlit(cpu.handle(), over, src, flags), LHAL_IF_V2_OK);
+                    ASSERT_EQ(rawBlit(cpu.handle(), back, got, 0u), LHAL_IF_V2_OK);
+                    std::vector<bool> drawn;
+                    for (uint32_t y = 0u; y < got.height; ++y) {
+                        for (uint32_t x = 0u; x < got.width; ++x) {
+                            Rgba s{};
+                            Rgba d{};
+                            Rgba o{};
+                            for (int c = 0; c < 4; ++c) {
+                                s.v[c] = over.pixel(x, y)[c];
+                                d.v[c] = back.pixel(x, y)[c];
+                            }
+                            const bool draw =
+                                !(keyed && rawValue(raw, x, y) == key) && composeReference(o, s, d, opacity);
+                            drawn.push_back(draw);
+                            for (int c = 0; c < 4; ++c) {
+                                mixed.pixel(x, y)[c] = static_cast<uint8_t>(o.v[c]);
+                            }
+                        }
+                    }
+                    TestImage stored(df, got.width, got.height, 0u, 0u, true);
+                    ASSERT_EQ(rawBlit(cpu.handle(), stored, mixed, 0u), LHAL_IF_V2_OK);
+                    for (uint32_t i = 0u; i < drawn.size(); ++i) {
+                        if (drawn[i]) {
+                            std::memcpy(want.pixel(i % got.width, i / got.width),
+                                        stored.pixel(i % got.width, i / got.width), df->bytes_per_pixel);
+                        }
+                    }
+
+                    ComposeParams params = ComposeParams{}.transform(flags);
+                    if (keyed) {
+                        params = params.colorKey(key);
+                    }
+                    if (opacity != 255u) {
+                        params = params.opacity(static_cast<uint8_t>(opacity));
+                    }
+                    ASSERT_EQ(rawCompose(cpu.handleWithCompose(), got, src, params), LHAL_IF_V2_OK);
+                    ASSERT_TRUE(got.bytes == want.bytes) << "formats " << sf->format_id << " -> " << df->format_id
+                                                         << " flags " << flags << " variant " << variant;
+                }
+            }
+        }
+    }
+}
+
+TEST(BlitterTest, ComposeRoundsExactlyForEveryAlphaAndColor)
+{
+    CpuBlitter cpu;
+    std::vector<uint8_t> fg(256u * 256u * 4u);
+    std::vector<uint8_t> bg(fg.size());
+    const ImageConstView src(fg.data(), lhal_if_v2_pixel_format_rgba8888(), 256u, 256u);
+    const ImageView dst(bg.data(), lhal_if_v2_pixel_format_rgba8888(), 256u, 256u);
+    for (uint32_t a = 0u; a < 256u; ++a) {
+        for (uint32_t back_alpha : {255u, a}) {  // opaque, and one translucent background per alpha
+            for (uint32_t i = 0u; i < 65536u; ++i) {
+                const uint8_t s = static_cast<uint8_t>(i >> 8);
+                const uint8_t d = static_cast<uint8_t>(i);
+                const uint8_t sp[4]{s, static_cast<uint8_t>(255u - s), d, static_cast<uint8_t>(a)};
+                const uint8_t dp[4]{d, d, s, static_cast<uint8_t>(back_alpha)};
+                std::memcpy(&fg[i * 4u], sp, 4u);
+                std::memcpy(&bg[i * 4u], dp, 4u);
+            }
+            const std::vector<uint8_t> before = bg;
+            ASSERT_EQ(cpu.handleWithCompose().compose(dst, src), LHAL_IF_V2_OK);
+            uint32_t wrong = 0u;
+            for (uint32_t i = 0u; i < 65536u; ++i) {
+                Rgba s{};
+                Rgba d{};
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    s.v[c] = fg[i * 4u + c];
+                    d.v[c] = before[i * 4u + c];
+                }
+                Rgba o = d;
+                composeReference(o, s, d, 255u);
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    wrong += bg[i * 4u + c] != o.v[c];
+                }
+            }
+            ASSERT_EQ(wrong, 0u) << "alpha " << a << " over " << back_alpha;
+        }
+    }
+}
+
+TEST(BlitterTest, ComposeOntoRgb565IsExactForEveryAlpha)
+{
+    CpuBlitter cpu;
+    constexpr uint32_t kCount = 256u * 64u;  // every source value over every green, red and blue level
+    std::vector<uint8_t> fg(kCount * 4u);
+    for (const bool big_endian : {false, true}) {
+        const auto format = big_endian ? lhal_if_v2_pixel_format_rgb565_be() : lhal_if_v2_pixel_format_rgb565_le();
+        const ImageConstView src(fg.data(), lhal_if_v2_pixel_format_rgba8888(), 256u, 64u);
+        std::vector<uint8_t> bg(kCount * 2u);
+        const ImageView dst(bg.data(), format, 256u, 64u);
+        const auto load = [&](uint32_t i) -> uint32_t {
+            return big_endian ? (bg[i * 2u] << 8) | bg[i * 2u + 1u] : bg[i * 2u] | (bg[i * 2u + 1u] << 8);
+        };
+        for (uint32_t a = 0u; a < 256u; ++a) {
+            std::vector<uint32_t> before(kCount);
+            for (uint32_t i = 0u; i < kCount; ++i) {
+                const uint32_t level = i >> 8;
+                before[i]            = ((level >> 1) << 11) | (level << 5) | (31u - (level >> 1));
+                const uint8_t hi     = static_cast<uint8_t>(before[i] >> 8);
+                const uint8_t lo     = static_cast<uint8_t>(before[i]);
+                bg[i * 2u]           = big_endian ? hi : lo;
+                bg[i * 2u + 1u]      = big_endian ? lo : hi;
+                const uint8_t p[4]{static_cast<uint8_t>(i), static_cast<uint8_t>(i), static_cast<uint8_t>(i),
+                                   static_cast<uint8_t>(a)};
+                std::memcpy(&fg[i * 4u], p, 4u);
+            }
+            ASSERT_EQ(cpu.handleWithCompose().compose(dst, src), LHAL_IF_V2_OK);
+            uint32_t wrong = 0u;
+            for (uint32_t i = 0u; i < kCount; ++i) {
+                const uint32_t r = before[i] >> 11;
+                const uint32_t g = (before[i] >> 5) & 63u;
+                const uint32_t b = before[i] & 31u;
+                const uint32_t s = i & 255u;
+                const Rgba d{{(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2), 255u}};
+                Rgba o{};
+                const bool draw     = composeReference(o, Rgba{{s, s, s, a}}, d, 255u);
+                const uint32_t want = draw ? ((o.v[0] >> 3) << 11) | ((o.v[1] >> 2) << 5) | (o.v[2] >> 3) : before[i];
+                wrong += load(i) != want;
+            }
+            ASSERT_EQ(wrong, 0u) << "alpha " << a << " big endian " << big_endian;
+        }
+    }
+}
+
+TEST(BlitterTest, ComposeArgumentsAndUnsupportedLeaveDstAlone)
+{
+    CpuBlitter cpu;
+    const BlitterHandle h = cpu.handleWithCompose();
+    std::array<uint8_t, 16> in{};
+    in.fill(0x5Au);
+    std::array<uint8_t, 16> out{};
+    const ImageConstView src(in.data(), lhal_if_v2_pixel_format_rgb565_le(), 4u, 2u);
+    const ImageView dst(out.data(), lhal_if_v2_pixel_format_rgb565_le(), 4u, 2u);
+    const auto expect = [&](const ComposeParams& p, lhal_if_v2_status_t st) {
+        EXPECT_EQ(h.compose(dst, src, p), st);
+        EXPECT_EQ(out, (std::array<uint8_t, 16>{}));
+    };
+    ComposeParams p;
+    p.raw.opacity = 1u;
+    expect(p, LHAL_IF_V2_INVALID_ARGUMENT);
+    p               = {};
+    p.raw.color_key = 1u;
+    expect(p, LHAL_IF_V2_INVALID_ARGUMENT);
+    p                 = {};
+    p.raw.reserved[2] = 1u;
+    expect(p, LHAL_IF_V2_INVALID_ARGUMENT);
+    p           = {};
+    p.raw.flags = 1u << 10;
+    expect(p, LHAL_IF_V2_INVALID_ARGUMENT);
+    expect(ComposeParams{}.colorKey(0x10000u), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(h.extCompose()->compose(h.raw().ctx, h.raw().token, &dst.raw, &src.raw, nullptr),
+              LHAL_IF_V2_INVALID_ARGUMENT);
+    expect(ComposeParams{}.transform(LHAL_IF_V2_BLITTER_FLAG_FAST), LHAL_IF_V2_UNSUPPORTED);
+    expect(ComposeParams{}.transform(LHAL_IF_V2_BLITTER_FLAG_ROT_90), LHAL_IF_V2_UNSUPPORTED);
+    expect(ComposeParams{}.opacity(0u), LHAL_IF_V2_OK);
+    expect(ComposeParams{}.colorKey(0x5A5Au), LHAL_IF_V2_OK);
+    const ImageConstView sub(in.data(), lhal_if_v2_pixel_format_gray4_msb(), 4u, 2u);
+    EXPECT_EQ(h.compose(dst, sub), LHAL_IF_V2_UNSUPPORTED);
+    EXPECT_EQ(h.compose(dst, sub, ComposeParams{}.colorKey(0x10u)), LHAL_IF_V2_INVALID_ARGUMENT);
+    const ImageConstView none(in.data(), lhal_if_v2_pixel_format_rgb565_le(), 0u, 0u, 8);
+    const ImageView nowhere(out.data(), lhal_if_v2_pixel_format_rgb565_le(), 0u, 0u, 8);
+    EXPECT_EQ(h.compose(nowhere, none), LHAL_IF_V2_OK);
+    EXPECT_EQ(h.compose(dst, none), LHAL_IF_V2_INVALID_ARGUMENT);
+    // The plain handle has no composition.
+    EXPECT_EQ(cpu.handle().extCompose(), nullptr);
+    EXPECT_EQ(cpu.handle().compose(dst, src), LHAL_IF_V2_UNSUPPORTED);
+    EXPECT_EQ(out, (std::array<uint8_t, 16>{}));
+    ASSERT_EQ(h.compose(dst, src), LHAL_IF_V2_OK);
+    EXPECT_EQ(out, in);
+}
+
+TEST(BlitterTest, FallbackRelaysComposeToWhicheverChildHasIt)
+{
+    static int synced;
+    synced          = 0;
+    const auto sync = [](void*, const lhal_if_v2_image_view_t*) -> lhal_if_v2_status_t {
+        ++synced;
+        return LHAL_IF_V2_OK;
+    };
+    CpuBlitter plain;
+    CpuBlitter composing;
+    std::array<uint8_t, 8> in{};
+    in.fill(0x77u);
+    std::array<uint8_t, 8> out{};
+    const ImageConstView src(in.data(), lhal_if_v2_pixel_format_rgb565_le(), 4u, 1u);
+    const ImageView dst(out.data(), lhal_if_v2_pixel_format_rgb565_le(), 4u, 1u);
+
+    FallbackBlitter neither(plain.handle(), composing.handle(), sync);
+    EXPECT_EQ(neither.handle().extCompose(), nullptr);
+    EXPECT_EQ(neither.handle().compose(dst, src), LHAL_IF_V2_UNSUPPORTED);
+
+    FallbackBlitter second(plain.handle(), composing.handleWithCompose(), sync);
+    ASSERT_EQ(second.handle().compose(dst, src), LHAL_IF_V2_OK);
+    EXPECT_EQ(out, in);
+    EXPECT_EQ(synced, 1);
+
+    out.fill(0u);
+    FallbackBlitter first(composing.handleWithCompose(), plain.handle(), sync);
+    ASSERT_EQ(first.handle().compose(dst, src), LHAL_IF_V2_OK);
+    EXPECT_EQ(out, in);
+    EXPECT_EQ(synced, 1);  // written by the primary itself
+    EXPECT_EQ(first.handle().compose(dst, src, ComposeParams{}.transform(LHAL_IF_V2_BLITTER_FLAG_FAST)),
+              LHAL_IF_V2_UNSUPPORTED);
+    ComposeParams broken;
+    broken.raw.opacity = 1u;
+    EXPECT_EQ(second.handle().compose(dst, src, broken), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(synced, 1);
+
+    // Pending asynchronous work of the primary finishes before the CPU reads `dst`.
+    FakeAsyncBlitter hw;
+    FallbackBlitter async_first(hw.handle(), composing.handleWithCompose());
+    EXPECT_EQ(async_first.handle().compose(dst, src, broken), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(hw.wait_calls, 0);  // a bad call does not block
+    ASSERT_EQ(async_first.handle().compose(dst, src), LHAL_IF_V2_OK);
+    EXPECT_EQ(hw.wait_calls, 1);
+
+    // A primary that offers compose() but rejects this call hands it to the fallback.
+    static int rejected;
+    rejected = 0;
+    static const lhal_if_v2_blitter_ext_compose_t reject_ext{
+        [](void*, uint64_t, const lhal_if_v2_image_view_t*, const lhal_if_v2_image_const_view_t*,
+           const lhal_if_v2_compose_params_t*) -> lhal_if_v2_status_t {
+            ++rejected;
+            return LHAL_IF_V2_UNSUPPORTED;
+        }};
+    const lhal_if_v2_blitter_ops_t reject_ops{plain.handle().raw().ops->get_info, plain.handle().raw().ops->blit,
+                                              nullptr, [](void*, uint64_t, uint32_t id) -> const void* {
+                                                  return id == LHAL_IF_V2_BLITTER_EXT_COMPOSE ? &reject_ext : nullptr;
+                                              }};
+    out.fill(0u);
+    synced = 0;
+    FallbackBlitter relayed(BlitterHandle{{&plain, &reject_ops, 1u}}, composing.handleWithCompose(), sync);
+    ASSERT_EQ(relayed.handle().compose(dst, src), LHAL_IF_V2_OK);
+    EXPECT_EQ(rejected, 1);
+    EXPECT_EQ(synced, 1);
+    EXPECT_EQ(out, in);
+}
+
+TEST(BlitterTest, FastFlagKeepsUpperBitsOnly)
+{
+    CpuBlitter cpu;
+    const std::array<uint8_t, 4> white{{0xFFu, 0xFFu, 0xFFu, 0xFFu}};
+    const ImageConstView src(white.data(), lhal_if_v2_pixel_format_rgb565_le(), 2u, 1u);
+    std::array<uint8_t, 6> rgb{};
+    const ImageView dst(rgb.data(), lhal_if_v2_pixel_format_rgb888(), 2u, 1u);
+    ASSERT_EQ(cpu.handle().blit(dst, src, LHAL_IF_V2_BLITTER_FLAG_FAST), LHAL_IF_V2_OK);
+    EXPECT_EQ(rgb[0] & 0xF8u, 0xF8u);
+    EXPECT_EQ(rgb[1] & 0xFCu, 0xFCu);
+    EXPECT_NE(rgb[0], 0xFFu);  // the cheaper widening was really chosen
+    ASSERT_EQ(cpu.handle().blit(dst, src), LHAL_IF_V2_OK);
+    EXPECT_EQ(rgb[0], 0xFFu);
 }
 
 int main(int argc, char** argv)
