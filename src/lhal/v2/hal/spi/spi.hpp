@@ -296,18 +296,21 @@ using BusConfig = IBusConfig;
   @brief Pin + intent acquire request for the logical acquire path.
 
   Portable acquire uses the build-selected provider. Logical acquire
-  gives the wiring (CLK / MOSI / MISO, the
-  3-wire core that is the bus identity) plus an `AllocationIntent` (built through
+  gives the wiring (CLK / MOSI / MISO, plus optional `pin_d2` / `pin_d3` for
+  QSPI) plus an `AllocationIntent` (built through
   the kind helpers below, e.g. `spi::requireHardware()`) and lets the factory
-  pick hardware vs software at commit time. Identity is still the three core
-  pins alone; the intent is not an identity field, so the same wiring with a
-  different intent is still one bus.
+  pick hardware vs software at commit time. Identity uses the 3 core pins when
+  both `pin_d2` and `pin_d3` are unset (`< 0`), or 5 pins when either is set;
+  the intent is not an identity field, so the same wiring with a different
+  intent is still one bus.
  */
 struct LogicalBusConfig {
     types::gpio_number_t pin_clk  = -1;
     types::gpio_number_t pin_mosi = -1;
     types::gpio_number_t pin_miso = -1;
-    types::AllocationIntent intent{};  ///< Capability-based allocation request (HW/SW tier + controller).
+    types::gpio_number_t pin_d2   = -1;  ///< Optional QSPI data2 (WP).
+    types::gpio_number_t pin_d3   = -1;  ///< Optional QSPI data3 (HD).
+    types::AllocationIntent intent{};    ///< Capability-based allocation request (HW/SW tier + controller).
 
     constexpr LogicalBusConfig()
     {
@@ -350,6 +353,32 @@ struct LogicalBusConfig {
     constexpr LogicalBusConfig setPinMiso(types::gpio_number_t value) &&
     {
         return std::move(setPinMiso(value));
+    }
+
+    /*! @brief Set the QSPI data2 pin. */
+    constexpr LogicalBusConfig& setPinD2(types::gpio_number_t value) &
+    {
+        pin_d2 = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr LogicalBusConfig setPinD2(types::gpio_number_t value) &&
+    {
+        return std::move(setPinD2(value));
+    }
+
+    /*! @brief Set the QSPI data3 pin. */
+    constexpr LogicalBusConfig& setPinD3(types::gpio_number_t value) &
+    {
+        pin_d3 = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr LogicalBusConfig setPinD3(types::gpio_number_t value) &&
+    {
+        return std::move(setPinD3(value));
     }
 
     /*! @brief Set the bus allocation intent. */
@@ -982,10 +1011,10 @@ constexpr bool validTransferShape(const MasterAccessConfig& cfg, const TransferD
 }
 
 /*!
-  @brief Local backends implement single-lane transfers with D/C on a pin.
+  @brief Shapes that a backend without multi-lane support must reject.
 
-  Multi-lane phases and the in-band D/C bit are valid shapes that no local
-  backend drives yet; they must fail with `UNSUPPORTED` before any clock.
+  Multi-lane phases and the in-band D/C bit are valid shapes; a backend that
+  does not drive them must fail with `UNSUPPORTED` before any clock.
  */
 constexpr bool unimplementedTransferShape(const MasterAccessConfig& cfg, const TransferDesc& desc)
 {
@@ -1565,20 +1594,30 @@ struct BusTraits {
         cfg.pin_clk  = logical.pin_clk;
         cfg.pin_mosi = logical.pin_mosi;
         cfg.pin_miso = logical.pin_miso;
+        cfg.pin_d2   = logical.pin_d2;
+        cfg.pin_d3   = logical.pin_d3;
     }
     static void fillLogical(LogicalBusConfig& out, const IBusConfig& cfg)
     {
         out.pin_clk  = cfg.pin_clk;
         out.pin_mosi = cfg.pin_mosi;
         out.pin_miso = cfg.pin_miso;
+        out.pin_d2   = cfg.pin_d2;
+        out.pin_d3   = cfg.pin_d3;
     }
     static bus::ResourceKey identityFromConfig(const IBusConfig& cfg)
     {
-        return bus::ResourceKey::fromPins(KIND, {cfg.pin_clk, cfg.pin_mosi, cfg.pin_miso});
+        if (cfg.pin_d2 < 0 && cfg.pin_d3 < 0) {
+            return bus::ResourceKey::fromPins(KIND, {cfg.pin_clk, cfg.pin_mosi, cfg.pin_miso});
+        }
+        return bus::ResourceKey::fromPins(KIND, {cfg.pin_clk, cfg.pin_mosi, cfg.pin_miso, cfg.pin_d2, cfg.pin_d3});
     }
     static bus::ResourceKey identityFromLogical(const LogicalBusConfig& req)
     {
-        return bus::ResourceKey::fromPins(KIND, {req.pin_clk, req.pin_mosi, req.pin_miso});
+        if (req.pin_d2 < 0 && req.pin_d3 < 0) {
+            return bus::ResourceKey::fromPins(KIND, {req.pin_clk, req.pin_mosi, req.pin_miso});
+        }
+        return bus::ResourceKey::fromPins(KIND, {req.pin_clk, req.pin_mosi, req.pin_miso, req.pin_d2, req.pin_d3});
     }
     /*! @brief Wiring rule for native policies: the clock pin names the
                wiring (data pins are optional); any data pin (`pin_mosi`,

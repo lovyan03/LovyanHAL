@@ -14,6 +14,7 @@ inline constexpr BoardId kM5Stack       = 1u;
 inline constexpr BoardId kM5StackCore2  = 2u;
 inline constexpr BoardId kM5Tough       = 8u;
 inline constexpr BoardId kM5StackCoreS3 = 10u;
+inline constexpr BoardId kM5StopWatch   = 30u;
 inline constexpr BoardId kM5CoreP4X     = 31u;
 }  // namespace board_id
 

@@ -2366,6 +2366,102 @@ TEST(EspidfSpiMaster, DummyCyclesUseTheDriverDummyPhase)
     EXPECT_EQ(driver.data_lengths, (std::vector<std::pair<size_t, size_t>>{{0, 24}}));
 }
 
+TEST(EspidfSpiMaster, QspiBusSupports114TransfersAndRejectsUnsupportedShapes)
+{
+    auto qcfg = busConfig();
+    qcfg.setPinD2(46).setPinD3(45);
+
+    Harness harness{
+        accessConfig().setDataPath(spi::DataPath::HalfDuplex).setDcMode(spi::DcMode::None).setFreq(40000000u), qcfg};
+    auto& driver = lhal_hostharness::fakeSpiMaster();
+    EXPECT_EQ(driver.bus_flags, SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_QUAD);
+    EXPECT_EQ(driver.bus_quadwp_io_num, 46);
+    EXPECT_EQ(driver.bus_quadhd_io_num, 45);
+
+    std::vector<uint8_t> pixels(1500u, 0xABu);
+    spi::TransferDesc desc{};
+    desc.command_bytes = 1u;
+    desc.command       = 0x32u;
+    desc.address_bytes = 3u;
+    desc.address       = 0x002C00u;
+    desc.setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Quad);
+
+    driver.tx_flags.clear();
+    auto res = harness.accessor.transfer(desc, {pixels.data(), pixels.size()}, {});
+    ASSERT_TRUE(res.has_value()) << "qspi err=" << error::toString(res.error());
+    EXPECT_EQ(res->tx, pixels.size());
+    // Join the async TX-only transfer so queued data chunks invoke captureSpiMasterData().
+    ASSERT_TRUE(harness.accessor.endAccess().has_value());
+    ASSERT_TRUE(harness.accessor.beginAccess().has_value());
+    // cmd (1-line), addr (1-line), then multi-chunk 4-line QIO data (> 1280 B).
+    ASSERT_GE(driver.tx_flags.size(), 4u);
+    EXPECT_EQ(driver.tx_flags[0] & (SPI_TRANS_MODE_DIO | SPI_TRANS_MODE_QIO), 0u);
+    EXPECT_EQ(driver.tx_flags[1] & (SPI_TRANS_MODE_DIO | SPI_TRANS_MODE_QIO), 0u);
+    for (size_t i = 2u; i < driver.tx_flags.size(); ++i) {
+        EXPECT_NE(driver.tx_flags[i] & SPI_TRANS_MODE_QIO, 0u);
+    }
+
+    // Small <= 4 B QIO write also sets SPI_TRANS_MODE_QIO.
+    const std::array<uint8_t, 2> tiny{0x12u, 0x34u};
+    spi::TransferDesc tiny_desc{};
+    tiny_desc.setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Quad);
+    driver.tx_flags.clear();
+    ASSERT_TRUE(harness.accessor.transfer(tiny_desc, {tiny.data(), tiny.size()}, {}).has_value());
+    ASSERT_EQ(driver.tx_flags.size(), 1u);
+    EXPECT_NE(driver.tx_flags[0] & SPI_TRANS_MODE_QIO, 0u);
+
+    // Octal is rejected before touching the wire.
+    spi::TransferDesc octal_desc{};
+    octal_desc.setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Octal);
+    const auto rejected = harness.accessor.transfer(octal_desc, {tiny.data(), tiny.size()}, {});
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::UNSUPPORTED);
+}
+
+TEST(EspidfSpiMaster, DualNeedsAnOutputCapableMiso)
+{
+    const std::array<uint8_t, 2> tx{0x12u, 0x34u};
+    spi::TransferDesc desc{};
+    desc.setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Dual);
+    for (const bool input_only : {false, true}) {
+        SCOPED_TRACE(input_only);
+        lhal_hostharness::gpioInputOnlyMask = input_only ? (uint64_t{1} << busConfig().pin_miso) : 0u;
+        Harness harness{accessConfig().setDataPath(spi::DataPath::HalfDuplex)};
+        lhal_hostharness::gpioInputOnlyMask = 0u;
+        auto& driver                        = lhal_hostharness::fakeSpiMaster();
+        driver.tx_flags.clear();
+        const auto sent = harness.accessor.transfer(desc, {tx.data(), tx.size()}, {});
+        if (input_only) {
+            ASSERT_FALSE(sent.has_value());
+            EXPECT_EQ(sent.error(), error::error_t::UNSUPPORTED);
+            EXPECT_TRUE(driver.tx_flags.empty());
+        } else {
+            ASSERT_TRUE(sent.has_value());
+            ASSERT_EQ(driver.tx_flags.size(), 1u);
+            EXPECT_NE(driver.tx_flags[0] & SPI_TRANS_MODE_DIO, 0u);
+        }
+    }
+}
+
+TEST(EspidfSpiMaster, FullDuplexRejectsQuadTransfer)
+{
+    auto qcfg = busConfig();
+    qcfg.setPinD2(46).setPinD3(45);
+    Harness harness{accessConfig().setDataPath(spi::DataPath::FullDuplex), qcfg};
+    const std::array<uint8_t, 2> tx{0x11u, 0x22u};
+    spi::TransferDesc quad{};
+    quad.setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Quad);
+    const auto res = harness.accessor.transfer(quad, {tx.data(), tx.size()}, {});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error(), error::error_t::INVALID_ARGUMENT);
+
+    // A 3-pin bus (without D2/D3) in HalfDuplex mode reports UNSUPPORTED for Quad.
+    Harness narrow{accessConfig().setDataPath(spi::DataPath::HalfDuplex).setDcMode(spi::DcMode::None), busConfig()};
+    const auto res2 = narrow.accessor.transfer(quad, {tx.data(), tx.size()}, {});
+    ASSERT_FALSE(res2.has_value());
+    EXPECT_EQ(res2.error(), error::error_t::UNSUPPORTED);
+}
+
 TEST(EspidfSpiMaster, BeginOperationConfiguresCsAndAccessorDcViaGpioConfig)
 {
     lhal_hostharness::gpioConfiguredMask = 0;

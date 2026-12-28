@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <lhal/v2/boards/auto_detect.hpp>
 #include <lhal/v2/boards/m5stack/candidates.hpp>
+#include <lhal/v2/boards/m5stack/esp32s3/stopwatch.hpp>
 #include <lhal/v2/boards/m5stack/i2c_util.hpp>
 #include <lhal/v2/hal/i2c/virtual_bus.hpp>
 #include "support/gtest_watchdog.hpp"
@@ -73,7 +74,7 @@ struct alignas(32) Fake : BoardDevices {
                 d.write_rect = [](void*, uint64_t, uint16_t, uint16_t, const lhal_if_v2_image_const_view_t*,
                                   uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
                 d.flush      = [](void*, uint64_t, const lhal_if_v2_image_rect_t*, uint32_t,
-                             uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
+                                  uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
                 return d;
             }();
             display_ = lhal_if_v2_display_handle_t{this, &displayOps, 2};
@@ -359,7 +360,7 @@ TEST(BoardProbe, IndependentAddressCheckAndSharedBusLifetime)
     auto token        = registry.acquireOrFind(domain, kind, v2::bus::BusRole::Master, key,
                                                [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
                                             return std::unique_ptr<v2::bus::IBus>(std::move(fake));
-                                        });
+                                               });
     ASSERT_TRUE(token.has_value());
     auto run           = [&] { return m5stack::probeIds(hal, 21, 22, 400000, {{0x58, 0x10, 0x23}}); };
     wire->addressError = Error::I2C_NO_ACK;
@@ -616,7 +617,7 @@ TEST(BoardHelpers, ProbeAxpPmicClassifiesIdsAndPreservesSharedBus)
     auto token        = registry.acquireOrFind(domain, kind, v2::bus::BusRole::Master, key,
                                                [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
                                             return std::unique_ptr<v2::bus::IBus>(std::move(fake));
-                                        });
+                                               });
     ASSERT_TRUE(token.has_value());
 
     wire->axpId = 0x03u;
@@ -633,6 +634,148 @@ TEST(BoardHelpers, ProbeAxpPmicClassifiesIdsAndPreservesSharedBus)
     wire->readError    = Error::OK;
     wire->addressError = Error::I2C_BUS_ERROR;
     EXPECT_EQ(m5stack::probeAxpPmic(hal), Result::Indeterminate);
+
+    EXPECT_EQ(closes, 0);
+    EXPECT_TRUE(hal.I2C.close(v2::i2c::BusHandle{token.value()}).has_value());
+    EXPECT_EQ(closes, 1);
+    EXPECT_TRUE(hal.end().has_value());
+}
+
+TEST(BoardHelpers, StopWatchProbeColdBootSafeWithoutIoe1)
+{
+    struct SwI2cBus final : v2::i2c::IBus {
+        SwI2cBus()
+        {
+            _config.setPinScl(48).setPinSda(47);
+        }
+        bool ack_32       = true;
+        bool ack_68       = true;
+        bool ack_6e       = true;
+        bool ack_15       = true;
+        bool ack_5a       = false;
+        bool ack_38       = false;
+        uint16_t pm1      = 0x2050u;
+        int pm1_nack_once = 0;
+        int* closeCnt     = nullptr;
+
+        v2::bus::CloseOutcome closeBackend() override
+        {
+            if (closeCnt) ++(*closeCnt);
+            return v2::bus::CloseOutcome::success();
+        }
+        v2::result_t<void> beginOperationBackend(v2::bus::OperationContext<v2::i2c::MasterAccessConfig>&) override
+        {
+            return {};
+        }
+        v2::result_t<void> recoverAccessBackend(const v2::bus::OperationRuntime&) override
+        {
+            return {};
+        }
+        v2::result_t<void> endOperationBackend(v2::bus::OperationContext<v2::i2c::MasterAccessConfig>& ctx) override
+        {
+            ctx.runtime.ending = v2::bus::EndState::Released;
+            return {};
+        }
+        v2::result_t<void> transferBackend(v2::bus::OperationContext<v2::i2c::MasterAccessConfig>& ctx,
+                                           const v2::i2c::TransferDesc& desc, v2::data::Source*, size_t,
+                                           v2::data::Sink* dst, size_t rx_len) override
+        {
+            ctx.runtime.ending = v2::bus::EndState::Released;
+            totals             = {};
+            if (desc.isIndependentProbe()) {
+                bool ack = false;
+                switch (ctx.config.address) {
+                    case 0x32u:
+                        ack = ack_32;
+                        break;
+                    case 0x68u:
+                        ack = ack_68;
+                        break;
+                    case 0x6Eu:
+                        if (pm1_nack_once > 0) {
+                            --pm1_nack_once;
+                            ack = false;
+                        } else {
+                            ack = ack_6e;
+                        }
+                        break;
+                    case 0x15u:
+                        ack = ack_15;
+                        break;
+                    case 0x5Au:
+                        ack = ack_5a;
+                        break;
+                    case 0x38u:
+                        ack = ack_38;
+                        break;
+                    default:
+                        ack = false;
+                        break;  // IOE1 (0x4F) absent during cold boot!
+                }
+                if (!ack) return v2::make_unexpected(Error::I2C_NO_ACK);
+                return {};
+            }
+            if (ctx.config.address == 0x6Eu && dst != nullptr && rx_len == 2u) {
+                auto buf = dst->reserve(2u);
+                if (!buf.has_value()) return v2::make_unexpected(buf.error());
+                buf->data[0] = static_cast<uint8_t>(pm1 & 0xFFu);
+                buf->data[1] = static_cast<uint8_t>(pm1 >> 8);
+                totals       = {0, 2};
+                return dst->commit(2u);
+            }
+            return {};
+        }
+        v2::result_t<v2::bus::TransferTotals> waitTransferBackend(
+            v2::bus::OperationContext<v2::i2c::MasterAccessConfig>&) override
+        {
+            return totals;
+        }
+        v2::bus::TransferTotals totals{};
+        bool transferBusyBackend(v2::bus::OperationContext<v2::i2c::MasterAccessConfig>&) override
+        {
+            return false;
+        }
+        const char* backendName() const override
+        {
+            return "mock_sw_i2c";
+        }
+    };
+
+    Hal hal;
+    ASSERT_TRUE(hal.begin().has_value());
+    auto& registry    = v2::bus::GlobalBusRegistry::instance();
+    const auto domain = hal.resourceDomain().ownerDomainId();
+    const auto kind   = v2::types::bus_kind_t::I2C;
+    const auto key    = v2::bus::ResourceKey::fromPins(kind, {48, 47});
+    int closes        = 0;
+    auto fake         = std::make_unique<SwI2cBus>();
+    auto* wire        = fake.get();
+    wire->closeCnt    = &closes;
+    auto token        = registry.acquireOrFind(domain, kind, v2::bus::BusRole::Master, key,
+                                               [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
+                                            return std::unique_ptr<v2::bus::IBus>(std::move(fake));
+                                               });
+    ASSERT_TRUE(token.has_value());
+
+    // CST820 (0x15) matches even without IOE1 (0x4F) responding.
+    EXPECT_EQ(m5stack::StopWatch::probe(hal), Result::Match);
+    // Transient NACK on initial PM1 (0x6E) probe is retried and still matches.
+    wire->pm1_nack_once = 1;
+    EXPECT_EQ(m5stack::StopWatch::probe(hal), Result::Match);
+    EXPECT_EQ(wire->pm1_nack_once, 0);
+    // CST9217 (0x5A) matches too.
+    wire->ack_15 = false;
+    wire->ack_5a = true;
+    EXPECT_EQ(m5stack::StopWatch::probe(hal), Result::Match);
+    // PaperMono (0x38) is NoMatch.
+    wire->ack_5a = false;
+    wire->ack_38 = true;
+    EXPECT_EQ(m5stack::StopWatch::probe(hal), Result::NoMatch);
+    // Wrong PM1 ID is NoMatch.
+    wire->ack_38 = false;
+    wire->ack_15 = true;
+    wire->pm1    = 0x1234u;
+    EXPECT_EQ(m5stack::StopWatch::probe(hal), Result::NoMatch);
 
     EXPECT_EQ(closes, 0);
     EXPECT_TRUE(hal.I2C.close(v2::i2c::BusHandle{token.value()}).has_value());

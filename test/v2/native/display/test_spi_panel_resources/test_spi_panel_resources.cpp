@@ -8,6 +8,8 @@
 // reaches the same stub pins, so which domain a panel uses is told apart by
 // its allocator's temp-release count.
 #include <LovyanHAL_v2.hpp>
+#include <lhal/v2/hal/display/aligned_framebuffer.hpp>
+#include <lhal/v2/hal/display/panels/co5300.hpp>
 #include <lhal/v2/hal/display/panels/ili9342.hpp>
 #include <gtest/gtest.h>
 #include "support/default_hal.hpp"
@@ -766,6 +768,177 @@ TEST(SpiPanelResources, HardwareResetInvalidatesWindowChecksStickyAndDrainsAsync
     (void)disp.handle().endAccess();
 
     disp.end();
+    EXPECT_TRUE(hal.SPI.close(bus).has_value());
+    EXPECT_TRUE(hal.end().has_value());
+}
+
+TEST(Co5300AndAlignedFb, FramingAlignmentAndBacklight)
+{
+    struct QspiRec {
+        uint8_t cmd_bytes  = 0u;
+        uint32_t cmd       = 0u;
+        uint8_t addr_bytes = 0u;
+        uint32_t addr      = 0u;
+        v2::spi::PhaseWidths widths{};
+        std::vector<uint8_t> tx;
+    };
+    struct QspiBus final : v2::spi::IBus {
+        std::vector<QspiRec> recs;
+        v2::bus::CloseOutcome closeBackend() override
+        {
+            return v2::bus::CloseOutcome::success();
+        }
+        v2::result_t<void> beginOperationBackend(v2::bus::OperationContext<v2::spi::MasterAccessConfig>&) override
+        {
+            return {};
+        }
+        v2::result_t<void> recoverAccessBackend(const v2::bus::OperationRuntime&) override
+        {
+            return {};
+        }
+        v2::result_t<void> endOperationBackend(v2::bus::OperationContext<v2::spi::MasterAccessConfig>&) override
+        {
+            return {};
+        }
+        v2::result_t<void> transferBackend(v2::bus::OperationContext<v2::spi::MasterAccessConfig>& ctx,
+                                           const v2::spi::TransferDesc& desc, v2::data::Source* src, size_t tx_len,
+                                           v2::data::Sink*, size_t) override
+        {
+            QspiRec r{};
+            r.cmd_bytes  = desc.command_bytes;
+            r.cmd        = desc.command;
+            r.addr_bytes = desc.address_bytes;
+            r.addr       = desc.address;
+            r.widths     = desc.override_line_widths ? desc.line_widths : ctx.config.line_widths;
+            if (src != nullptr && tx_len > 0u) {
+                while (r.tx.size() < tx_len) {
+                    auto p = src->peek(tx_len - r.tx.size());
+                    if (!p.has_value()) return v2::make_unexpected(p.error());
+                    if (p->size == 0u) break;
+                    r.tx.insert(r.tx.end(), p->data, p->data + p->size);
+                    (void)src->advance(p->size);
+                }
+            }
+            recs.push_back(std::move(r));
+            return {};
+        }
+        v2::result_t<v2::bus::TransferTotals> waitTransferBackend(
+            v2::bus::OperationContext<v2::spi::MasterAccessConfig>&) override
+        {
+            return v2::bus::TransferTotals{};
+        }
+        bool transferBusyBackend(v2::bus::OperationContext<v2::spi::MasterAccessConfig>&) override
+        {
+            return false;
+        }
+        const char* backendName() const override
+        {
+            return "mock_qspi";
+        }
+    };
+
+    v2::ResourceDomain domain;
+    v2::Hal hal{domain};
+    ASSERT_TRUE(hal.begin().has_value());
+    auto& reg      = v2::bus::GlobalBusRegistry::instance();
+    const auto key = v2::bus::ResourceKey::fromPins(v2::types::bus_kind_t::SPI, {40, 41, 42, 46, 45});
+    auto fake      = std::make_unique<QspiBus>();
+    auto* wire     = fake.get();
+    auto token = reg.acquireOrFind(domain.ownerDomainId(), v2::types::bus_kind_t::SPI, v2::bus::BusRole::Master, key,
+                                   [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
+                                       return std::unique_ptr<v2::bus::IBus>(std::move(fake));
+                                   });
+    ASSERT_TRUE(token.has_value());
+    v2::spi::BusHandle bus{token.value()};
+
+    using v2::display::AlignedFramebufferDisplay;
+    using v2::display::panels::co5300::Co5300Config;
+    using v2::display::panels::co5300::Co5300QspiDisplay;
+
+    Co5300QspiDisplay panel;
+    Co5300Config cfg{};
+    cfg.setPinCs(39).setSize(16u, 16u).setOffset(6u, 0u).withAllocator(&domain.memory());
+    ASSERT_EQ(panel.begin(bus, cfg), LHAL_IF_V2_OK);
+
+    lhal_if_v2_display_info_t pinfo{};
+    ASSERT_EQ(panel.handle().getInfo(pinfo), LHAL_IF_V2_OK);
+    EXPECT_EQ(pinfo.align_x, 2u);
+    EXPECT_EQ(pinfo.align_y, 1u);
+    EXPECT_NE(pinfo.caps & LHAL_IF_V2_DISPLAY_CAP_POWER, 0u);
+
+    // Odd X / odd W rejected on direct Co5300QspiDisplay.
+    EXPECT_EQ(panel.handle().fillRect({1u, 0u, 4u, 4u}, 0xFFFFu), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(panel.handle().fillRect({0u, 0u, 3u, 4u}, 0xFFFFu), LHAL_IF_V2_INVALID_ARGUMENT);
+
+    // BacklightHandle emits 0x51 with scaled byte.
+    auto bl = panel.backlightHandle();
+    ASSERT_TRUE(bl.valid());
+    wire->recs.clear();
+    ASSERT_EQ(bl.setLevel(41120u), LHAL_IF_V2_OK);  // ~0xA0
+    ASSERT_EQ(wire->recs.size(), 1u);
+    EXPECT_EQ(wire->recs[0].cmd, 0x02u);
+    EXPECT_EQ(wire->recs[0].addr, 0x005100u);
+    ASSERT_EQ(wire->recs[0].tx.size(), 1u);
+    EXPECT_EQ(wire->recs[0].tx[0], 0xA0u);
+    uint16_t got_lvl = 0u;
+    EXPECT_EQ(bl.getLevel(got_lvl), LHAL_IF_V2_OK);
+    EXPECT_EQ(got_lvl, 41120u);
+
+    // AlignedFramebufferDisplay exposes align_x=1, align_y=1 and expands X only on flush.
+    std::vector<uint8_t> fb_mem(16u * 16u * 2u, 0u);
+    AlignedFramebufferDisplay afb;
+    ASSERT_EQ(afb.begin(panel.handle(), fb_mem.data()), LHAL_IF_V2_OK);
+    lhal_if_v2_display_info_t ainfo{};
+    ASSERT_EQ(afb.handle().getInfo(ainfo), LHAL_IF_V2_OK);
+    EXPECT_EQ(ainfo.align_x, 1u);
+    EXPECT_EQ(ainfo.align_y, 1u);
+    EXPECT_NE(ainfo.caps & LHAL_IF_V2_DISPLAY_CAP_DIRECT_FB, 0u);
+    EXPECT_NE(ainfo.caps & LHAL_IF_V2_DISPLAY_CAP_POWER, 0u);
+
+    // Fill odd X=3, odd W=3, odd Y=5, odd H=3 -> flush expands X to [2..5] (w=4), keeps Y [5..7] (h=3).
+    ASSERT_EQ(afb.handle().fillRect({3u, 5u, 3u, 3u}, 0x00F8u), LHAL_IF_V2_OK);
+    wire->recs.clear();
+    ASSERT_EQ(afb.handle().flush(), LHAL_IF_V2_OK);
+    ASSERT_GE(wire->recs.size(), 3u);
+    // CASET (0x2A) = offset_x(6)+2 .. 6+5 = 8..11
+    EXPECT_EQ(wire->recs[0].addr, 0x002A00u);
+    EXPECT_EQ(wire->recs[0].tx, (std::vector<uint8_t>{0x00u, 8u, 0x00u, 11u}));
+    // RASET (0x2B) = 5..7 (unexpanded on Y)
+    EXPECT_EQ(wire->recs[1].addr, 0x002B00u);
+    EXPECT_EQ(wire->recs[1].tx, (std::vector<uint8_t>{0x00u, 5u, 0x00u, 7u}));
+    // Pixel write uses 1-1-4 QSPI (0x32, 0x002C00, Quad data).
+    EXPECT_EQ(wire->recs[2].cmd, 0x32u);
+    EXPECT_EQ(wire->recs[2].addr, 0x002C00u);
+    EXPECT_EQ(wire->recs[2].widths.command, v2::spi::LaneWidth::Single);
+    EXPECT_EQ(wire->recs[2].widths.address, v2::spi::LaneWidth::Single);
+    EXPECT_EQ(wire->recs[2].widths.data, v2::spi::LaneWidth::Quad);
+    EXPECT_EQ(wire->recs[2].tx.size(), 4u * 3u * 2u);
+
+    // EXT_POWER forwarded through AlignedFramebufferDisplay.
+    auto* pwr = afb.handle().extPower();
+    ASSERT_NE(pwr, nullptr);
+    wire->recs.clear();
+    EXPECT_EQ(pwr->set_brightness(afb.handle().raw.ctx, afb.handle().raw.token, 0u), LHAL_IF_V2_OK);
+    ASSERT_EQ(wire->recs.size(), 1u);
+    EXPECT_EQ(wire->recs[0].addr, 0x005100u);
+    EXPECT_EQ(wire->recs[0].tx, (std::vector<uint8_t>{0x00u}));
+
+    // FLUSH_NO_PRESENT drains target without presenting or clearing dirty rect.
+    ASSERT_EQ(afb.handle().fillRect({2u, 2u, 2u, 2u}, 0xFFFFu), LHAL_IF_V2_OK);
+    ASSERT_TRUE(afb.hasDirtyRect());
+    wire->recs.clear();
+    EXPECT_EQ(afb.handle().flush(nullptr, 0u, LHAL_IF_V2_DISPLAY_FLUSH_NO_PRESENT), LHAL_IF_V2_OK);
+    EXPECT_TRUE(wire->recs.empty());
+    EXPECT_TRUE(afb.hasDirtyRect());
+
+    // Negative CS pin is rejected by attach().
+    Co5300QspiDisplay bad_panel;
+    Co5300Config bad_cfg{};
+    bad_cfg.setPinCs(-1).setFreqHz(40000000u).setSize(16u, 16u);
+    EXPECT_EQ(bad_panel.attach(bus, bad_cfg), LHAL_IF_V2_INVALID_ARGUMENT);
+
+    afb.end();
+    panel.end();
     EXPECT_TRUE(hal.SPI.close(bus).has_value());
     EXPECT_TRUE(hal.end().has_value());
 }

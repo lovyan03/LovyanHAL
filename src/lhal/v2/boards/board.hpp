@@ -36,7 +36,7 @@ inline constexpr BoardId kBoardIdUnknown = 0u;
 
 enum class PmicKind : uint8_t { Unknown = 0, Axp192, Axp2101, Pm1 };
 /// `Ili9342Default` covers ILI9342 panels that did not respond to the E read-back key.
-enum class PanelKind : uint8_t { Unknown = 0, Ili9342Default, Ili9342E, St7102 };
+enum class PanelKind : uint8_t { Unknown = 0, Ili9342Default, Ili9342E, St7102, Co5300 };
 
 // Each supported board has one panel, one optional backlight, and one optional touch controller.
 // Slot diagnostics remain available even if discovery omits a device.

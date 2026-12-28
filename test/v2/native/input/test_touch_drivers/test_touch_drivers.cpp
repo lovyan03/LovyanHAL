@@ -2,6 +2,8 @@
 #include <gtest/gtest.h>
 #include <lhal/v2/hal/input/touch_chsc6540.hpp>
 #include <lhal/v2/hal/input/touch_cst3530.hpp>
+#include <lhal/v2/hal/input/touch_cst816s.hpp>
+#include <lhal/v2/hal/input/touch_cst9217.hpp>
 #include <lhal/v2/hal/input/touch_ft5x06.hpp>
 #include "support/gtest_watchdog.hpp"
 #include <deque>
@@ -671,6 +673,109 @@ TEST_F(Drivers, Chsc6540SinglePointWithoutIntCallback)
     EXPECT_EQ(p[0].x, 0x022);
     EXPECT_EQ(p[0].y, 0x033);
     chsc.end();
+}
+
+TEST_F(Drivers, Cst816sSleepNackAndContactDecode)
+{
+    Cst816sTouch cst8;
+    Cst816sConfig cfg{};
+    cfg.lock_wait_us     = 0u;
+    cfg.max_x            = 233;
+    cfg.max_y            = 233;
+    cfg.allow_sleep_nack = true;
+
+    // Sleep NACK during begin() is allowed when allow_sleep_nack is true.
+    steps.push_back({0x15u, {0x00u, 0x00u}, {}, LHAL_IF_V2_I2C_NO_ACK});
+    ASSERT_EQ(cst8.begin(bus(), cfg), LHAL_IF_V2_OK);
+    auto h = cst8.handle();
+    ASSERT_EQ(h.getInfo(info), LHAL_IF_V2_OK);
+    EXPECT_EQ(info.max_points, 1u);
+    EXPECT_EQ(info.max_x, 233);
+
+    // First idle NACK emits count=0; second becomes WOULD_BLOCK.
+    steps.push_back({0x15u, {0x00u, 0x00u}, {}, LHAL_IF_V2_I2C_NO_ACK});
+    ASSERT_EQ(read(h), LHAL_IF_V2_OK);
+    EXPECT_EQ(f.count, 0u);
+    steps.push_back({0x15u, {0x00u, 0x00u}, {}, LHAL_IF_V2_I2C_NO_ACK});
+    ASSERT_EQ(read(h), LHAL_IF_V2_OK);
+    EXPECT_EQ(f.count, 0u);
+
+    // Wake up: lazy init succeeds, then retries invalid count > 1 and decodes valid point.
+    steps.push_back({0x15u, {0x00u, 0x00u}, {}});
+    steps.push_back({0x15u, {0xA7u}, {0xB7u, 0x77u, 0x02u}});
+    steps.push_back({0x15u, {0xFAu, 0x20u}, {}});
+    steps.push_back({0x15u, {0xEDu, 20u}, {}});
+    steps.push_back({0x15u, {0x02u}, {2u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u}});
+    steps.push_back({0x15u, {0x02u}, {1u, 0x00u, 100u, 0x00u, 150u, 0x00u}});
+    ASSERT_EQ(read(h), LHAL_IF_V2_OK);
+    EXPECT_EQ(f.count, 1u);
+    EXPECT_EQ(p[0].x, 100);
+    EXPECT_EQ(p[0].y, 150);
+    EXPECT_EQ(p[0].size, 1u);
+
+    // Transient NACK during active contact returns error instead of synthesizing a lift.
+    steps.push_back({0x15u, {0x02u}, Bytes(6u, 0u), LHAL_IF_V2_I2C_NO_ACK});
+    EXPECT_EQ(read(h), LHAL_IF_V2_I2C_NO_ACK);
+    cst8.end();
+}
+
+TEST_F(Drivers, Cst9217InitDecodeAndAck)
+{
+    Cst9217Touch cst9;
+    Cst9217Config cfg{};
+    cfg.lock_wait_us = 0u;
+    cfg.delay_ms     = [](void*, uint32_t) noexcept {};
+
+    steps.push_back({0x5Au, {0xD1u, 0x01u}, {}});
+    steps.push_back({0x5Au, {0xD1u, 0xFCu}, {0x00u, 0x00u, 0xCAu, 0xCAu}});
+    steps.push_back({0x5Au, {0xD2u, 0x04u}, {0x00u, 0x00u, 0x17u, 0x92u}});
+    steps.push_back({0x5Au, {0xD1u, 0x09u}, {}});
+    ASSERT_EQ(cst9.begin(bus(), cfg), LHAL_IF_V2_OK);
+
+    auto h = cst9.handle();
+    ASSERT_EQ(h.getInfo(info), LHAL_IF_V2_OK);
+    EXPECT_EQ(info.max_points, 2u);
+    EXPECT_NE(info.caps & LHAL_IF_V2_TOUCH_CAP_MULTI_TOUCH, 0u);
+    EXPECT_NE(info.caps & LHAL_IF_V2_TOUCH_CAP_TRACKING_ID, 0u);
+
+    // 2 valid points: p0 id=0 (x=0x123=291, y=0x145=325), p1 id=1 (x=0x050=80, y=0x060=96).
+    Bytes report(15u, 0u);
+    report[0]  = 0x06u;  // id=0, pressed
+    report[1]  = 0x12u;
+    report[2]  = 0x14u;
+    report[3]  = 0x35u;
+    report[5]  = 2u;     // slots = 2
+    report[6]  = 0xABu;  // valid marker
+    report[7]  = 0x16u;  // id=1, pressed
+    report[8]  = 0x05u;
+    report[9]  = 0x06u;
+    report[10] = 0x00u;
+    steps.push_back({0x5Au, {0xD0u, 0x00u}, report});
+    steps.push_back({0x5Au, {0xD0u, 0x00u, 0xABu}, {}});
+    ASSERT_EQ(read(h), LHAL_IF_V2_OK);
+    ASSERT_EQ(f.count, 2u);
+    EXPECT_EQ(p[0].id, 0u);
+    EXPECT_EQ(p[0].x, 0x123);
+    EXPECT_EQ(p[0].y, 0x145);
+    EXPECT_EQ(p[1].id, 1u);
+    EXPECT_EQ(p[1].x, 0x050);
+    EXPECT_EQ(p[1].y, 0x060);
+
+    // Duplicate ID is filtered out.
+    report[7] = 0x06u;  // duplicate id=0
+    steps.push_back({0x5Au, {0xD0u, 0x00u}, report});
+    steps.push_back({0x5Au, {0xD0u, 0x00u, 0xABu}, {}});
+    ASSERT_EQ(read(h), LHAL_IF_V2_OK);
+    ASSERT_EQ(f.count, 1u);
+    EXPECT_EQ(p[0].id, 0u);
+
+    // Chip mismatch exits debug mode (0xD109) and returns DEVICE_MISMATCH.
+    steps.push_back({0x5Au, {0xD1u, 0x01u}, {}});
+    steps.push_back({0x5Au, {0xD1u, 0xFCu}, {0x00u, 0x00u, 0xCAu, 0xCAu}});
+    steps.push_back({0x5Au, {0xD2u, 0x04u}, {0x00u, 0x00u, 0x99u, 0x99u}});
+    steps.push_back({0x5Au, {0xD1u, 0x09u}, {}});
+    EXPECT_EQ(cst9.begin(bus(), cfg), LHAL_IF_V2_DEVICE_MISMATCH);
+    cst9.end();
 }
 }  // namespace
 

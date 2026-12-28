@@ -111,6 +111,27 @@ TEST(ResourceKey, EveryPortableBusKindProjectsItsExactPhysicalPins)
     auto changed    = pdm;
     changed.pin_din = 35;
     EXPECT_FALSE(pdm_key == v2::pdm::BusTraits::identityFromConfig(changed));
+
+    // Optional QSPI pins keep 3-pin keys at value_count == 3 and distinguish 5-pin keys.
+    v2::spi::IBusConfig qspi = spi;
+    qspi.pin_d2              = 46;
+    qspi.pin_d3              = 45;
+    auto qspi_key            = v2::spi::BusTraits::identityFromConfig(qspi);
+    EXPECT_TRUE(qspi_key.isValid());
+    EXPECT_EQ(qspi_key.value_count, 5u);
+    EXPECT_FALSE(spi_key == qspi_key);
+
+    v2::spi::LogicalBusConfig qspi_logical{};
+    qspi_logical.setPinClk(18).setPinMosi(23).setPinMiso(19).setPinD2(46).setPinD3(45);
+    EXPECT_TRUE(qspi_key == v2::spi::BusTraits::identityFromLogical(qspi_logical));
+    v2::spi::IBusConfig adopted{};
+    v2::spi::BusTraits::applyAdopt(adopted, qspi_logical);
+    EXPECT_EQ(adopted.pin_d2, 46);
+    EXPECT_EQ(adopted.pin_d3, 45);
+    v2::spi::LogicalBusConfig roundtrip{};
+    v2::spi::BusTraits::fillLogical(roundtrip, adopted);
+    EXPECT_EQ(roundtrip.pin_d2, 46);
+    EXPECT_EQ(roundtrip.pin_d3, 45);
 }
 
 TEST(ResourceKey, NativeAndPathTokensAreTypedAndGenerationExact)

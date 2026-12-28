@@ -13,6 +13,13 @@
 //   PlatformIO core 2.x      : build_unflags = -std=gnu++11, build_flags = -std=gnu++17
 // =============================================================================
 
+// Checked before the library headers fill in the defaults.
+#if !defined(LHAL_CONFIG_PLATFORM_ESP32_SPI) && !defined(LHAL_CONFIG_VARIANT_SPI)
+#define LHAL_BUILD_TEST_DEFAULT_SPI 1
+#else
+#define LHAL_BUILD_TEST_DEFAULT_SPI 0
+#endif
+
 #include <LovyanHAL_v2_remote.hpp>
 #include <lhal/v2/boards/m5stack/candidates.hpp>
 #include <lhal/v2/hal/data/waiting_fifo.hpp>
@@ -24,6 +31,15 @@
 #include <type_traits>
 
 namespace lhal_bt = lhal::v2;
+
+// Dual-core ESP32 / ESP32-S3 use the register-level SPI backend by default. The
+// condition is spelled out here instead of reusing the backend's own macros so
+// that an accidental change of the default is caught.
+#if LHAL_BUILD_TEST_DEFAULT_SPI && defined(ESP_PLATFORM) && LHAL_ESPIDF_SPI_HAS_MASTER && \
+    !defined(CONFIG_FREERTOS_UNICORE) && (defined(CONFIG_IDF_TARGET_ESP32) || defined(CONFIG_IDF_TARGET_ESP32S3))
+static_assert(LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_PLATFORM_ESP32,
+              "the register-level SPI backend is the default on dual-core ESP32 / ESP32-S3");
+#endif
 
 // Prevent dead-code elimination so the linker verifies out-of-line API symbols.
 static volatile bool kExecuteChecks = false;
@@ -255,7 +271,7 @@ static void checkDisplayBoardsAndTouch()
             disp.end();
         }
 
-        // Exercises chip-specific board definitions (Core2 / CoreS3 / CoreP4X),
+        // Exercises the board definitions of the target chip (see m5stack/candidates.hpp),
         // including EspLcdDisplay and EspPpaBlitter on esp32p4.
         lhal_bt::boards::m5stack::AutoBoard board;
         if (board.begin(lhal_bt::Lovyan_Hal) == lhal_bt::boards::AutoDetectStatus::Ok) {

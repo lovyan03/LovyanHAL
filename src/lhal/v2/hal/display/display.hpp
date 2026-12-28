@@ -7,6 +7,7 @@
 #ifndef LHAL_V2_HAL_DISPLAY_DISPLAY_HPP_
 #define LHAL_V2_HAL_DISPLAY_DISPLAY_HPP_
 
+#include "aligned_framebuffer.hpp"
 #include "backlight.hpp"
 #include "blitter.hpp"
 #include "framebuffer.hpp"
