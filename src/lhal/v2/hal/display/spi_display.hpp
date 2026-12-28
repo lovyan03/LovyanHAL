@@ -80,16 +80,20 @@ inline lhal_if_v2_status_t resolvePanelResources(spi::BusHandle bus, const SpiPa
 }
 
 // Explicit RST and BL pins must be usable outputs on either backend.
-inline result_t<gpio::Pin> panelOutput(gpio::GPIOGroup& group, types::gpio_number_t number) noexcept
+// Pre-loads the latch before enabling output (and writes again afterwards)
+// so active-low BL or active-low RST pins do not glitch during mode switch.
+inline result_t<gpio::Pin> panelOutput(gpio::GPIOGroup& group, types::gpio_number_t number, bool initial_level) noexcept
 {
     auto pin = group.tryGetPin(number);
     if (!pin.has_value()) {
         return pin;
     }
+    (void)pin->write(initial_level);
     auto mode = pin->setMode(types::gpio_mode_t::Output);
     if (!mode.has_value()) {
         return make_unexpected(mode.error());
     }
+    (void)pin->write(initial_level);
     return pin;
 }
 
@@ -336,12 +340,27 @@ public:
     PortableSpiDisplay(const PortableSpiDisplay&)            = delete;
     PortableSpiDisplay& operator=(const PortableSpiDisplay&) = delete;
 
+    /// Bind the SPI bus, optional RST/BL GPIO pins, and allocator without
+    /// pulsing RST, enabling the backlight, or sending any SPI command.
+    ///
+    /// Note: `attach()` and the single-purpose helpers (`hardwareReset()`,
+    /// `softwareReset()`, `sendCommands()`, `applyConfig()`, `setSleep()`,
+    /// `setDisplayEnabled()`) are specific to `PortableSpiDisplay` (use this
+    /// type explicitly rather than the `SpiDisplay` alias when calling them).
+    /// `handle()` becomes valid after `attach()` even before panel init.
+    /// `cfg.init_cmds` is only executed by `begin()`; call `sendCommands()`
+    /// explicitly when orchestrating init manually. Recommended DCS delays
+    /// match `begin()`: 120 ms after `softwareReset()`, 120 ms after
+    /// `setSleep(false)`, and 20 ms after `setDisplayEnabled(true)`.
+    /// Call `applyConfig()` after a reset to re-sync MADCTL with `_transform`.
+    /// `cfg.backlight` and `cfg.pin_bl >= 0` are mutually exclusive.
     /// Returns 0 (LHAL_IF_V2_OK) on success or a negative status on failure.
-    [[nodiscard]] lhal_if_v2_status_t begin(spi::BusHandle bus, const SpiPanelConfig& cfg) noexcept
+    [[nodiscard]] lhal_if_v2_status_t attach(spi::BusHandle bus, const SpiPanelConfig& cfg) noexcept
     {
         const bool valid_dc = (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc >= 0) || (cfg.dc_mode == spi::DcMode::Bit);
         if (!bus.valid() || !valid_dc || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u ||
-            cfg.native_format->pixels_per_unit == 0u || cfg.native_format->bytes_per_unit == 0u) {
+            cfg.native_format->pixels_per_unit == 0u || cfg.native_format->bytes_per_unit == 0u ||
+            (cfg.backlight.valid() && cfg.pin_bl >= 0)) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         const uint8_t bpp = cfg.native_format->bits_per_pixel;
@@ -378,30 +397,27 @@ public:
         _gpio               = _cfg.gpio;
 
         // Configure optional RST / BL pins through lhal's GPIO group.
+        // RST is left unpulsed and BL starts disabled so callers can keep the
+        // backlight off through reset, initialization, and initial clear.
         _has_rst = false;
         if (_cfg.pin_rst >= 0 && _gpio != nullptr) {
-            auto pin = detail::panelOutput(*_gpio, _cfg.pin_rst);
+            auto pin = detail::panelOutput(*_gpio, _cfg.pin_rst, true);
             if (!pin.has_value()) {
                 end();
                 return static_cast<lhal_if_v2_status_t>(pin.error());
             }
             _rst_pin = *pin;
             _has_rst = true;
-            (void)_rst_pin.write(false);
-            runtime::delayMs(10u);
-            (void)_rst_pin.write(true);
-            runtime::delayMs(120u);
         }
         _has_bl = false;
         if (_cfg.pin_bl >= 0 && _gpio != nullptr) {
-            auto pin = detail::panelOutput(*_gpio, _cfg.pin_bl);
+            auto pin = detail::panelOutput(*_gpio, _cfg.pin_bl, !_cfg.bl_active_high);
             if (!pin.has_value()) {
                 end();
                 return static_cast<lhal_if_v2_status_t>(pin.error());
             }
             _bl_pin = *pin;
             _has_bl = true;
-            (void)_bl_pin.write(_cfg.bl_active_high);
         }
 
         _access_cfg = spi::MasterAccessConfig{};
@@ -415,13 +431,141 @@ public:
             .setSpiMode(static_cast<spi::Mode>(_cfg.spi_mode & 0x03u));
         _dev.emplace(_bus, _access_cfg);
 
-        const lhal_if_v2_status_t ist = initPanel();
-        if (ist != LHAL_IF_V2_OK) {
-            end();
-            return ist;
-        }
-
         _token = detail::nextToken();
+        return LHAL_IF_V2_OK;
+    }
+
+    /// Pulse the configured hardware RST GPIO pin (`pin_rst >= 0`).
+    /// Drains any pending async transfer inside an Access scope before pulling
+    /// RST low. Returns `LHAL_IF_V2_UNSUPPORTED` when no GPIO reset pin is
+    /// configured. Call `applyConfig()` afterwards to resync MADCTL with `_transform`.
+    [[nodiscard]] lhal_if_v2_status_t hardwareReset(uint32_t low_ms = 10u, uint32_t wait_ms = 120u) noexcept
+    {
+        if (_token == 0u) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (const lhal_if_v2_status_t sticky = stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
+        if (!_has_rst) {
+            return recordAccessError(LHAL_IF_V2_UNSUPPORTED);
+        }
+        if (const lhal_if_v2_status_t dst = drainAsyncIfPending(); dst != LHAL_IF_V2_OK) {
+            return dst;
+        }
+        invalidateWindowCache();
+        (void)_rst_pin.write(false);
+        if (low_ms > 0u) {
+            runtime::delayMs(low_ms);
+        }
+        (void)_rst_pin.write(true);
+        if (wait_ms > 0u) {
+            runtime::delayMs(wait_ms);
+        }
+        return LHAL_IF_V2_OK;
+    }
+
+    /// Send MIPI DCS SWRESET (0x01) without blocking delay (callers typically wait 120 ms).
+    /// Call `applyConfig()` afterwards to resync MADCTL with `_transform`.
+    [[nodiscard]] lhal_if_v2_status_t softwareReset() noexcept
+    {
+        if (_token == 0u) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        return sendCmdChecked(kCmdSwReset, nullptr, 0u);
+    }
+
+    /// Send a command list formatted as
+    /// `[param_len | (0x80 for 120 ms delay), cmd, params...]`, terminated by `0xFF`.
+    [[nodiscard]] lhal_if_v2_status_t sendCommands(const uint8_t* cmds) noexcept
+    {
+        if (_token == 0u) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (const lhal_if_v2_status_t sticky = stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
+        if (cmds == nullptr) {
+            return recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
+        }
+        const uint8_t* p = cmds;
+        while (*p != 0xFFu) {
+            const bool need_delay = (*p & 0x80u) != 0u;
+            const uint8_t plen    = static_cast<uint8_t>(*p & 0x7Fu);
+            const uint8_t cmd     = p[1];
+            const uint8_t* data   = (plen > 0u) ? &p[2] : nullptr;
+            const auto st         = sendCmdChecked(cmd, data, plen);
+            if (st != LHAL_IF_V2_OK) {
+                return st;
+            }
+            if (need_delay) {
+                runtime::delayMs(120u);
+            }
+            p += static_cast<size_t>(2u + plen);
+        }
+        return LHAL_IF_V2_OK;
+    }
+
+    /// Send COLMOD, MADCTL, and INVON/INVOFF from the current config and transform.
+    [[nodiscard]] lhal_if_v2_status_t applyConfig() noexcept
+    {
+        if (_token == 0u) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        const uint8_t colmod   = (_cfg.native_format->bits_per_pixel == 24u) ? 0x66u : 0x55u;
+        lhal_if_v2_status_t st = sendCmdChecked(kCmdColMod, &colmod, 1u);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
+        }
+        const uint8_t madctl = buildMadCtl(_transform);
+        st                   = sendCmdChecked(kCmdMadCtl, &madctl, 1u);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
+        }
+        const uint8_t inv_cmd = _cfg.invert_color ? kCmdInvOn : kCmdInvOff;
+        return sendCmdChecked(inv_cmd, nullptr, 0u);
+    }
+
+    /// Send MIPI DCS SLPIN (true) or SLPOUT (false) without blocking delay.
+    [[nodiscard]] lhal_if_v2_status_t setSleep(bool sleep) noexcept
+    {
+        if (_token == 0u) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        return sendCmdChecked(sleep ? kCmdSlpIn : kCmdSlpOut, nullptr, 0u);
+    }
+
+    /// Send MIPI DCS DISPON (true) or DISPOFF (false) without blocking delay.
+    [[nodiscard]] lhal_if_v2_status_t setDisplayEnabled(bool enabled) noexcept
+    {
+        if (_token == 0u) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        return sendCmdChecked(enabled ? kCmdDispOn : kCmdDispOff, nullptr, 0u);
+    }
+
+    /// Returns 0 (LHAL_IF_V2_OK) on success or a negative status on failure.
+    [[nodiscard]] lhal_if_v2_status_t begin(spi::BusHandle bus, const SpiPanelConfig& cfg) noexcept
+    {
+        lhal_if_v2_status_t st = attach(bus, cfg);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
+        }
+        if (_has_rst) {
+            st = hardwareReset(10u, 120u);
+            if (st != LHAL_IF_V2_OK) {
+                end();
+                return st;
+            }
+        }
+        if (_has_bl) {
+            (void)_bl_pin.write(_cfg.bl_active_high);
+        }
+        st = initPanel();
+        if (st != LHAL_IF_V2_OK) {
+            end();
+            return st;
+        }
         return LHAL_IF_V2_OK;
     }
 
@@ -753,58 +897,29 @@ private:
 
     lhal_if_v2_status_t initPanel() noexcept
     {
-        spi::MasterAccessor& dev = *_dev;
         if (_cfg.init_cmds != nullptr) {
-            const uint8_t* p = _cfg.init_cmds;
-            while (*p != 0xFFu) {
-                const bool need_delay = (*p & 0x80u) != 0u;
-                const uint8_t plen    = static_cast<uint8_t>(*p & 0x7Fu);
-                const uint8_t cmd     = p[1];
-                const uint8_t* data   = (plen > 0u) ? &p[2] : nullptr;
-                const auto st         = sendCmd(dev, cmd, data, plen);
-                if (st != LHAL_IF_V2_OK) {
-                    return st;
-                }
-                if (need_delay) {
-                    runtime::delayMs(120u);
-                }
-                p += static_cast<size_t>(2u + plen);
-            }
-            return LHAL_IF_V2_OK;
+            return sendCommands(_cfg.init_cmds);
         }
 
         // Standard MIPI DCS minimal initialization (ST7789 / ILI9342C / ILI9341 compatible).
-        lhal_if_v2_status_t st = sendCmd(dev, kCmdSwReset, nullptr, 0u);
+        lhal_if_v2_status_t st = softwareReset();
         if (st != LHAL_IF_V2_OK) {
             return st;
         }
         runtime::delayMs(120u);
 
-        st = sendCmd(dev, kCmdSlpOut, nullptr, 0u);
+        st = setSleep(false);
         if (st != LHAL_IF_V2_OK) {
             return st;
         }
         runtime::delayMs(120u);
 
-        const uint8_t colmod = (_cfg.native_format->bits_per_pixel == 24u) ? 0x66u : 0x55u;
-        st                   = sendCmd(dev, kCmdColMod, &colmod, 1u);
+        st = applyConfig();
         if (st != LHAL_IF_V2_OK) {
             return st;
         }
 
-        const uint8_t madctl = buildMadCtl(_transform);
-        st                   = sendCmd(dev, kCmdMadCtl, &madctl, 1u);
-        if (st != LHAL_IF_V2_OK) {
-            return st;
-        }
-
-        const uint8_t inv_cmd = _cfg.invert_color ? kCmdInvOn : kCmdInvOff;
-        st                    = sendCmd(dev, inv_cmd, nullptr, 0u);
-        if (st != LHAL_IF_V2_OK) {
-            return st;
-        }
-
-        st = sendCmd(dev, kCmdDispOn, nullptr, 0u);
+        st = setDisplayEnabled(true);
         if (st != LHAL_IF_V2_OK) {
             return st;
         }
@@ -1585,7 +1700,7 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
-        return self->sendCmdChecked((on != 0u) ? kCmdDispOn : kCmdDispOff, nullptr, 0u);
+        return self->setDisplayEnabled(on != 0u);
     }
 
     static lhal_if_v2_status_t extSetSleep(void* ctx, uint64_t token, uint8_t sleep) noexcept
@@ -1594,7 +1709,7 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
-        return self->sendCmdChecked((sleep != 0u) ? kCmdSlpIn : kCmdSlpOut, nullptr, 0u);
+        return self->setSleep(sleep != 0u);
     }
 
     static lhal_if_v2_status_t extSetBrightness(void* ctx, uint64_t token, uint16_t level) noexcept
@@ -1605,6 +1720,15 @@ private:
         }
         if (const lhal_if_v2_status_t sticky = self->stickyAccessError(); sticky != LHAL_IF_V2_OK) {
             return sticky;
+        }
+        if (self->_cfg.backlight.valid()) {
+            const lhal_if_v2_status_t st = self->_cfg.backlight.setLevel(level);
+            if (st == LHAL_IF_V2_OK) {
+                return st;
+            }
+            // Do not report provider closure as display-handle closure.
+            const lhal_if_v2_status_t mapped = (st == LHAL_IF_V2_CLOSED) ? LHAL_IF_V2_IO_ERROR : st;
+            return self->recordAccessError(mapped);
         }
         if (!self->_has_bl) {
             return self->recordAccessError(LHAL_IF_V2_UNSUPPORTED);

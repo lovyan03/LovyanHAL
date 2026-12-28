@@ -4,6 +4,7 @@
 #include "../i2c_util.hpp"
 
 #include <lhal/v2/hal/display/display.hpp>
+#include <lhal/v2/hal/display/panels/ili9342.hpp>
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
 #include <lhal/v2/hal/input/touch_ft5x06.hpp>
 #include <freertos/FreeRTOS.h>
@@ -42,18 +43,28 @@ public:
             std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
             return status;
         }
-        const auto power = initCoreS3PowerAndReset(hal);
-        if (!power.has_value()) return power;
-        touch_state_ = initTouch(hal) ? SlotState::Ready : SlotState::Failed;
-        panel_state_ = initDisplay(hal) ? SlotState::Ready : SlotState::Failed;
-        if (panel_state_ == SlotState::Ready) display_ = display_device_.handle();
+        const auto prepared = preparePowerAndIdentify(hal);
+        if (!prepared.has_value()) {
+            char saved_error[sizeof(last_error_)]{};
+            std::snprintf(saved_error, sizeof(saved_error), "%s", last_error_);
+            end();
+            std::snprintf(last_error_, sizeof(last_error_), "%s", saved_error);
+            return prepared;
+        }
+        initDevices(hal);
         return {};
     }
 
     void end() noexcept
     {
-        touch_handle_ = {};
-        display_      = {};
+        if (backlight_.valid()) {
+            (void)backlight_.setLevel(0u);
+        }
+        backlight_       = {};
+        backlight_token_ = 0u;
+        backlight_level_ = 0u;
+        touch_handle_    = {};
+        display_         = {};
         touch_.end();
         touch_int_ok_ = false;
         display_device_.end();
@@ -61,20 +72,28 @@ public:
         spi_owned_ = false;
         spi_bus_   = {};
         if (hal_ && i2c_owned_) (void)hal_->I2C.close(i2c_bus_);
-        i2c_owned_   = false;
-        i2c_bus_     = {};
-        hal_         = nullptr;
+        i2c_owned_          = false;
+        i2c_bus_            = {};
+        hal_                = nullptr;
+        board_id_           = kBoardIdUnknown;
+        pmic_kind_          = PmicKind::Unknown;
+        panel_kind_         = PanelKind::Unknown;
+        panel_probe_failed_ = false;
         panel_state_ = touch_state_ = SlotState::NotStarted;
         last_error_[0]              = 0;
     }
 
 private:
-    Hal* hal_       = nullptr;
-    bool spi_owned_ = false;
-    bool i2c_owned_ = false;
+    Hal* hal_                 = nullptr;
+    bool spi_owned_           = false;
+    bool i2c_owned_           = false;
+    bool panel_probe_failed_  = false;
+    uint64_t backlight_token_ = 0u;
+    uint16_t backlight_level_ = 0u;
 
-    static constexpr int kScreenW = 320;
-    static constexpr int kScreenH = 240;
+    static constexpr int kScreenW                    = 320;
+    static constexpr int kScreenH                    = 240;
+    static constexpr uint16_t kDefaultBacklightLevel = 51400u;  // ~200 / 255
     i2c::BusHandle i2c_bus_{};
     input::Ft5x06Touch touch_{};
     gpio::Pin touch_int_{};
@@ -82,7 +101,52 @@ private:
     spi::BusHandle spi_bus_{};
     display::PortableSpiDisplay display_device_{};
 
-    result_t<void> initCoreS3PowerAndReset(Hal& hal)
+    static lhal_if_v2_status_t opSetBacklightLevel(void* ctx, uint64_t token, uint16_t level) noexcept
+    {
+        auto* self = static_cast<CoreS3*>(ctx);
+        if (self == nullptr || self->backlight_token_ == 0u || self->backlight_token_ != token ||
+            !self->i2c_bus_.valid()) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        i2c::MasterAccessor axp{self->i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
+        const uint8_t b = scaleLevelToByte(level);
+        result_t<void> res{};
+        if (b > 0u) {
+            const uint8_t bl_v = static_cast<uint8_t>((b + 641u) >> 5);
+            auto wr            = axp.writeRegister8(0x99, bl_v);
+            if (!wr.has_value()) res = make_unexpected(wr.error());
+            if (res.has_value()) res = axp.modifyRegister8(0x90, 0x00, 0x80);
+        } else {
+            res = axp.modifyRegister8(0x90, 0x80, 0x00);
+        }
+        if (!res.has_value()) {
+            return static_cast<lhal_if_v2_status_t>(res.error());
+        }
+        self->backlight_level_ = level;
+        return LHAL_IF_V2_OK;
+    }
+
+    static lhal_if_v2_status_t opGetBacklightLevel(void* ctx, uint64_t token, uint16_t* out_level) noexcept
+    {
+        auto* self = static_cast<CoreS3*>(ctx);
+        if (self == nullptr || self->backlight_token_ == 0u || self->backlight_token_ != token) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (out_level == nullptr) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        *out_level = self->backlight_level_;
+        return LHAL_IF_V2_OK;
+    }
+
+    static constexpr display::BacklightOps kBacklightOps = {
+        &CoreS3::opSetBacklightLevel,
+        &CoreS3::opGetBacklightLevel,
+    };
+
+    // Verify AW9523B + AXP2101 IDs, power up with backlight off, reset panel,
+    // probe ILI9342E, and bind the backlight handle.
+    result_t<void> preparePowerAndIdentify(Hal& hal)
     {
         auto i2c =
             bus::detail::PoolBusAcquisition::acquire(hal.I2C, i2c::BusConfig{}.setPinSda(12).setPinScl(11), i2c_owned_);
@@ -92,14 +156,34 @@ private:
         }
         i2c_bus_ = i2c.value();
 
+        i2c::MasterAccessor aw{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x58).setFreq(400000)};
+        i2c::MasterAccessor axp{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
+
+        // Verify expander and PMIC IDs before issuing any writes.
+        auto aw_id = aw.readRegister8(0x10);
+        if (!aw_id.has_value()) {
+            std::snprintf(last_error_, sizeof(last_error_), "AW9523B ID read err=%d", static_cast<int>(aw_id.error()));
+            return make_unexpected(aw_id.error());
+        }
+        if (aw_id.value() != 0x23u) {
+            std::snprintf(last_error_, sizeof(last_error_), "AW9523B ID mismatch got=0x%02x", aw_id.value());
+            return make_unexpected(error::error_t::IO_ERROR);
+        }
+        auto axp_id = axp.readRegister8(0x03);
+        if (!axp_id.has_value()) {
+            std::snprintf(last_error_, sizeof(last_error_), "AXP2101 ID read err=%d", static_cast<int>(axp_id.error()));
+            return make_unexpected(axp_id.error());
+        }
+        if (axp_id.value() != 0x4Au) {
+            std::snprintf(last_error_, sizeof(last_error_), "AXP2101 ID mismatch got=0x%02x", axp_id.value());
+            return make_unexpected(error::error_t::IO_ERROR);
+        }
+
         auto sd_cs = hal.Gpio.tryGetPin(4);
         if (sd_cs.has_value()) {
             (void)sd_cs->setMode(types::gpio_mode_t::Output);
             (void)sd_cs->write(true);
         }
-
-        i2c::MasterAccessor aw{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x58).setFreq(400000)};
-        i2c::MasterAccessor axp{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
 
         result_t<void> res{};
         const auto upd = [&](i2c::MasterAccessor& dev, uint8_t reg, uint8_t clear_mask, uint8_t set_mask) {
@@ -108,6 +192,8 @@ private:
         const auto wr = [&](i2c::MasterAccessor& dev, uint8_t reg, uint8_t val) {
             if (res.has_value()) res = i2cWrite8(last_error_, dev, reg, val);
         };
+        // Keep DLDO1 (backlight) off through reset, initialization, and initial clear.
+        upd(axp, 0x90, 0x80, 0x00);
         upd(axp, 0x23, 0x1F, 0x00);
         upd(aw, 0x02, 0x00, 0x05);
         upd(aw, 0x03, 0x00, 0x03);
@@ -124,15 +210,48 @@ private:
         vTaskDelay(pdMS_TO_TICKS(20));
         upd(aw, 0x03, 0x00, 0x02);
         if (!res.has_value()) return res;
-        vTaskDelay(pdMS_TO_TICKS(120));
-        const uint8_t bl_v = static_cast<uint8_t>((200 + 641) >> 5);
-        upd(axp, 0x90, 0x00, 0x80);
-        wr(axp, 0x99, bl_v);
-        if (!res.has_value()) return res;
-        // Clear any latched AW9523B port interrupts so GPIO21 starts idle HIGH
+        // Wait at least 120 ms real elapsed time after reset release before panel probing.
+        runtime::delayMs(130u);
+        // Clear any latched AW9523B port interrupts so GPIO21 starts idle HIGH.
         (void)aw.readRegister8(0x00);
         (void)aw.readRegister8(0x01);
-        return res;
+
+        // Keep MISO wired (GPIO 35, shared with LCD D/C): SPI2 is shared with microSD
+        // and M-Bus on CoreS3. The SPI backend restores the shared pin to High-Z MISO
+        // input on endAccess() so SD and external libraries can coexist on the same bus.
+        auto spi = bus::detail::PoolBusAcquisition::acquire(
+            hal.SPI, spi::BusConfig{}.setPinClk(36).setPinMosi(37).setPinMiso(35), spi_owned_);
+        if (!spi.has_value()) {
+            std::snprintf(last_error_, sizeof(last_error_), "SPI.acquire err=%d", static_cast<int>(spi.error()));
+            panel_probe_failed_ = true;
+        } else {
+            spi_bus_ = spi.value();
+            prepareSharedSdSpi(hal, spi_bus_, 4, 3);
+            auto variant = display::panels::ili9342::probeVariant(spi_bus_, 3, 35);
+            if (!variant.has_value()) {
+                std::snprintf(last_error_, sizeof(last_error_), "ILI9342 probe err=%d",
+                              static_cast<int>(variant.error()));
+                panel_probe_failed_ = true;
+            } else {
+                panel_kind_ = (variant.value() == display::panels::ili9342::Variant::Ili9342E)
+                                  ? PanelKind::Ili9342E
+                                  : PanelKind::Ili9342Default;
+            }
+        }
+
+        board_id_        = board_id::kM5StackCoreS3;
+        pmic_kind_       = PmicKind::Axp2101;
+        backlight_token_ = display::detail::nextToken();
+        backlight_level_ = 0u;
+        backlight_       = display::BacklightHandle{this, &kBacklightOps, backlight_token_};
+        return {};
+    }
+
+    void initDevices(Hal& hal)
+    {
+        touch_state_ = initTouch(hal) ? SlotState::Ready : SlotState::Failed;
+        panel_state_ = (!panel_probe_failed_ && initDisplay()) ? SlotState::Ready : SlotState::Failed;
+        if (panel_state_ == SlotState::Ready) display_ = display_device_.handle();
     }
 
     static bool readTouchIntActive(void* ctx) noexcept
@@ -225,18 +344,9 @@ private:
         return true;
     }
 
-    bool initDisplay(Hal& hal)
+    bool initDisplay()
     {
-        // Keep MISO wired (GPIO 35, shared with LCD D/C): SPI2 is shared with microSD
-        // and M-Bus on CoreS3. The SPI backend restores the shared pin to High-Z MISO
-        // input on endAccess() so SD and external libraries can coexist on the same bus.
-        auto spi = bus::detail::PoolBusAcquisition::acquire(
-            hal.SPI, spi::BusConfig{}.setPinClk(36).setPinMosi(37).setPinMiso(35), spi_owned_);
-        if (!spi.has_value()) {
-            std::snprintf(last_error_, sizeof(last_error_), "SPI.acquire err=%d", static_cast<int>(spi.error()));
-            return false;
-        }
-        spi_bus_ = spi.value();
+        (void)backlight_.setEnabled(false);
 
         auto cfg                 = display::SpiPanelConfig::withDcPin(35, kScreenW, kScreenH);
         cfg.pin_cs               = 3;
@@ -247,15 +357,62 @@ private:
         cfg.native_format        = lhal_if_v2_pixel_format_rgb565_be();
         cfg.temp_alloc_max_bytes = 0u;
         cfg.window_cache         = display::WindowCache::PerAxis;
+        cfg.backlight            = backlight_;
 
-        const auto rc = display_device_.begin(spi_bus_, cfg);
+        auto rc = display_device_.attach(spi_bus_, cfg);
         if (rc != LHAL_IF_V2_OK) {
-            std::snprintf(last_error_, sizeof(last_error_), "PortableSpiDisplay.begin err=%d", static_cast<int>(rc));
+            std::snprintf(last_error_, sizeof(last_error_), "PortableSpiDisplay.attach err=%d", static_cast<int>(rc));
             return false;
         }
-        const lhal_if_v2_image_rect_t full{0, 0, kScreenW, kScreenH};
-        (void)display_device_.handle().fillRect(full, 0x0000u);
+        // Hardware reset already completed in preparePowerAndIdentify(); skip SWRESET.
+        if (panel_kind_ == PanelKind::Ili9342E) {
+            rc = display_device_.sendCommands(display::panels::ili9342::kIli9342ESetupCmds);
+            if (rc != LHAL_IF_V2_OK) {
+                std::snprintf(last_error_, sizeof(last_error_), "ILI9342E setup err=%d", static_cast<int>(rc));
+                display_device_.end();
+                return false;
+            }
+        }
+        rc = display_device_.setSleep(false);
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "SLPOUT err=%d", static_cast<int>(rc));
+            display_device_.end();
+            return false;
+        }
+        runtime::delayMs(120u);
 
+        rc = display_device_.applyConfig();
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "applyConfig err=%d", static_cast<int>(rc));
+            display_device_.end();
+            return false;
+        }
+
+        const lhal_if_v2_image_rect_t full{0, 0, kScreenW, kScreenH};
+        rc = display_device_.handle().fillRect(full, 0x0000u);
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "fillRect clear err=%d", static_cast<int>(rc));
+            display_device_.end();
+            return false;
+        }
+        rc = display_device_.handle().flush();
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "flush clear err=%d", static_cast<int>(rc));
+            display_device_.end();
+            return false;
+        }
+
+        rc = display_device_.setDisplayEnabled(true);
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "DISPON err=%d", static_cast<int>(rc));
+            display_device_.end();
+            return false;
+        }
+        runtime::delayMs(20u);
+        const auto bl_rc = backlight_.setLevel(kDefaultBacklightLevel);
+        if (bl_rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "backlight setLevel err=%d", static_cast<int>(bl_rc));
+        }
         return true;
     }
 };

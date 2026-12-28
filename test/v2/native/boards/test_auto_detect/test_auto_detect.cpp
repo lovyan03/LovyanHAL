@@ -76,7 +76,15 @@ struct alignas(32) Fake : BoardDevices {
                              uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
                 return d;
             }();
-            display_     = lhal_if_v2_display_handle_t{this, &displayOps, 2};
+            display_ = lhal_if_v2_display_handle_t{this, &displayOps, 2};
+            static const lhal::v2::display::BacklightOps blOps{
+                [](void*, uint64_t, uint16_t) noexcept -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; },
+                nullptr,
+            };
+            backlight_   = lhal::v2::display::BacklightHandle{this, &blOps, 3};
+            board_id_    = 2u;
+            pmic_kind_   = PmicKind::Axp192;
+            panel_kind_  = PanelKind::Ili9342E;
             panel_state_ = SlotState::Ready;
         }
         return {};
@@ -229,6 +237,15 @@ TEST_F(Detection, DisplayOnlyBoardHasInvalidTouchForDisplay)
     ASSERT_EQ(board.begin(hal), Status::Ok);
     EXPECT_EQ(board.displayCount(), 1u);
     EXPECT_EQ(board.touchCount(), 0u);
+    EXPECT_EQ(board.boardId(), 2u);
+    EXPECT_EQ(board.pmicKind(), PmicKind::Axp192);
+    EXPECT_EQ(board.panelKind(), PanelKind::Ili9342E);
+    EXPECT_EQ(board.backlightCount(), 1u);
+    EXPECT_TRUE(board.backlight(0).valid());
+    EXPECT_FALSE(board.backlight(1).valid());
+    EXPECT_TRUE(board.backlightForDisplay(0).valid());
+    EXPECT_FALSE(board.backlightForDisplay(1).valid());
+    EXPECT_EQ(board.backlight(0).setLevel(1000u), LHAL_IF_V2_OK);
     EXPECT_TRUE(board.display(0).valid());
     EXPECT_FALSE(board.touch(0).valid());
     EXPECT_FALSE(board.touchForDisplay(0).valid());
@@ -266,6 +283,7 @@ public:
     Error addressError = Error::OK;
     Error readError    = Error::OK;
     uint16_t nackAddr  = 0xFFFFu;
+    uint8_t axpId      = 0x4Au;
     int probes = 0, reads = 0;
     int* closeCount = nullptr;
     std::vector<Op> ops;
@@ -310,7 +328,7 @@ protected:
         if (ctx.config.address == 0x58 && reg == 0x10) {
             val = 0x23;
         } else if (ctx.config.address == 0x34 && reg == 0x03) {
-            val = 0x4A;
+            val = axpId;
         }
         buffer->data[0] = val;
         totals          = {0, 1};
@@ -423,6 +441,203 @@ TEST(BoardProbe, NewlyAcquiredBusIsClosed)
     v2::i2c::ScopedVirtualI2CGPIO gpio{scl, sda, hal.Gpio};
     EXPECT_EQ(m5stack::probeIds(hal, gpio.sda(), gpio.scl(), 400000, {{0x58, 0x10, 0x23}}), Result::NoMatch);
     EXPECT_EQ(registry.occupiedCount(domain), 0u);
+}
+
+TEST(BoardHelpers, Axp192Core2FamilyClassificationCoversAllOutcomes)
+{
+    using m5stack::classifyAxp192Core2Family;
+    using m5stack::classifyProbeResult;
+    using m5stack::ProbeOutcome;
+
+    EXPECT_EQ(classifyProbeResult({}), ProbeOutcome::Ack);
+    EXPECT_EQ(classifyProbeResult(v2::make_unexpected(Error::I2C_NO_ACK)), ProbeOutcome::NoAck);
+    EXPECT_EQ(classifyProbeResult(v2::make_unexpected(Error::I2C_BUS_ERROR)), ProbeOutcome::Fault);
+    EXPECT_EQ(classifyProbeResult(v2::make_unexpected(Error::TIMEOUT_ERROR)), ProbeOutcome::Fault);
+
+    constexpr ProbeOutcome all[] = {ProbeOutcome::Ack, ProbeOutcome::NoAck, ProbeOutcome::Fault};
+    for (auto p38 : all) {
+        for (auto p2e : all) {
+            BoardId expected = kBoardIdUnknown;
+            if (p38 == ProbeOutcome::Ack && p2e == ProbeOutcome::NoAck) {
+                expected = m5stack::board_id::kM5StackCore2;
+            } else if (p38 == ProbeOutcome::NoAck && p2e == ProbeOutcome::Ack) {
+                expected = m5stack::board_id::kM5Tough;
+            }
+            EXPECT_EQ(classifyAxp192Core2Family(p38, p2e), expected);
+        }
+    }
+}
+
+class RecordingRawSpiBus final : public v2::spi::IBus {
+    using Context = v2::bus::OperationContext<v2::spi::MasterAccessConfig>;
+
+public:
+    RecordingRawSpiBus()
+    {
+        _config.setPinClk(18).setPinMosi(23).setPinMiso(38);
+    }
+
+    std::vector<std::vector<uint8_t>> tx_log;
+    bool fail_cmd58  = false;
+    uint8_t resp_b6  = 0xFFu;
+    uint8_t resp_b7  = 0xFFu;
+    size_t rx_commit = 8u;
+
+protected:
+    v2::bus::CloseOutcome closeBackend() override
+    {
+        return v2::bus::CloseOutcome::success();
+    }
+    v2::result_t<void> beginOperationBackend(Context&) override
+    {
+        return {};
+    }
+    v2::result_t<void> endOperationBackend(Context& ctx) override
+    {
+        ctx.runtime.ending = v2::bus::EndState::Released;
+        return {};
+    }
+    v2::result_t<void> transferBackend(Context& ctx, const v2::spi::TransferDesc&, v2::data::Source* src, size_t tx_len,
+                                       v2::data::Sink* dst, size_t rx_len) override
+    {
+        ctx.runtime.ending = v2::bus::EndState::Released;
+        std::vector<uint8_t> tx;
+        if (src != nullptr && tx_len > 0u) {
+            auto sp = src->peek(tx_len);
+            if (!sp.has_value()) return v2::make_unexpected(sp.error());
+            tx.assign(sp->data, sp->data + sp->size);
+            (void)src->advance(sp->size);
+        }
+        const bool is_cmd58 = !tx.empty() && tx[0] == 0x7Au;
+        tx_log.push_back(std::move(tx));
+        if (is_cmd58 && fail_cmd58) {
+            return v2::make_unexpected(Error::IO_ERROR);
+        }
+        totals_ = {tx_len, 0u};
+        if (dst != nullptr && rx_len > 0u) {
+            const size_t n = std::min(rx_len, rx_commit);
+            if (n > 0u) {
+                auto buf = dst->reserve(n);
+                if (!buf.has_value()) return v2::make_unexpected(buf.error());
+                std::fill_n(buf->data, n, uint8_t{0xAAu});
+                if (n > 6u) buf->data[6] = resp_b6;
+                if (n > 7u) buf->data[7] = resp_b7;
+                auto c = dst->commit(n);
+                if (!c.has_value()) return c;
+            }
+            totals_.rx = n;
+        }
+        return {};
+    }
+    v2::result_t<v2::bus::TransferTotals> waitTransferBackend(Context&) override
+    {
+        return totals_;
+    }
+    bool transferBusyBackend(Context&) override
+    {
+        return false;
+    }
+
+private:
+    v2::bus::TransferTotals totals_{};
+};
+
+TEST(BoardHelpers, PrepareSharedSdSpiSkipsCmd0OnCmd58Failure)
+{
+    Hal hal;
+    ASSERT_TRUE(hal.begin().has_value());
+    auto& registry = v2::bus::GlobalBusRegistry::instance();
+    const auto key = v2::bus::ResourceKey::fromPins(v2::types::bus_kind_t::SPI, {18, 23, 38});
+    auto fake      = std::make_unique<RecordingRawSpiBus>();
+    auto* wire     = fake.get();
+    auto token =
+        registry.acquireOrFind(hal.resourceDomain().ownerDomainId(), v2::types::bus_kind_t::SPI,
+                               v2::bus::BusRole::Master, key, [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
+                                   return std::unique_ptr<v2::bus::IBus>(std::move(fake));
+                               });
+    ASSERT_TRUE(token.has_value());
+    const v2::spi::BusHandle bus{token.value()};
+
+    auto sawCmd = [&](uint8_t opcode) {
+        for (const auto& t : wire->tx_log) {
+            if (!t.empty() && t[0] == opcode) return true;
+        }
+        return false;
+    };
+
+    // CMD58 transfer error must NOT fall through to CMD0 on zero-initialized buffer.
+    wire->tx_log.clear();
+    wire->fail_cmd58 = true;
+    m5stack::prepareSharedSdSpi(hal, bus, 4, 5);
+    EXPECT_TRUE(sawCmd(0x7Au));
+    EXPECT_FALSE(sawCmd(0x40u));
+
+    // Short read must NOT trigger CMD0.
+    wire->tx_log.clear();
+    wire->fail_cmd58 = false;
+    wire->rx_commit  = 6u;
+    m5stack::prepareSharedSdSpi(hal, bus, 4, 5);
+    EXPECT_TRUE(sawCmd(0x7Au));
+    EXPECT_FALSE(sawCmd(0x40u));
+
+    // Successful CMD58 with matching tail bytes (e.g. idle 0xFF/0xFF) sends CMD0.
+    wire->tx_log.clear();
+    wire->rx_commit = 8u;
+    wire->resp_b6   = 0xFFu;
+    wire->resp_b7   = 0xFFu;
+    m5stack::prepareSharedSdSpi(hal, bus, 4, 5);
+    EXPECT_TRUE(sawCmd(0x7Au));
+    EXPECT_TRUE(sawCmd(0x40u));
+
+    // Successful CMD58 with differing tail bytes skips CMD0.
+    wire->tx_log.clear();
+    wire->resp_b6 = 0x01u;
+    wire->resp_b7 = 0xFFu;
+    m5stack::prepareSharedSdSpi(hal, bus, 4, 5);
+    EXPECT_TRUE(sawCmd(0x7Au));
+    EXPECT_FALSE(sawCmd(0x40u));
+
+    EXPECT_TRUE(hal.SPI.close(bus).has_value());
+    EXPECT_TRUE(hal.end().has_value());
+}
+
+TEST(BoardHelpers, ProbeAxpPmicClassifiesIdsAndPreservesSharedBus)
+{
+    Hal hal;
+    ASSERT_TRUE(hal.begin().has_value());
+    auto& registry    = v2::bus::GlobalBusRegistry::instance();
+    const auto domain = hal.resourceDomain().ownerDomainId();
+    const auto kind   = v2::types::bus_kind_t::I2C;
+    const auto key    = v2::bus::ResourceKey::fromPins(kind, {22, 21});
+    int closes        = 0;
+    auto fake         = std::make_unique<ProbeBus>();
+    auto* wire        = fake.get();
+    wire->closeCount  = &closes;
+    auto token        = registry.acquireOrFind(domain, kind, v2::bus::BusRole::Master, key,
+                                               [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
+                                            return std::unique_ptr<v2::bus::IBus>(std::move(fake));
+                                        });
+    ASSERT_TRUE(token.has_value());
+
+    wire->axpId = 0x03u;
+    EXPECT_EQ(m5stack::probeAxpPmic(hal), Result::Match);
+    wire->axpId = 0x4Au;
+    EXPECT_EQ(m5stack::probeAxpPmic(hal), Result::Match);
+    wire->axpId = 0x99u;
+    EXPECT_EQ(m5stack::probeAxpPmic(hal), Result::NoMatch);
+    wire->addressError = Error::I2C_NO_ACK;
+    EXPECT_EQ(m5stack::probeAxpPmic(hal), Result::NoMatch);
+    wire->addressError = Error::OK;
+    wire->readError    = Error::I2C_NO_ACK;
+    EXPECT_EQ(m5stack::probeAxpPmic(hal), Result::Indeterminate);
+    wire->readError    = Error::OK;
+    wire->addressError = Error::I2C_BUS_ERROR;
+    EXPECT_EQ(m5stack::probeAxpPmic(hal), Result::Indeterminate);
+
+    EXPECT_EQ(closes, 0);
+    EXPECT_TRUE(hal.I2C.close(v2::i2c::BusHandle{token.value()}).has_value());
+    EXPECT_EQ(closes, 1);
+    EXPECT_TRUE(hal.end().has_value());
 }
 }  // namespace
 int main(int argc, char** argv)

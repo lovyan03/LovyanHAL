@@ -6,9 +6,10 @@
 #include <sdkconfig.h>
 #endif
 #if defined(CONFIG_IDF_TARGET_ESP32)
+#include "esp32/core.hpp"
 #include "esp32/core2.hpp"
 namespace lhal::v2::boards::m5stack {
-using Candidates = BoardList<Core2>;
+using Candidates = BoardList<Core2, CoreStack>;
 }
 #elif defined(CONFIG_IDF_TARGET_ESP32S3)
 #include "esp32s3/cores3.hpp"

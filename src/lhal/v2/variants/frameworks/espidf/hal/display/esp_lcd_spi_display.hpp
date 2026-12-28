@@ -7,7 +7,7 @@
 // other SPI peripherals (e.g. SD card) via ESP-IDF's `spi_device_acquire_bus`
 // arbitration, embeds FreeRTOS completion sync (with `portYIELD_FROM_ISR()`),
 // and falls back transparently to `PortableSpiDisplay` for software/remote SPI
-// buses or custom command tables.
+// buses, 9-bit D/C, custom command tables, or an external `BacklightHandle`.
 // Note: Access-batching scope support (`hasAccessScope()`) depends on the
 // active mode: `Mode::EspLcd` exposes NULL `begin_access`/`end_access` ops
 // (no scope), whereas `Mode::Portable` delegates to `PortableSpiDisplay` and
@@ -58,7 +58,7 @@ public:
     {
         const bool valid_dc = (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc >= 0) || (cfg.dc_mode == spi::DcMode::Bit);
         if (!bus.valid() || !valid_dc || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u ||
-            !lhal::v2::display::detail::validPanelBounds(cfg)) {
+            !lhal::v2::display::detail::validPanelBounds(cfg) || (cfg.backlight.valid() && cfg.pin_bl >= 0)) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         // Unset GPIO group / allocator come from the bus's resource domain
@@ -75,10 +75,11 @@ public:
         end();
 
         // Check whether `bus` is a local ESP-IDF hardware SPI host.
-        // Software SPI, remote SPI, 9-bit D/C, or custom init_cmds fall back to PortableSpiDisplay.
+        // Software SPI, remote SPI, 9-bit D/C, custom init_cmds, or an external
+        // BacklightHandle fall back to PortableSpiDisplay.
         ::spi_host_device_t host = SPI2_HOST;
         bool use_esp_lcd         = false;
-        if (cfg.dc_mode == spi::DcMode::Pin && cfg.init_cmds == nullptr &&
+        if (cfg.dc_mode == spi::DcMode::Pin && cfg.init_cmds == nullptr && !cfg.backlight.valid() &&
             (cfg.native_format->bits_per_pixel == 16u || cfg.native_format->bits_per_pixel == 24u)) {
             auto& reg    = bus::GlobalBusRegistry::instance();
             auto entered = reg.enterAccess(bus.token(), types::bus_kind_t::SPI, bus::BusRole::Master);
@@ -112,7 +113,7 @@ public:
         // gets no reset pin and resets the panel with SWRESET instead.
         gpio::GPIOGroup* gg = resources.gpio;
         if (cfg.pin_rst >= 0 && gg != nullptr) {
-            auto pin = lhal::v2::display::detail::panelOutput(*gg, cfg.pin_rst);
+            auto pin = lhal::v2::display::detail::panelOutput(*gg, cfg.pin_rst, true);
             if (!pin.has_value()) {
                 end();
                 return static_cast<lhal_if_v2_status_t>(pin.error());
@@ -125,7 +126,7 @@ public:
         _bl_active_high = cfg.bl_active_high;
         _has_bl         = false;
         if (cfg.pin_bl >= 0 && gg != nullptr) {
-            auto pin = lhal::v2::display::detail::panelOutput(*gg, cfg.pin_bl);
+            auto pin = lhal::v2::display::detail::panelOutput(*gg, cfg.pin_bl, !_bl_active_high);
             if (!pin.has_value()) {
                 end();
                 return static_cast<lhal_if_v2_status_t>(pin.error());

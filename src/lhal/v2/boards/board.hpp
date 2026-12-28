@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <lhal/v2/hal/display/backlight.hpp>
 #include <lhal_if/v2/image/display.hpp>
 #include <lhal_if/v2/input/touch.hpp>
 #include <cstddef>
@@ -29,10 +30,30 @@ using ConcatBoardLists = typename detail::Join<BoardList<>, Lists...>::type;
 
 enum class SlotState : uint8_t { NotStarted, Failed, Ready };
 
-// Each supported board has one panel and one optional touch controller.
+/// Numeric board identifier matching canonical M5Stack board IDs (0 = unknown).
+using BoardId                            = uint16_t;
+inline constexpr BoardId kBoardIdUnknown = 0u;
+
+enum class PmicKind : uint8_t { Unknown = 0, Axp192, Axp2101, Pm1 };
+/// `Ili9342Default` covers ILI9342 panels that did not respond to the E read-back key.
+enum class PanelKind : uint8_t { Unknown = 0, Ili9342Default, Ili9342E, St7102 };
+
+// Each supported board has one panel, one optional backlight, and one optional touch controller.
 // Slot diagnostics remain available even if discovery omits a device.
 class BoardDevices {
 public:
+    BoardId boardId() const noexcept
+    {
+        return board_id_;
+    }
+    PmicKind pmicKind() const noexcept
+    {
+        return pmic_kind_;
+    }
+    PanelKind panelKind() const noexcept
+    {
+        return panel_kind_;
+    }
     size_t displayCount() const noexcept
     {
         return display_.valid() ? 1 : 0;
@@ -40,6 +61,18 @@ public:
     lhal_if::v2::DisplayHandle display(size_t i) const noexcept
     {
         return i == 0 ? display_ : lhal_if::v2::DisplayHandle{};
+    }
+    size_t backlightCount() const noexcept
+    {
+        return backlight_.valid() ? 1 : 0;
+    }
+    display::BacklightHandle backlight(size_t i) const noexcept
+    {
+        return i == 0 ? backlight_ : display::BacklightHandle{};
+    }
+    display::BacklightHandle backlightForDisplay(size_t i) const noexcept
+    {
+        return (i == 0 && display_.valid()) ? backlight_ : display::BacklightHandle{};
     }
     size_t touchCount() const noexcept
     {
@@ -70,7 +103,11 @@ public:
     }
 
 protected:
+    BoardId board_id_     = kBoardIdUnknown;
+    PmicKind pmic_kind_   = PmicKind::Unknown;
+    PanelKind panel_kind_ = PanelKind::Unknown;
     lhal_if::v2::DisplayHandle display_{};
+    display::BacklightHandle backlight_{};
     lhal_if::v2::TouchHandle touch_handle_{};
     SlotState panel_state_ = SlotState::NotStarted;
     SlotState touch_state_ = SlotState::NotStarted;
