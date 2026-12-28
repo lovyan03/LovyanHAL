@@ -459,6 +459,17 @@ private:
             return LHAL_IF_V2_UNSUPPORTED;
         }
 
+        // PPA widens RGB565 by a left shift (0xFFFF becomes F8 FC F8), while
+        // blit() promises bit replication unless it scales or FLAG_FAST is set.
+        // Leave those to the CPU; scaled copies have no CPU path and stay on PPA.
+        const bool swap_wh       = (flags & LHAL_IF_V2_BLITTER_FLAG_ROT_90) != 0u;
+        const uint32_t eff_dst_w = swap_wh ? dst->height : dst->width;
+        const uint32_t eff_dst_h = swap_wh ? dst->width : dst->height;
+        if ((flags & LHAL_IF_V2_BLITTER_FLAG_FAST) == 0u && in_cm == PPA_SRM_COLOR_MODE_RGB565 &&
+            out_cm != PPA_SRM_COLOR_MODE_RGB565 && eff_dst_w == src->width && eff_dst_h == src->height) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+
         // Destination must be a pre-registered RAM buffer aligned to cache line size.
         if (!esp_ptr_internal(dst->data) && !esp_ptr_external_ram(dst->data)) {
             return LHAL_IF_V2_UNSUPPORTED;
@@ -488,26 +499,23 @@ private:
         const uint32_t src_pic_w = static_cast<uint32_t>(src->stride_bytes) / src_bpp;
         const uint32_t src_pic_h = static_cast<uint32_t>(src->y) + static_cast<uint32_t>(src->height);
 
+        // PPA rotates first and then mirrors along the output axes, which is the
+        // order blitter.h defines, so rotation and mirror flags map one to one.
         ppa_srm_rotation_angle_t rot = PPA_SRM_ROTATION_ANGLE_0;
-        bool swap_wh                 = false;
         switch (flags & LHAL_IF_V2_BLITTER_FLAG_ROT_MASK) {
             case LHAL_IF_V2_BLITTER_FLAG_ROT_90:
-                rot     = PPA_SRM_ROTATION_ANGLE_270;  // PPA angle is CCW; C-ABI flag is CW
-                swap_wh = true;
+                rot = PPA_SRM_ROTATION_ANGLE_270;  // PPA angle is CCW; C-ABI flag is CW
                 break;
             case LHAL_IF_V2_BLITTER_FLAG_ROT_180:
                 rot = PPA_SRM_ROTATION_ANGLE_180;
                 break;
             case LHAL_IF_V2_BLITTER_FLAG_ROT_270:
-                rot     = PPA_SRM_ROTATION_ANGLE_90;
-                swap_wh = true;
+                rot = PPA_SRM_ROTATION_ANGLE_90;
                 break;
             default:
                 break;
         }
 
-        const uint32_t eff_dst_w = swap_wh ? dst->height : dst->width;
-        const uint32_t eff_dst_h = swap_wh ? dst->width : dst->height;
         // PPA SRM quantizes scale factors to 1/16 steps (truncating fractional bits).
         // Reject ratios that cannot be represented exactly so dst is never partially written.
         if (((eff_dst_w * 16u) % src->width) != 0u || ((eff_dst_h * 16u) % src->height) != 0u) {

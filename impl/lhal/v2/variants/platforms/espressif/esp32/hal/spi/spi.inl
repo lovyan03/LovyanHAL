@@ -801,10 +801,12 @@ bool Bus_esp32::_regEligible(const spi::MasterAccessConfig& cfg, const spi::Tran
         desc.command_bytes > 4u) {
         return false;
     }
+    const spi::PhaseWidths widths = desc.override_line_widths ? desc.line_widths : cfg.line_widths;
+    if (!widths.allSingle()) {
+        return false;
+    }
     const uint8_t flags = accessUnsupportedFlags();
-    if ((flags & kAccessUnsupportedFixed) != 0u ||
-        ((flags & kAccessMultiLaneDefault) != 0u && !desc.override_line_widths) ||
-        (desc.override_line_widths && !desc.line_widths.allSingle())) {
+    if ((flags & kAccessUnsupportedFixed) != 0u) {
         return false;
     }
     return true;

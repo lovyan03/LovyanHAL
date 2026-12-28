@@ -55,6 +55,18 @@ public:
     {
         return devices_ ? name_ : "Unknown";
     }
+    BoardId boardId() const noexcept
+    {
+        return devices_ ? devices_->boardId() : kBoardIdUnknown;
+    }
+    PmicKind pmicKind() const noexcept
+    {
+        return devices_ ? devices_->pmicKind() : PmicKind::Unknown;
+    }
+    PanelKind panelKind() const noexcept
+    {
+        return devices_ ? devices_->panelKind() : PanelKind::Unknown;
+    }
     size_t displayCount() const noexcept
     {
         return devices_ ? devices_->displayCount() : 0;
@@ -62,6 +74,18 @@ public:
     auto display(size_t i) const noexcept
     {
         return devices_ ? devices_->display(i) : lhal_if::v2::DisplayHandle{};
+    }
+    size_t backlightCount() const noexcept
+    {
+        return devices_ ? devices_->backlightCount() : 0;
+    }
+    auto backlight(size_t i) const noexcept
+    {
+        return devices_ ? devices_->backlight(i) : display::BacklightHandle{};
+    }
+    auto backlightForDisplay(size_t i) const noexcept
+    {
+        return devices_ ? devices_->backlightForDisplay(i) : display::BacklightHandle{};
     }
     size_t touchCount() const noexcept
     {

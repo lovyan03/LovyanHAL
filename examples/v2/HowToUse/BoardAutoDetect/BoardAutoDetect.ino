@@ -7,8 +7,8 @@
 // color, and logs touch points in `loop()`.
 //
 // Supported targets (via `m5stack::Candidates`):
-//   - ESP32    : M5Stack Core2
-//   - ESP32-S3 : M5Stack CoreS3
+//   - ESP32    : M5Stack Core (BASIC / GRAY / GO / FIRE), Core2, Tough
+//   - ESP32-S3 : M5Stack CoreS3, StopWatch
 //   - ESP32-P4 : M5Stack CoreP4X
 // =============================================================================
 

@@ -53,7 +53,13 @@ public:
             return status;
         }
         const auto power = initCoreP4XPowerAndBacklight(hal);
-        if (!power.has_value()) return power;
+        if (!power.has_value()) {
+            char saved_error[sizeof(last_error_)]{};
+            std::snprintf(saved_error, sizeof(saved_error), "%s", last_error_);
+            end();
+            std::snprintf(last_error_, sizeof(last_error_), "%s", saved_error);
+            return power;
+        }
         touch_state_ = initTouch(hal) ? SlotState::Ready : SlotState::Failed;
         panel_state_ = initDisplay() ? SlotState::Ready : SlotState::Failed;
         if (panel_state_ == SlotState::Ready) display_ = display_device_.handle();
@@ -62,8 +68,14 @@ public:
 
     void end() noexcept
     {
-        touch_handle_ = {};
-        display_      = {};
+        if (backlight_.valid()) {
+            (void)backlight_.setLevel(0u);
+        }
+        backlight_       = {};
+        backlight_token_ = 0u;
+        backlight_level_ = 0u;
+        touch_handle_    = {};
+        display_         = {};
         touch_.end();
         touch_int_ok_ = false;
         display_device_.end();
@@ -82,21 +94,27 @@ public:
         i2c_owned_   = false;
         i2c_bus_     = {};
         hal_         = nullptr;
+        board_id_    = kBoardIdUnknown;
+        pmic_kind_   = PmicKind::Unknown;
+        panel_kind_  = PanelKind::Unknown;
         panel_state_ = touch_state_ = SlotState::NotStarted;
         last_error_[0]              = 0;
     }
 
 private:
-    Hal* hal_       = nullptr;
-    bool i2c_owned_ = false;
+    Hal* hal_                 = nullptr;
+    bool i2c_owned_           = false;
+    uint64_t backlight_token_ = 0u;
+    uint16_t backlight_level_ = 0u;
 
     using EspLcdDisplay       = variants::frameworks::espidf::display::EspLcdDisplay;
     using EspLcdDisplayConfig = variants::frameworks::espidf::display::EspLcdDisplayConfig;
     using EspPpaBlitter       = variants::frameworks::espidf::display::EspPpaBlitter;
     using EspPpaBlitterConfig = variants::frameworks::espidf::display::EspPpaBlitterConfig;
 
-    static constexpr int kScreenW = 480;
-    static constexpr int kScreenH = 480;
+    static constexpr int kScreenW                    = 480;
+    static constexpr int kScreenH                    = 480;
+    static constexpr uint16_t kDefaultBacklightLevel = 23130u;  // ~90 / 255
     i2c::BusHandle i2c_bus_{};
     input::Cst3530Touch touch_{};
     gpio::Pin touch_int_{};
@@ -123,10 +141,47 @@ private:
         return {};
     }
 
+    static lhal_if_v2_status_t opSetBacklightLevel(void* ctx, uint64_t token, uint16_t level) noexcept
+    {
+        auto* self = static_cast<CoreP4X*>(ctx);
+        if (self == nullptr || self->backlight_token_ == 0u || self->backlight_token_ != token ||
+            !self->i2c_bus_.valid()) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        i2c::MasterAccessor ioe1{self->i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x4F).setFreq(100000)};
+        const uint8_t b       = scaleLevelToByte(level);
+        const uint16_t duty   = static_cast<uint16_t>(0x8000u | (b << 4) | (b >> 4));
+        const uint8_t bytes[] = {0x1Bu, static_cast<uint8_t>(duty), static_cast<uint8_t>(duty >> 8)};
+        const auto status     = ioe1.write(bytes, sizeof(bytes));
+        if (!status.has_value()) {
+            return static_cast<lhal_if_v2_status_t>(status.error());
+        }
+        self->backlight_level_ = level;
+        return LHAL_IF_V2_OK;
+    }
+
+    static lhal_if_v2_status_t opGetBacklightLevel(void* ctx, uint64_t token, uint16_t* out_level) noexcept
+    {
+        auto* self = static_cast<CoreP4X*>(ctx);
+        if (self == nullptr || self->backlight_token_ == 0u || self->backlight_token_ != token) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (out_level == nullptr) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        *out_level = self->backlight_level_;
+        return LHAL_IF_V2_OK;
+    }
+
+    static constexpr display::BacklightOps kBacklightOps = {
+        &CoreP4X::opSetBacklightLevel,
+        &CoreP4X::opGetBacklightLevel,
+    };
+
     result_t<void> initCoreP4XPowerAndBacklight(Hal& hal)
     {
-        auto i2c =
-            bus::detail::PoolBusAcquisition::acquire(hal.I2C, i2c::BusConfig{}.setPinSda(11).setPinScl(9), i2c_owned_);
+        auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(11).setPinScl(9),
+                                                                i2c_owned_);
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
             return make_unexpected(i2c.error());
@@ -135,6 +190,17 @@ private:
 
         i2c::MasterAccessor pm1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x6E).setFreq(100000)};
         i2c::MasterAccessor ioe1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x4F).setFreq(100000)};
+
+        // Verify PM1 ID before issuing any power writes.
+        auto pm1_id = pm1.readRegister8(0x00);
+        if (!pm1_id.has_value()) {
+            std::snprintf(last_error_, sizeof(last_error_), "PM1 ID read err=%d", static_cast<int>(pm1_id.error()));
+            return make_unexpected(pm1_id.error());
+        }
+        if (pm1_id.value() != 0x50u) {
+            std::snprintf(last_error_, sizeof(last_error_), "PM1 ID mismatch got=0x%02x", pm1_id.value());
+            return make_unexpected(error::error_t::IO_ERROR);
+        }
 
         result_t<void> res{};
         const auto upd = [&](i2c::MasterAccessor& dev, uint8_t reg, uint8_t clear_mask, uint8_t set_mask) {
@@ -161,11 +227,17 @@ private:
         upd(ioe1, 0x06, 0x00, 0x07);
         upd(ioe1, 0x06, 0x00, 0x08);
         wr16(ioe1, 0x25, 1000u);
-        // Backlight brightness = 90/255
-        const uint16_t duty = static_cast<uint16_t>((90u << 4) | (90u >> 4));
-        wr16(ioe1, 0x1B, static_cast<uint16_t>(0x8000u | duty));
+        // Keep PWM1 enabled (EN=1) at 0% duty so IO9 is not released to its HIGH GPIO latch.
+        wr16(ioe1, 0x1B, 0x8000u);
         if (!res.has_value()) return res;
         vTaskDelay(pdMS_TO_TICKS(150));
+
+        board_id_        = board_id::kM5CoreP4X;
+        pmic_kind_       = PmicKind::Pm1;
+        panel_kind_      = PanelKind::St7102;
+        backlight_token_ = display::detail::nextToken();
+        backlight_level_ = 0u;
+        backlight_       = display::BacklightHandle{this, &kBacklightOps, backlight_token_};
         return res;
     }
 
@@ -336,6 +408,10 @@ private:
         if (dst != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "EspLcdDisplay::begin err=%d", static_cast<int>(dst));
             return false;
+        }
+        const auto bl_rc = backlight_.setLevel(kDefaultBacklightLevel);
+        if (bl_rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "backlight setLevel err=%d", static_cast<int>(bl_rc));
         }
 
         return true;

@@ -8,6 +8,7 @@
 #define LHAL_V2_HAL_DISPLAY_SPI_PANEL_CONFIG_HPP_
 
 #include "../../../../lhal_if/v2/image/display.hpp"
+#include "backlight.hpp"
 #include "../gpio/group.hpp"
 #include "../memory/allocator.hpp"
 #include "../spi/spi.hpp"
@@ -100,6 +101,12 @@ struct SpiPanelConfig {
     /// a remote bus, which carries no local resources: there `begin()` returns
     /// INVALID_ARGUMENT for RST / BL without a group.
     lhal::v2::gpio::GPIOGroup* gpio = nullptr;
+
+    /// Optional independent backlight handle wired through EXT_POWER::set_brightness().
+    /// Mutually exclusive with `pin_bl >= 0` (setting both returns INVALID_ARGUMENT).
+    /// When used, `begin()` does not turn the backlight on and `end()` does not turn it
+    /// off; callers control power-on/off timing directly or via EXT_POWER::set_brightness().
+    BacklightHandle backlight{};
 
     /// Hint for async-capable backends (e.g. ESP-IDF esp_lcd SPI transaction queue depth).
     uint8_t trans_queue_depth = 10u;
@@ -286,6 +293,17 @@ struct SpiPanelConfig {
     SpiPanelConfig setGpio(lhal::v2::gpio::GPIOGroup* v) && noexcept
     {
         gpio = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setBacklight(BacklightHandle v) & noexcept
+    {
+        backlight = v;
+        return *this;
+    }
+    SpiPanelConfig setBacklight(BacklightHandle v) && noexcept
+    {
+        backlight = v;
         return *this;
     }
 

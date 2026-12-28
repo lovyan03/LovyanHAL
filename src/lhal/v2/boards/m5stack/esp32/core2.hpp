@@ -4,8 +4,11 @@
 #include "../i2c_util.hpp"
 
 #include <lhal/v2/hal/display/display.hpp>
+#include <lhal/v2/hal/display/panels/ili9342.hpp>
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
+#include <lhal/v2/hal/input/touch_chsc6540.hpp>
 #include <lhal/v2/hal/input/touch_ft5x06.hpp>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -25,12 +28,12 @@ public:
 
     const char* name() const noexcept
     {
-        return "M5Stack Core2";
+        return board_name_;
     }
 
     static ProbeResult probe(Hal& hal) noexcept
     {
-        return probeIds(hal, 21, 22, 400000, {{0x34, 0x03, 0x03}});
+        return probeAxpPmic(hal);
     }
 
     result_t<void> begin(Hal& hal = getDefaultHal())
@@ -42,89 +45,322 @@ public:
             std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
             return status;
         }
-        const auto power = initCore2PowerAndReset(hal);
-        if (!power.has_value()) return power;
-        panel_state_ = initDisplay(hal) ? SlotState::Ready : SlotState::Failed;
-        if (panel_state_ == SlotState::Ready) display_ = display_device_.handle();
-        // FT6336U vendor ID reads stabilize after the display has initialized.
-        touch_state_ = initTouch(hal) ? SlotState::Ready : SlotState::Failed;
+        const auto prepared = preparePowerAndIdentify(hal);
+        if (!prepared.has_value()) {
+            char saved_error[sizeof(last_error_)]{};
+            std::snprintf(saved_error, sizeof(saved_error), "%s", last_error_);
+            end();
+            std::snprintf(last_error_, sizeof(last_error_), "%s", saved_error);
+            return prepared;
+        }
+        initDevices(hal);
         return {};
     }
 
     void end() noexcept
     {
-        touch_handle_ = {};
-        display_      = {};
+        if (backlight_.valid()) {
+            (void)backlight_.setLevel(0u);
+        }
+        backlight_       = {};
+        backlight_token_ = 0u;
+        backlight_level_ = 0u;
+        touch_handle_    = {};
+        display_         = {};
         touch_.end();
+        tough_touch_.end();
         touch_int_ok_ = false;
         display_device_.end();
         if (hal_ && spi_owned_) (void)hal_->SPI.close(spi_bus_);
         spi_owned_ = false;
         spi_bus_   = {};
         if (hal_ && i2c_owned_) (void)hal_->I2C.close(i2c_bus_);
-        i2c_owned_   = false;
-        i2c_bus_     = {};
-        hal_         = nullptr;
+        i2c_owned_          = false;
+        i2c_bus_            = {};
+        hal_                = nullptr;
+        board_id_           = kBoardIdUnknown;
+        pmic_kind_          = PmicKind::Unknown;
+        panel_kind_         = PanelKind::Unknown;
+        panel_probe_failed_ = false;
+        board_name_         = "M5Stack Core2";
         panel_state_ = touch_state_ = SlotState::NotStarted;
         last_error_[0]              = 0;
     }
 
 private:
-    Hal* hal_       = nullptr;
-    bool spi_owned_ = false;
-    bool i2c_owned_ = false;
+    Hal* hal_                 = nullptr;
+    bool spi_owned_           = false;
+    bool i2c_owned_           = false;
+    bool panel_probe_failed_  = false;
+    const char* board_name_   = "M5Stack Core2";
+    uint64_t backlight_token_ = 0u;
+    uint16_t backlight_level_ = 0u;
 
-    static constexpr int kScreenW = 320;
-    static constexpr int kScreenH = 240;
+    static constexpr int kScreenW                    = 320;
+    static constexpr int kScreenH                    = 240;
+    static constexpr uint16_t kDefaultBacklightLevel = 51400u;  // ~200 / 255
     i2c::BusHandle i2c_bus_{};
     input::Ft5x06Touch touch_{};
+    input::Chsc6540Touch tough_touch_{};
     gpio::Pin touch_int_{};
     bool touch_int_ok_ = false;
     spi::BusHandle spi_bus_{};
     display::PortableSpiDisplay display_device_{};
 
-    result_t<void> initCore2PowerAndReset(Hal& hal)
+    static lhal_if_v2_status_t opSetBacklightLevel(void* ctx, uint64_t token, uint16_t level) noexcept
     {
-        auto i2c =
-            bus::detail::PoolBusAcquisition::acquire(hal.I2C, i2c::BusConfig{}.setPinSda(21).setPinScl(22), i2c_owned_);
+        auto* self = static_cast<Core2*>(ctx);
+        if (self == nullptr || self->backlight_token_ == 0u || self->backlight_token_ != token ||
+            !self->i2c_bus_.valid()) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        i2c::MasterAccessor axp{self->i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
+        const uint8_t b = scaleLevelToByte(level);
+        result_t<void> res{};
+        if (self->pmic_kind_ == PmicKind::Axp2101) {
+            if (b > 0u) {
+                const uint8_t v = static_cast<uint8_t>((b + 641u) >> 5);
+                auto wr         = axp.writeRegister8(0x96, v);
+                if (!wr.has_value()) res = make_unexpected(wr.error());
+                if (res.has_value()) res = axp.modifyRegister8(0x90, 0x00, 0x10);
+            } else {
+                res = axp.modifyRegister8(0x90, 0x10, 0x00);
+            }
+        } else if (self->pmic_kind_ == PmicKind::Axp192 && self->board_id_ == board_id::kM5Tough) {
+            if (b > 0u) {
+                const uint8_t n = static_cast<uint8_t>(7u + (static_cast<uint32_t>(b) * 9u) / 256u);
+                res             = axp.modifyRegister8(0x28, 0x0F, n);
+                if (res.has_value()) res = axp.modifyRegister8(0x12, 0x00, 0x08);
+            } else {
+                res = axp.modifyRegister8(0x12, 0x08, 0x00);
+            }
+        } else if (self->pmic_kind_ == PmicKind::Axp192 && self->board_id_ == board_id::kM5StackCore2) {
+            if (b > 0u) {
+                const uint8_t v = static_cast<uint8_t>((b >> 3) + 72u);
+                auto wr         = axp.writeRegister8(0x27, v);
+                if (!wr.has_value()) res = make_unexpected(wr.error());
+                if (res.has_value()) res = axp.modifyRegister8(0x12, 0x00, 0x02);
+            } else {
+                res = axp.modifyRegister8(0x12, 0x02, 0x00);
+            }
+        } else {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+        if (!res.has_value()) {
+            return static_cast<lhal_if_v2_status_t>(res.error());
+        }
+        self->backlight_level_ = level;
+        return LHAL_IF_V2_OK;
+    }
+
+    static lhal_if_v2_status_t opGetBacklightLevel(void* ctx, uint64_t token, uint16_t* out_level) noexcept
+    {
+        auto* self = static_cast<Core2*>(ctx);
+        if (self == nullptr || self->backlight_token_ == 0u || self->backlight_token_ != token) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (out_level == nullptr) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        *out_level = self->backlight_level_;
+        return LHAL_IF_V2_OK;
+    }
+
+    static constexpr display::BacklightOps kBacklightOps = {
+        &Core2::opSetBacklightLevel,
+        &Core2::opGetBacklightLevel,
+    };
+
+    // Power up, identify PMIC / panel variant / Core2 vs Tough, and bind the
+    // backlight handle without initializing the display or touch device.
+    result_t<void> preparePowerAndIdentify(Hal& hal)
+    {
+        auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(21).setPinScl(22),
+                                                                i2c_owned_);
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
             return make_unexpected(i2c.error());
         }
         i2c_bus_ = i2c.value();
 
-        // Deselect TF/SD card CS (GPIO 4)
+        // Read PMIC chip ID before issuing any write (AXP192 vs AXP2101 registers differ).
+        i2c::MasterAccessor axp{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
+        auto ack = axp.probe();
+        if (!ack.has_value()) {
+            std::snprintf(last_error_, sizeof(last_error_), "PMIC probe err=%d", static_cast<int>(ack.error()));
+            return make_unexpected(ack.error());
+        }
+        auto id_res = axp.readRegister8(0x03);
+        if (!id_res.has_value()) {
+            std::snprintf(last_error_, sizeof(last_error_), "PMIC ID read err=%d", static_cast<int>(id_res.error()));
+            return make_unexpected(id_res.error());
+        }
+        const uint8_t pmic_id = id_res.value();
+        if (pmic_id == 0x03u) {
+            pmic_kind_ = PmicKind::Axp192;
+        } else if (pmic_id == 0x4Au) {
+            pmic_kind_ = PmicKind::Axp2101;
+        } else {
+            std::snprintf(last_error_, sizeof(last_error_), "Unknown PMIC id=0x%02x", pmic_id);
+            return make_unexpected(error::error_t::IO_ERROR);
+        }
+
+        // Deselect TF/SD card CS (GPIO 4).
         auto sd_cs = hal.Gpio.tryGetPin(4);
         if (sd_cs.has_value()) {
             (void)sd_cs->setMode(types::gpio_mode_t::Output);
             (void)sd_cs->write(true);
         }
 
-        // AXP192 @ 0x34: enable LDO2 (LCD/Touch 3.3V), DCDC3 (backlight), pulse GPIO4 LCD reset
-        i2c::MasterAccessor axp{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
         result_t<void> res{};
         const auto step = [&](i2c::MasterAccessor& dev, uint8_t reg, uint8_t clear_mask, uint8_t set_mask) {
             if (res.has_value()) res = checkUpdate(last_error_, dev.modifyRegister8(reg, clear_mask, set_mask));
         };
-        step(axp, 0x95, 0x8D, 0x84);                                   // GPIO4 output
-        step(axp, 0x28, 0x00, 0xF0);                                   // LDO2 3.3V
-        step(axp, 0x12, 0x00, 0x06);                                   // LDO2 + DCDC3 enable
-        step(axp, 0x27, 0x7F, static_cast<uint8_t>((200 >> 3) + 72));  // DCDC3 backlight
-        step(axp, 0x92, 0x07, 0x00);
-        step(axp, 0x96, 0x02, 0x00);  // LCD_RST low
-        step(axp, 0x94, 0x02, 0x00);
-        if (!res.has_value()) return res;
-        vTaskDelay(pdMS_TO_TICKS(20));
-        step(axp, 0x96, 0x00, 0x02);  // LCD_RST high
-        step(axp, 0x94, 0x00, 0x02);
-        if (!res.has_value()) return res;
-        vTaskDelay(pdMS_TO_TICKS(300));
-        return res;
+        const auto wr = [&](i2c::MasterAccessor& dev, uint8_t reg, uint8_t val) {
+            if (res.has_value()) res = i2cWrite8(last_error_, dev, reg, val);
+        };
+
+        int64_t rst_release_us = 0;
+        if (pmic_kind_ == PmicKind::Axp192) {
+            // Keep both DCDC3 (Core2 BL) and LDO3 (Tough BL) off through reset and clear.
+            step(axp, 0x12, 0x0A, 0x00);
+            step(axp, 0x95, 0x8D, 0x84);  // GPIO4 output
+            step(axp, 0x28, 0x00, 0xF0);  // LDO2 3.3V
+            step(axp, 0x12, 0x00, 0x04);  // LDO2 enable
+            step(axp, 0x92, 0x07, 0x00);
+            step(axp, 0x96, 0x02, 0x00);  // LCD_RST low
+            step(axp, 0x94, 0x02, 0x00);
+            if (!res.has_value()) return res;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            step(axp, 0x96, 0x00, 0x02);  // LCD_RST high
+            step(axp, 0x94, 0x00, 0x02);
+            if (!res.has_value()) return res;
+            rst_release_us = esp_timer_get_time();
+        } else {
+            // Core2 v1.1 (AXP2101): keep BLDO1 (backlight) off, pulse ALDO2 (LCD_RST).
+            step(axp, 0x90, 0x10, 0x00);
+            step(axp, 0x23, 0x1F, 0x00);
+            step(axp, 0x90, 0x00, 0x08);  // ALDO4
+            step(axp, 0x80, 0x00, 0x05);
+            wr(axp, 0x82, 0x12);
+            wr(axp, 0x84, 0x6A);
+            step(axp, 0x90, 0x02, 0x00);  // ALDO2 low
+            if (!res.has_value()) return res;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            step(axp, 0x90, 0x00, 0x02);  // ALDO2 high
+            if (!res.has_value()) return res;
+            rst_release_us = esp_timer_get_time();
+        }
+
+        // Wait at least 120 ms real elapsed time after reset release before panel probing.
+        runtime::delayMs(130u);
+
+        // Keep MISO wired (GPIO 38): SPI2 is shared with microSD and M-Bus on Core2/Tough.
+        auto spi = bus::detail::PoolBusAcquisition::acquire(
+            hal.SPI, spi::BusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(38), spi_owned_);
+        if (!spi.has_value()) {
+            std::snprintf(last_error_, sizeof(last_error_), "SPI.acquire err=%d", static_cast<int>(spi.error()));
+            panel_probe_failed_ = true;
+        } else {
+            spi_bus_ = spi.value();
+            prepareSharedSdSpi(hal, spi_bus_, 4, 5);
+            auto variant = display::panels::ili9342::probeVariant(spi_bus_, 5, 15);
+            if (!variant.has_value()) {
+                std::snprintf(last_error_, sizeof(last_error_), "ILI9342 probe err=%d",
+                              static_cast<int>(variant.error()));
+                panel_probe_failed_ = true;
+            } else {
+                panel_kind_ = (variant.value() == display::panels::ili9342::Variant::Ili9342E)
+                                  ? PanelKind::Ili9342E
+                                  : PanelKind::Ili9342Default;
+            }
+        }
+
+        // FT6336U Tpon/Trsi requires >= 300 ms after reset release before I2C responds reliably.
+        const int64_t elapsed_ms = (esp_timer_get_time() - rst_release_us) / 1000;
+        if (elapsed_ms < 320) {
+            vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(320 - elapsed_ms)));
+        }
+
+        if (pmic_kind_ == PmicKind::Axp2101) {
+            board_id_   = board_id::kM5StackCore2;
+            board_name_ = "M5Stack Core2";
+        } else {
+            i2c::MasterAccessor touch38{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x38).setFreq(400000)};
+            i2c::MasterAccessor touch2e{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x2E).setFreq(400000)};
+            const auto res_38   = touch38.probe();
+            const auto res_2e   = touch2e.probe();
+            const auto out_38   = classifyProbeResult(res_38);
+            const auto out_2e   = classifyProbeResult(res_2e);
+            const auto detected = classifyAxp192Core2Family(out_38, out_2e);
+            if (detected == board_id::kM5Tough) {
+                board_id_   = board_id::kM5Tough;
+                board_name_ = "M5Tough";
+            } else if (detected == board_id::kM5StackCore2) {
+                board_id_   = board_id::kM5StackCore2;
+                board_name_ = "M5Stack Core2";
+            } else if (out_38 == ProbeOutcome::Fault) {
+                std::snprintf(last_error_, sizeof(last_error_), "Touch 0x38 probe err=%d",
+                              static_cast<int>(res_38.error()));
+                return make_unexpected(res_38.error());
+            } else if (out_2e == ProbeOutcome::Fault) {
+                std::snprintf(last_error_, sizeof(last_error_), "Touch 0x2E probe err=%d",
+                              static_cast<int>(res_2e.error()));
+                return make_unexpected(res_2e.error());
+            } else {
+                std::snprintf(last_error_, sizeof(last_error_), "Ambiguous AXP192 touch probe 0x38=%u 0x2E=%u",
+                              static_cast<unsigned>(out_38), static_cast<unsigned>(out_2e));
+                return make_unexpected(error::error_t::IO_ERROR);
+            }
+        }
+
+        backlight_token_ = display::detail::nextToken();
+        backlight_level_ = 0u;
+        backlight_       = display::BacklightHandle{this, &kBacklightOps, backlight_token_};
+        return {};
+    }
+
+    void initDevices(Hal& hal)
+    {
+        panel_state_ = (!panel_probe_failed_ && initDisplay()) ? SlotState::Ready : SlotState::Failed;
+        if (panel_state_ == SlotState::Ready) display_ = display_device_.handle();
+        if (board_id_ == board_id::kM5Tough) {
+            touch_state_ = initToughTouch(hal) ? SlotState::Ready : SlotState::Failed;
+        } else {
+            touch_state_ = initTouch(hal) ? SlotState::Ready : SlotState::Failed;
+        }
     }
 
     static bool readTouchIntActive(void* ctx) noexcept
     {
         return !static_cast<Core2*>(ctx)->touch_int_.read();
+    }
+
+    bool initToughTouch(Hal& hal)
+    {
+        auto int_pin = hal.Gpio.tryGetPin(39);
+        if (int_pin.has_value()) {
+            touch_int_    = int_pin.value();
+            touch_int_ok_ = touch_int_.setMode(types::gpio_mode_t::Input).has_value();
+        }
+        input::Chsc6540Config cfg{};
+        cfg.i2c_addr        = 0x2Eu;
+        cfg.freq_hz         = 400000u;
+        cfg.lock_wait_us    = 50000u;
+        cfg.min_x           = 0;
+        cfg.max_x           = kScreenW - 1;
+        cfg.min_y           = 0;
+        cfg.max_y           = kScreenH - 1;
+        cfg.max_points      = 2u;
+        cfg.read_int_active = touch_int_ok_ ? &readTouchIntActive : nullptr;
+        cfg.gpio_ctx        = this;
+        const auto rc       = tough_touch_.begin(i2c_bus_, cfg);
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "Chsc6540Touch.begin err=%d", static_cast<int>(rc));
+            return false;
+        }
+        touch_handle_ = tough_touch_.handle();
+        return true;
     }
 
     bool initTouch(Hal& hal)
@@ -155,17 +391,9 @@ private:
         return true;
     }
 
-    bool initDisplay(Hal& hal)
+    bool initDisplay()
     {
-        // Keep MISO wired (GPIO 38): SPI2 is shared with microSD and M-Bus on Core2,
-        // so the board must remain usable alongside SD and external libraries.
-        auto spi = bus::detail::PoolBusAcquisition::acquire(
-            hal.SPI, spi::BusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(38), spi_owned_);
-        if (!spi.has_value()) {
-            std::snprintf(last_error_, sizeof(last_error_), "SPI.acquire err=%d", static_cast<int>(spi.error()));
-            return false;
-        }
-        spi_bus_ = spi.value();
+        (void)backlight_.setEnabled(false);
 
         auto cfg                 = display::SpiPanelConfig::withDcPin(15, kScreenW, kScreenH);
         cfg.pin_cs               = 5;
@@ -176,15 +404,62 @@ private:
         cfg.native_format        = lhal_if_v2_pixel_format_rgb565_be();
         cfg.temp_alloc_max_bytes = 0u;
         cfg.window_cache         = display::WindowCache::PerAxis;
+        cfg.backlight            = backlight_;
 
-        const auto rc = display_device_.begin(spi_bus_, cfg);
+        auto rc = display_device_.attach(spi_bus_, cfg);
         if (rc != LHAL_IF_V2_OK) {
-            std::snprintf(last_error_, sizeof(last_error_), "PortableSpiDisplay.begin err=%d", static_cast<int>(rc));
+            std::snprintf(last_error_, sizeof(last_error_), "PortableSpiDisplay.attach err=%d", static_cast<int>(rc));
             return false;
         }
-        const lhal_if_v2_image_rect_t full{0, 0, kScreenW, kScreenH};
-        (void)display_device_.handle().fillRect(full, 0x0000u);
+        // Hardware reset already completed in preparePowerAndIdentify(); skip SWRESET.
+        if (panel_kind_ == PanelKind::Ili9342E) {
+            rc = display_device_.sendCommands(display::panels::ili9342::kIli9342ESetupCmds);
+            if (rc != LHAL_IF_V2_OK) {
+                std::snprintf(last_error_, sizeof(last_error_), "ILI9342E setup err=%d", static_cast<int>(rc));
+                display_device_.end();
+                return false;
+            }
+        }
+        rc = display_device_.setSleep(false);
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "SLPOUT err=%d", static_cast<int>(rc));
+            display_device_.end();
+            return false;
+        }
+        runtime::delayMs(120u);
 
+        rc = display_device_.applyConfig();
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "applyConfig err=%d", static_cast<int>(rc));
+            display_device_.end();
+            return false;
+        }
+
+        const lhal_if_v2_image_rect_t full{0, 0, kScreenW, kScreenH};
+        rc = display_device_.handle().fillRect(full, 0x0000u);
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "fillRect clear err=%d", static_cast<int>(rc));
+            display_device_.end();
+            return false;
+        }
+        rc = display_device_.handle().flush();
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "flush clear err=%d", static_cast<int>(rc));
+            display_device_.end();
+            return false;
+        }
+
+        rc = display_device_.setDisplayEnabled(true);
+        if (rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "DISPON err=%d", static_cast<int>(rc));
+            display_device_.end();
+            return false;
+        }
+        runtime::delayMs(20u);
+        const auto bl_rc = backlight_.setLevel(kDefaultBacklightLevel);
+        if (bl_rc != LHAL_IF_V2_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "backlight setLevel err=%d", static_cast<int>(bl_rc));
+        }
         return true;
     }
 };

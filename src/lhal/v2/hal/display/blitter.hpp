@@ -2,9 +2,9 @@
 //
 // Platform-independent 2D pixel buffer blitters implementing the C-ABI contract
 // in <lhal_if/v2/image/blitter.h>:
-// - `CpuBlitter`: zero-allocation, cache-agnostic CPU blit & fill with a
-//   3-tier conversion pipeline (same-format memcpy -> sibling-endian SWAR
-//   byte-swap -> 64-px stack-chunked RGBA8888 bridge).
+// - `CpuBlitter`: zero-allocation, cache-agnostic CPU blit & fill. Conversion
+//   paths are chosen by `resolveConverter()` in pixel_convert.hpp. 90-degree
+//   rotations and mirrors work for 8 to 32 bpp source formats, without scaling.
 // - `FallbackBlitter`: explicit composite blitter that tries `primary` first
 //   and falls back to `fallback` ONLY on pre-submission `LHAL_IF_V2_UNSUPPORTED`,
 //   with an optional post-fallback cache-sync hook for DMA-visible destinations.
@@ -14,6 +14,8 @@
 #include "../../../../lhal_if/v2/image/blitter.hpp"
 #include "detail.hpp"
 #include "fill_pixels.hpp"
+#include "pixel_compose.hpp"
+#include "pixel_convert.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -25,8 +27,8 @@ using lhal_if::v2::BlitterHandle;
 
 namespace blitter_detail {
 
-inline constexpr uint32_t kAllBlitterFlags =
-    LHAL_IF_V2_BLITTER_FLAG_ROT_MASK | LHAL_IF_V2_BLITTER_FLAG_MIRROR_X | LHAL_IF_V2_BLITTER_FLAG_MIRROR_Y;
+inline constexpr uint32_t kAllBlitterFlags = LHAL_IF_V2_BLITTER_FLAG_ROT_MASK | LHAL_IF_V2_BLITTER_FLAG_MIRROR_X |
+                                             LHAL_IF_V2_BLITTER_FLAG_MIRROR_Y | LHAL_IF_V2_BLITTER_FLAG_FAST;
 
 template <typename ViewT>
 inline bool isViewValid(const ViewT* v) noexcept
@@ -64,178 +66,148 @@ inline const uint8_t* rowPtr(const lhal_if_v2_image_const_view_t& v, uint16_t lo
     return static_cast<const uint8_t*>(v.data) + static_cast<ptrdiff_t>(row_off) + x_off;
 }
 
-inline void swap16Row(uint8_t* dst, const uint8_t* src, uint16_t count) noexcept
-{
-    size_t i       = 0u;
-    const size_t n = count;
-    // Process 2 pixels (4 bytes) at a time via memcpy (strict-aliasing safe).
-    const size_t n2 = n >> 1;
-    for (size_t k = 0u; k < n2; ++k) {
-        uint32_t v = 0u;
-        std::memcpy(&v, src + k * 4u, sizeof(v));
-        v = ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
-        std::memcpy(dst + k * 4u, &v, sizeof(v));
-    }
-    i = n2 << 1;
-    for (; i < n; ++i) {
-        const uint8_t b0 = src[i * 2u];
-        const uint8_t b1 = src[i * 2u + 1u];
-        dst[i * 2u]      = b1;
-        dst[i * 2u + 1u] = b0;
-    }
-}
+// Copies `count` pixels of `Bpp` bytes, moving `step` bytes through the source per pixel.
+using GatherFn = void (*)(uint8_t* dst, const uint8_t* src, ptrdiff_t step, uint32_t count);
 
-inline bool isSupportedConvertFormat(uint32_t id) noexcept
+template <uint8_t Bpp>
+inline void gatherPixels(uint8_t* dst, const uint8_t* src, ptrdiff_t step, uint32_t count) noexcept
 {
-    switch (id) {
-        case LHAL_IF_V2_PIXEL_FMT_ID_GRAY8:
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB332:
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB565_LE:
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB565_BE:
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB888:
-        case LHAL_IF_V2_PIXEL_FMT_ID_BGR888:
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGBA8888:
-        case LHAL_IF_V2_PIXEL_FMT_ID_BGRA8888:
-            return true;
-        default:
-            return false;
-    }
-}
-
-inline void toRgba8888(uint8_t* dst, const uint8_t* src, uint32_t src_id, size_t count) noexcept
-{
-    switch (src_id) {
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGBA8888:
-            std::memcpy(dst, src, count * 4u);
-            break;
-        case LHAL_IF_V2_PIXEL_FMT_ID_BGRA8888:
-            for (size_t i = 0u; i < count; ++i) {
-                dst[i * 4u + 0u] = src[i * 4u + 2u];
-                dst[i * 4u + 1u] = src[i * 4u + 1u];
-                dst[i * 4u + 2u] = src[i * 4u + 0u];
-                dst[i * 4u + 3u] = src[i * 4u + 3u];
-            }
-            break;
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB888:
-            for (size_t i = 0u; i < count; ++i) {
-                dst[i * 4u + 0u] = src[i * 3u + 0u];
-                dst[i * 4u + 1u] = src[i * 3u + 1u];
-                dst[i * 4u + 2u] = src[i * 3u + 2u];
-                dst[i * 4u + 3u] = 255u;
-            }
-            break;
-        case LHAL_IF_V2_PIXEL_FMT_ID_BGR888:
-            for (size_t i = 0u; i < count; ++i) {
-                dst[i * 4u + 0u] = src[i * 3u + 2u];
-                dst[i * 4u + 1u] = src[i * 3u + 1u];
-                dst[i * 4u + 2u] = src[i * 3u + 0u];
-                dst[i * 4u + 3u] = 255u;
-            }
-            break;
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB565_LE:
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB565_BE: {
-            const bool be = (src_id == LHAL_IF_V2_PIXEL_FMT_ID_RGB565_BE);
-            for (size_t i = 0u; i < count; ++i) {
-                const uint16_t p =
-                    be ? static_cast<uint16_t>((static_cast<uint16_t>(src[i * 2u]) << 8) | src[i * 2u + 1u])
-                       : static_cast<uint16_t>(src[i * 2u] | (static_cast<uint16_t>(src[i * 2u + 1u]) << 8));
-                const uint8_t r5 = static_cast<uint8_t>((p >> 11) & 0x1Fu);
-                const uint8_t g6 = static_cast<uint8_t>((p >> 5) & 0x3Fu);
-                const uint8_t b5 = static_cast<uint8_t>(p & 0x1Fu);
-                dst[i * 4u + 0u] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
-                dst[i * 4u + 1u] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4));
-                dst[i * 4u + 2u] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
-                dst[i * 4u + 3u] = 255u;
-            }
-            break;
+    // Index from the first pixel: stepping `src` past the last one would leave the image.
+    for (uint32_t n = 0u; n < count; ++n, dst += Bpp) {
+        const uint8_t* s = src + static_cast<ptrdiff_t>(n) * step;
+        for (uint8_t i = 0u; i < Bpp; ++i) {
+            dst[i] = s[i];
         }
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB332:
-            for (size_t i = 0u; i < count; ++i) {
-                const uint8_t p  = src[i];
-                const uint8_t r3 = static_cast<uint8_t>((p >> 5) & 0x07u);
-                const uint8_t g3 = static_cast<uint8_t>((p >> 2) & 0x07u);
-                const uint8_t b2 = static_cast<uint8_t>(p & 0x03u);
-                dst[i * 4u + 0u] = static_cast<uint8_t>((r3 << 5) | (r3 << 2) | (r3 >> 1));
-                dst[i * 4u + 1u] = static_cast<uint8_t>((g3 << 5) | (g3 << 2) | (g3 >> 1));
-                dst[i * 4u + 2u] = static_cast<uint8_t>((b2 << 6) | (b2 << 4) | (b2 << 2) | b2);
-                dst[i * 4u + 3u] = 255u;
-            }
-            break;
-        case LHAL_IF_V2_PIXEL_FMT_ID_GRAY8:
-            for (size_t i = 0u; i < count; ++i) {
-                const uint8_t g  = src[i];
-                dst[i * 4u + 0u] = g;
-                dst[i * 4u + 1u] = g;
-                dst[i * 4u + 2u] = g;
-                dst[i * 4u + 3u] = 255u;
-            }
-            break;
-        default:
-            break;
     }
 }
 
-inline void fromRgba8888(uint8_t* dst, const uint8_t* src, uint32_t dst_id, size_t count) noexcept
+// Not one template: GCC drops may_alias from template arguments.
+inline void gather16(uint8_t* dst, const uint8_t* src, ptrdiff_t step, uint32_t count) noexcept
 {
-    switch (dst_id) {
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGBA8888:
-            std::memcpy(dst, src, count * 4u);
-            break;
-        case LHAL_IF_V2_PIXEL_FMT_ID_BGRA8888:
-            for (size_t i = 0u; i < count; ++i) {
-                dst[i * 4u + 0u] = src[i * 4u + 2u];
-                dst[i * 4u + 1u] = src[i * 4u + 1u];
-                dst[i * 4u + 2u] = src[i * 4u + 0u];
-                dst[i * 4u + 3u] = src[i * 4u + 3u];
-            }
-            break;
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB888:
-            for (size_t i = 0u; i < count; ++i) {
-                dst[i * 3u + 0u] = src[i * 4u + 0u];
-                dst[i * 3u + 1u] = src[i * 4u + 1u];
-                dst[i * 3u + 2u] = src[i * 4u + 2u];
-            }
-            break;
-        case LHAL_IF_V2_PIXEL_FMT_ID_BGR888:
-            for (size_t i = 0u; i < count; ++i) {
-                dst[i * 3u + 0u] = src[i * 4u + 2u];
-                dst[i * 3u + 1u] = src[i * 4u + 1u];
-                dst[i * 3u + 2u] = src[i * 4u + 0u];
-            }
-            break;
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB565_LE:
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB565_BE: {
-            const bool be = (dst_id == LHAL_IF_V2_PIXEL_FMT_ID_RGB565_BE);
-            for (size_t i = 0u; i < count; ++i) {
-                const uint16_t p = static_cast<uint16_t>(((static_cast<uint16_t>(src[i * 4u + 0u]) & 0xF8u) << 8) |
-                                                         ((static_cast<uint16_t>(src[i * 4u + 1u]) & 0xFCu) << 3) |
-                                                         (static_cast<uint16_t>(src[i * 4u + 2u]) >> 3));
-                if (be) {
-                    dst[i * 2u + 0u] = static_cast<uint8_t>(p >> 8);
-                    dst[i * 2u + 1u] = static_cast<uint8_t>(p & 0xFFu);
-                } else {
-                    dst[i * 2u + 0u] = static_cast<uint8_t>(p & 0xFFu);
-                    dst[i * 2u + 1u] = static_cast<uint8_t>(p >> 8);
-                }
-            }
-            break;
-        }
-        case LHAL_IF_V2_PIXEL_FMT_ID_RGB332:
-            for (size_t i = 0u; i < count; ++i) {
-                dst[i] = static_cast<uint8_t>((src[i * 4u + 0u] & 0xE0u) | ((src[i * 4u + 1u] & 0xE0u) >> 3) |
-                                              (src[i * 4u + 2u] >> 6));
-            }
-            break;
-        case LHAL_IF_V2_PIXEL_FMT_ID_GRAY8:
-            for (size_t i = 0u; i < count; ++i) {
-                // BT.601 integer approximation: (77*R + 150*G + 29*B + 128) >> 8
-                const uint32_t y = 77u * src[i * 4u + 0u] + 150u * src[i * 4u + 1u] + 29u * src[i * 4u + 2u] + 128u;
-                dst[i]           = static_cast<uint8_t>(y >> 8);
-            }
-            break;
-        default:
-            break;
+    using pixel_convert_detail::AliasedU16;
+    const uintptr_t bits =
+        reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src) | static_cast<uintptr_t>(step);
+    if ((bits & 1u) != 0u) {
+        gatherPixels<2u>(dst, src, step, count);
+        return;
     }
+    AliasedU16* d = reinterpret_cast<AliasedU16*>(dst);
+    for (uint32_t n = 0u; n < count; ++n) {
+        d[n] = *reinterpret_cast<const AliasedU16*>(src + static_cast<ptrdiff_t>(n) * step);
+    }
+}
+
+inline void gather32(uint8_t* dst, const uint8_t* src, ptrdiff_t step, uint32_t count) noexcept
+{
+    using pixel_convert_detail::AliasedU32;
+    const uintptr_t bits =
+        reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src) | static_cast<uintptr_t>(step);
+    if ((bits & 3u) != 0u) {
+        gatherPixels<4u>(dst, src, step, count);
+        return;
+    }
+    AliasedU32* d = reinterpret_cast<AliasedU32*>(dst);
+    for (uint32_t n = 0u; n < count; ++n) {
+        d[n] = *reinterpret_cast<const AliasedU32*>(src + static_cast<ptrdiff_t>(n) * step);
+    }
+}
+
+inline GatherFn selectGather(uint8_t bytes_per_pixel) noexcept
+{
+    switch (bytes_per_pixel) {
+        case 1u:
+            return &gatherPixels<1u>;
+        case 2u:
+            return &gather16;
+        case 3u:
+            return &gatherPixels<3u>;
+        case 4u:
+            return &gather32;
+        default:
+            return nullptr;
+    }
+}
+
+// Where the source pixel of destination pixel (x, y) is: origin + x * step_x + y * step_y.
+struct SourceWalk {
+    const uint8_t* origin;
+    ptrdiff_t step_x;
+    ptrdiff_t step_y;
+};
+
+// `src` must not be empty. Rotation comes first, then the mirrors along the destination axes.
+inline SourceWalk makeSourceWalk(const lhal_if_v2_image_const_view_t& src, uint32_t flags) noexcept
+{
+    const uint32_t rot   = flags & LHAL_IF_V2_BLITTER_FLAG_ROT_MASK;
+    const bool transpose = (rot & LHAL_IF_V2_BLITTER_FLAG_ROT_90) != 0u;
+    // Whether the source is read backwards as the destination x / y grows.
+    const bool back_x = (rot == LHAL_IF_V2_BLITTER_FLAG_ROT_90 || rot == LHAL_IF_V2_BLITTER_FLAG_ROT_180) !=
+                        ((flags & LHAL_IF_V2_BLITTER_FLAG_MIRROR_X) != 0u);
+    const bool back_y =
+        ((rot & LHAL_IF_V2_BLITTER_FLAG_ROT_180) != 0u) != ((flags & LHAL_IF_V2_BLITTER_FLAG_MIRROR_Y) != 0u);
+    const bool back_col    = transpose ? back_y : back_x;
+    const bool back_row    = transpose ? back_x : back_y;
+    const ptrdiff_t bpp    = src.format->bytes_per_pixel;
+    const ptrdiff_t stride = src.stride_bytes;
+    const ptrdiff_t col    = back_col ? -bpp : bpp;
+    const ptrdiff_t row    = back_row ? -stride : stride;
+    const uint8_t* origin  = rowPtr(src, back_row ? static_cast<uint16_t>(src.height - 1u) : uint16_t{0u}) +
+                            (back_col ? static_cast<ptrdiff_t>(src.width - 1u) * bpp : 0);
+    return transpose ? SourceWalk{origin, row, col} : SourceWalk{origin, col, row};
+}
+
+// Calls `run(dst_pixels, first_source_pixel, count)` for every row piece of every block.
+template <typename RunFn>
+inline void forEachRun(const lhal_if_v2_image_view_t& dst, const SourceWalk& walk, uint32_t block_w, uint32_t block_h,
+                       RunFn&& run) noexcept
+{
+    const uint32_t width  = dst.width;
+    const uint32_t height = dst.height;
+    const uint8_t bpp     = dst.format->bytes_per_pixel;
+    for (uint32_t y0 = 0u; y0 < height; y0 += block_h) {
+        const uint32_t y_end = (height - y0 < block_h) ? height : y0 + block_h;
+        for (uint32_t x0 = 0u; x0 < width; x0 += block_w) {
+            const uint32_t n        = (width - x0 < block_w) ? width - x0 : block_w;
+            const uint8_t* s_column = walk.origin + static_cast<ptrdiff_t>(x0) * walk.step_x;
+            for (uint32_t y = y0; y < y_end; ++y) {
+                run(rowPtr(dst, static_cast<uint16_t>(y)) + x0 * bpp,
+                    s_column + static_cast<ptrdiff_t>(y) * walk.step_y, n);
+            }
+        }
+    }
+}
+
+// Checks shared by blit() and compose(). When `*done` is set, the call ends with the
+// returned status: the views are invalid, or both are empty.
+inline lhal_if_v2_status_t checkViews(const lhal_if_v2_image_view_t* dst, const lhal_if_v2_image_const_view_t* src,
+                                      bool* done) noexcept
+{
+    *done = true;
+    if (!isViewValid(dst) || !isViewValid(src)) {
+        return LHAL_IF_V2_INVALID_ARGUMENT;
+    }
+    const bool dst_empty = (dst->width == 0u || dst->height == 0u);
+    const bool src_empty = (src->width == 0u || src->height == 0u);
+    if (dst_empty != src_empty) {
+        return LHAL_IF_V2_INVALID_ARGUMENT;
+    }
+    *done = dst_empty;
+    return LHAL_IF_V2_OK;
+}
+
+inline bool needsScaling(const lhal_if_v2_image_view_t& dst, const lhal_if_v2_image_const_view_t& src,
+                         uint32_t flags) noexcept
+{
+    const bool transpose = (flags & LHAL_IF_V2_BLITTER_FLAG_ROT_90) != 0u;
+    return dst.width != (transpose ? src.height : src.width) || dst.height != (transpose ? src.width : src.height);
+}
+
+inline bool isComposeParamsValid(const lhal_if_v2_compose_params_t* p) noexcept
+{
+    constexpr uint32_t kKnown = kAllBlitterFlags | LHAL_IF_V2_COMPOSE_FLAG_OPACITY | LHAL_IF_V2_COMPOSE_FLAG_COLOR_KEY;
+    return p != nullptr && (p->flags & ~kKnown) == 0u && (p->reserved[0] | p->reserved[1] | p->reserved[2]) == 0u &&
+           ((p->flags & LHAL_IF_V2_COMPOSE_FLAG_OPACITY) != 0u || p->opacity == 0u) &&
+           ((p->flags & LHAL_IF_V2_COMPOSE_FLAG_COLOR_KEY) != 0u || p->color_key == 0u);
 }
 
 }  // namespace blitter_detail
@@ -250,6 +222,13 @@ public:
     BlitterHandle handle() noexcept
     {
         return BlitterHandle{lhal_if_v2_blitter_handle_t{this, &kOps, _token}};
+    }
+
+    /// Like `handle()`, plus `BlitterHandle::compose()`. Kept apart so that programs
+    /// that never call this do not link the composition code.
+    BlitterHandle handleWithCompose() noexcept
+    {
+        return BlitterHandle{lhal_if_v2_blitter_handle_t{this, &kOpsWithCompose, _token}};
     }
 
 private:
@@ -269,8 +248,8 @@ private:
         if (out_info == nullptr) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
-        out_info->caps =
-            LHAL_IF_V2_BLITTER_CAP_CONVERT | LHAL_IF_V2_BLITTER_CAP_BYTE_SWAP | LHAL_IF_V2_BLITTER_CAP_FILL;
+        out_info->caps = LHAL_IF_V2_BLITTER_CAP_CONVERT | LHAL_IF_V2_BLITTER_CAP_BYTE_SWAP |
+                         LHAL_IF_V2_BLITTER_CAP_FILL | LHAL_IF_V2_BLITTER_CAP_TRANSFORM;
         out_info->dst_addr_align = 1u;
         out_info->dst_size_align = 1u;
         return LHAL_IF_V2_OK;
@@ -285,29 +264,21 @@ private:
         if ((flags & ~blitter_detail::kAllBlitterFlags) != 0u) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
-        if (!blitter_detail::isViewValid(dst) || !blitter_detail::isViewValid(src)) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
+        bool done                    = false;
+        const lhal_if_v2_status_t st = blitter_detail::checkViews(dst, src, &done);
+        if (done) {
+            return st;
         }
-        const bool dst_empty = (dst->width == 0u || dst->height == 0u);
-        const bool src_empty = (src->width == 0u || src->height == 0u);
-        if (dst_empty && src_empty) {
-            return LHAL_IF_V2_OK;
-        }
-        if (dst_empty != src_empty) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
-        }
-        if (flags != LHAL_IF_V2_BLITTER_FLAG_NONE) {
+        if (blitter_detail::needsScaling(*dst, *src, flags)) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
-        if (dst->width != src->width || dst->height != src->height) {
-            return LHAL_IF_V2_UNSUPPORTED;
-        }
+        const bool transpose = (flags & LHAL_IF_V2_BLITTER_FLAG_ROT_90) != 0u;
 
         // Byte-multiple pixel formats only in v2.0 CPU blitter (sub-byte packing
         // is unsupported unless byte-aligned same-format copy).
         const bool same_fmt = (lhal_if_v2_pixel_format_equals(dst->format, src->format) != 0);
         if (dst->format->bits_per_pixel < 8u || src->format->bits_per_pixel < 8u) {
-            if (!same_fmt) {
+            if (!same_fmt || (flags & ~static_cast<uint32_t>(LHAL_IF_V2_BLITTER_FLAG_FAST)) != 0u) {
                 return LHAL_IF_V2_UNSUPPORTED;
             }
             const uint8_t ppu = dst->format->pixels_per_unit;
@@ -328,47 +299,40 @@ private:
             return LHAL_IF_V2_OK;
         }
 
-        // Tier 1: Same-format direct copy.
-        if (same_fmt) {
-            const size_t row_bytes = static_cast<size_t>(dst->width) * dst->format->bytes_per_pixel;
-            for (uint16_t y = 0u; y < dst->height; ++y) {
-                std::memcpy(blitter_detail::rowPtr(*dst, y), blitter_detail::rowPtr(*src, y), row_bytes);
-            }
-            return LHAL_IF_V2_OK;
-        }
-
-        // Tier 2: Direct sibling-endian 16-bit byte swap (RGB565_LE <-> RGB565_BE).
-        const uint32_t sid = src->format->format_id;
-        const uint32_t did = dst->format->format_id;
-        if (sid != LHAL_IF_V2_PIXEL_FMT_ID_CUSTOM && src->format->sibling_endian_id == did &&
-            src->format->bytes_per_pixel == 2u && dst->format->bytes_per_pixel == 2u) {
-            for (uint16_t y = 0u; y < dst->height; ++y) {
-                blitter_detail::swap16Row(blitter_detail::rowPtr(*dst, y), blitter_detail::rowPtr(*src, y), dst->width);
-            }
-            return LHAL_IF_V2_OK;
-        }
-
-        // Tier 3: Stack-chunked RGBA8888 bridge (64 px * 4 B = 256 B on stack, zero heap).
-        if (!blitter_detail::isSupportedConvertFormat(sid) || !blitter_detail::isSupportedConvertFormat(did)) {
+        const PixelConverter conv = resolveConverter(
+            dst->format, src->format,
+            (flags & LHAL_IF_V2_BLITTER_FLAG_FAST) != 0u ? ConvertQuality::Fast : ConvertQuality::Exact);
+        if (!conv.valid()) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
-        constexpr size_t kChunkPx = 64u;
-        uint8_t rgba_chunk[kChunkPx * 4u];
-        const size_t src_bpp = src->format->bytes_per_pixel;
-        const size_t dst_bpp = dst->format->bytes_per_pixel;
-        for (uint16_t y = 0u; y < dst->height; ++y) {
-            const uint8_t* s = blitter_detail::rowPtr(*src, y);
-            uint8_t* d       = blitter_detail::rowPtr(*dst, y);
-            size_t rem       = dst->width;
-            while (rem != 0u) {
-                const size_t n = (rem < kChunkPx) ? rem : kChunkPx;
-                blitter_detail::toRgba8888(rgba_chunk, s, sid, n);
-                blitter_detail::fromRgba8888(d, rgba_chunk, did, n);
-                s += n * src_bpp;
-                d += n * dst_bpp;
-                rem -= n;
+        const uint8_t src_bpp                 = src->format->bytes_per_pixel;
+        const blitter_detail::SourceWalk walk = blitter_detail::makeSourceWalk(*src, flags);
+        if (walk.step_x == static_cast<ptrdiff_t>(src_bpp)) {
+            for (uint16_t y = 0u; y < dst->height; ++y) {
+                conv.convertRow(blitter_detail::rowPtr(*dst, y), walk.origin + y * walk.step_y, dst->width);
             }
+            return LHAL_IF_V2_OK;
         }
+        const blitter_detail::GatherFn gather = blitter_detail::selectGather(src_bpp);
+        if (gather == nullptr) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+        // Reading down source columns touches one cache line per pixel, and rows
+        // whose stride is a power of two compete for the same cache sets. Small
+        // blocks keep those lines cached until their next column is read.
+        constexpr uint32_t kBlockPx = 32u;
+        const uint32_t block_w      = (transpose || !same_fmt) ? kBlockPx : dst->width;
+        const uint32_t block_h      = transpose ? kBlockPx : dst->height;
+        blitter_detail::forEachRun(*dst, walk, block_w, block_h,
+                                   [&](uint8_t* d, const uint8_t* s, uint32_t n) noexcept {
+                                       if (same_fmt) {
+                                           gather(d, s, walk.step_x, n);
+                                       } else {
+                                           alignas(4) uint8_t gathered[kBlockPx * 4u];
+                                           gather(gathered, s, walk.step_x, n);
+                                           conv.convertRow(d, gathered, n);
+                                       }
+                                   });
         return LHAL_IF_V2_OK;
     }
 
@@ -404,6 +368,68 @@ private:
         &CpuBlitter::opBlit,
         &CpuBlitter::opFillRect,
         nullptr,
+    };
+
+    static lhal_if_v2_status_t extCompose(void* ctx, uint64_t token, const lhal_if_v2_image_view_t* dst,
+                                          const lhal_if_v2_image_const_view_t* src,
+                                          const lhal_if_v2_compose_params_t* params) noexcept
+    {
+        if (!validToken(ctx, token)) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (!blitter_detail::isComposeParamsValid(params)) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        bool done                    = false;
+        const lhal_if_v2_status_t st = blitter_detail::checkViews(dst, src, &done);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
+        }
+        const uint8_t src_bpp = src->format->bytes_per_pixel;
+        if (src->format->bits_per_pixel < 32u && (params->color_key >> src->format->bits_per_pixel) != 0u) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        if (done) {
+            return LHAL_IF_V2_OK;
+        }
+        if ((params->flags & LHAL_IF_V2_BLITTER_FLAG_FAST) != 0u ||
+            blitter_detail::needsScaling(*dst, *src, params->flags) || dst->format->bits_per_pixel < 8u ||
+            dst->format->bytes_per_pixel > 4u || src->format->bits_per_pixel < 8u || src_bpp > 4u) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+        pixel_compose_detail::Composer composer;
+        if (!composer.prepare(dst->format, src->format, *params)) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+        constexpr uint32_t kRunPx             = pixel_compose_detail::kRunPx;
+        const blitter_detail::SourceWalk walk = blitter_detail::makeSourceWalk(*src, params->flags);
+        const blitter_detail::GatherFn gather =
+            (walk.step_x == static_cast<ptrdiff_t>(src_bpp)) ? nullptr : blitter_detail::selectGather(src_bpp);
+        const bool transpose = (params->flags & LHAL_IF_V2_BLITTER_FLAG_ROT_90) != 0u;
+        blitter_detail::forEachRun(*dst, walk, kRunPx, transpose ? kRunPx : dst->height,
+                                   [&](uint8_t* d, const uint8_t* s, uint32_t n) noexcept {
+                                       alignas(4) uint8_t gathered[kRunPx * 4u];
+                                       if (gather != nullptr) {
+                                           gather(gathered, s, walk.step_x, n);
+                                           s = gathered;
+                                       }
+                                       composer.run(d, s, n);
+                                   });
+        return LHAL_IF_V2_OK;
+    }
+
+    static const void* opQueryExt(void* ctx, uint64_t token, uint32_t ext_id) noexcept
+    {
+        return (validToken(ctx, token) && ext_id == LHAL_IF_V2_BLITTER_EXT_COMPOSE) ? &kExtCompose : nullptr;
+    }
+
+    static constexpr lhal_if_v2_blitter_ext_compose_t kExtCompose{&CpuBlitter::extCompose};
+
+    static constexpr lhal_if_v2_blitter_ops_t kOpsWithCompose{
+        &CpuBlitter::opGetInfo,
+        &CpuBlitter::opBlit,
+        &CpuBlitter::opFillRect,
+        &CpuBlitter::opQueryExt,
     };
 
     uint64_t _token = 0u;
@@ -562,7 +588,53 @@ private:
                           detail::kPrivateBlitterAsyncQueueExtId != LHAL_IF_V2_BLITTER_EXT_ASYNC);
             return self->_primary.queryExt(ext_id);
         }
+        if (ext_id == LHAL_IF_V2_BLITTER_EXT_COMPOSE &&
+            (self->_primary.extCompose() != nullptr || self->_fallback.extCompose() != nullptr)) {
+            return &kExtCompose;
+        }
         return nullptr;
+    }
+
+    static lhal_if_v2_status_t extCompose(void* ctx, uint64_t token, const lhal_if_v2_image_view_t* dst,
+                                          const lhal_if_v2_image_const_view_t* src,
+                                          const lhal_if_v2_compose_params_t* params) noexcept
+    {
+        auto* self = selfFrom(ctx, token);
+        if (self == nullptr) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (!self->_primary.valid() && !self->_fallback.valid()) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        // Reject these before waiting for the primary below.
+        if (!blitter_detail::isComposeParamsValid(params) || !blitter_detail::isViewValid(dst) ||
+            !blitter_detail::isViewValid(src)) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        if (const auto* ext = self->_primary.extCompose(); ext != nullptr) {
+            const lhal_if_v2_status_t st =
+                ext->compose(self->_primary.raw().ctx, self->_primary.raw().token, dst, src, params);
+            if (st != LHAL_IF_V2_UNSUPPORTED) {
+                return st;
+            }
+        }
+        const auto* ext = self->_fallback.extCompose();
+        if (ext == nullptr) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+        if (self->_primary.valid()) {
+            const lhal_if_v2_status_t wst = self->_primary.waitIdle(UINT32_MAX);
+            if (wst != LHAL_IF_V2_OK) {
+                return wst;
+            }
+        }
+        const lhal_if_v2_status_t st =
+            ext->compose(self->_fallback.raw().ctx, self->_fallback.raw().token, dst, src, params);
+        if (st == LHAL_IF_V2_OK && self->_sync_cb != nullptr && dst->width > 0u && dst->height > 0u) {
+            const lhal_if_v2_status_t sst = self->_sync_cb(self->_sync_ctx, dst);
+            return (sst == LHAL_IF_V2_UNSUPPORTED) ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_IO_ERROR) : sst;
+        }
+        return st;
     }
 
     static lhal_if_v2_status_t extSubmitBlit(void* ctx, uint64_t token, const lhal_if_v2_image_view_t* dst,
@@ -620,6 +692,8 @@ private:
         &FallbackBlitter::extSubmitBlit,
         &FallbackBlitter::extWaitIdle,
     };
+
+    static constexpr lhal_if_v2_blitter_ext_compose_t kExtCompose{&FallbackBlitter::extCompose};
 
     static constexpr lhal_if_v2_blitter_ops_t kOps{
         &FallbackBlitter::opGetInfo,

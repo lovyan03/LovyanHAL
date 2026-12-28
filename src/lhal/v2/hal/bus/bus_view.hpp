@@ -31,6 +31,20 @@ struct PoolBusAcquisition {
     {
         return view.acquireWithPolicy(cfg, policy, &created);
     }
+
+    /// Like `acquire(cfg)`, but also accepts a bus of these pins that the application opened with
+    /// a native policy. For code that must work on whatever bus the application set up.
+    template <class View>
+    static auto acquireOpen(View& view, const typename View::IBusConfig& cfg,
+                            bool& created) -> decltype(view.acquirePortable(cfg, &created))
+    {
+        auto open = view.findOpen(cfg);
+        if (open.valid()) {
+            created = false;
+            return open;
+        }
+        return view.acquirePortable(cfg, &created);
+    }
 };
 }  // namespace detail
 
@@ -356,6 +370,15 @@ protected:
 
 private:
     friend struct detail::PoolBusAcquisition;
+
+    BusHandle findOpen(const IBusConfig& cfg) const
+    {
+        if (_backend == nullptr || _backend->ownerDomainId() == 0) {
+            return BusHandle{};
+        }
+        return BusHandle{GlobalBusRegistry::instance().findLive(_backend->ownerDomainId(), KIND, BusRole::Master,
+                                                                Traits::identityFromConfig(cfg))};
+    }
 
     result_t<BusHandle> acquirePortable(const IBusConfig& cfg, bool* created)
     {

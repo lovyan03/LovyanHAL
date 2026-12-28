@@ -151,6 +151,8 @@ inline spi::IBus* makeHardwareBackendForSPIImpl(const bus::LocalResourceContext&
     cfg.pin_clk  = logical.pin_clk;
     cfg.pin_mosi = logical.pin_mosi;
     cfg.pin_miso = logical.pin_miso;
+    cfg.pin_d2   = logical.pin_d2;
+    cfg.pin_d3   = logical.pin_d3;
     auto r       = backend->initBackend(cfg, host);
     if (!r.has_value()) {
         delete backend;
@@ -262,6 +264,8 @@ protected:
     static constexpr uint8_t kAccessMultiLaneDefault = 1u << 1;
     static constexpr uint8_t kAccessNoMosi           = 1u << 2;
     static constexpr uint8_t kAccessNoRx             = 1u << 3;
+    static constexpr uint8_t kBusLaneDual            = 1u << 0;
+    static constexpr uint8_t kBusLaneQuad            = 1u << 1;
 
     bool sdkBusHeld() const
     {
@@ -439,6 +443,8 @@ private:
     //   usable MOSI/MISO and a valid D/C pin if DcMode::Pin).
     // Pin availability flags fixed at initBackend() (kAccessNoMosi | kAccessNoRx).
     uint8_t _bus_pin_flags              = 0u;
+    uint8_t _bus_lane_caps              = 0u;
+    uint32_t _transfer_data_flags       = 0u;
     types::gpio_number_t _access_dc_pin = -1;
     bool _access_dc_configured          = false;
     uint8_t _access_unsupported_flags   = 0u;

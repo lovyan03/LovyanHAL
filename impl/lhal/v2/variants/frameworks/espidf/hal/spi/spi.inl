@@ -65,6 +65,25 @@ error::error_t mapEspErr(::esp_err_t err)
     return ::lhal::v2::variants::frameworks::espidf::detail::mapEspErrCommon(err, error::error_t::IO_ERROR);
 }
 
+bool laneModeFlags(spi::LaneWidth width, bool has_dual, bool has_quad, uint32_t& out_flags)
+{
+    switch (width) {
+        case spi::LaneWidth::Single:
+            out_flags = 0u;
+            return true;
+        case spi::LaneWidth::Dual:
+            if (!has_dual) return false;
+            out_flags = SPI_TRANS_MODE_DIO;
+            return true;
+        case spi::LaneWidth::Quad:
+            if (!has_quad) return false;
+            out_flags = SPI_TRANS_MODE_QIO;
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool txLeaseIsDmaCapable(const void* ptr, size_t len)
 {
 #if defined(LHAL_SPI_TX_DMA_PTR_CHECK)
@@ -257,13 +276,14 @@ memory::Allocator& Bus_espidf::_bounceAllocator() const
 
 void Bus_espidf::_clearTransfer()
 {
-    _transfer_src    = nullptr;
-    _transfer_dst    = nullptr;
-    _tx_remaining    = 0;
-    _rx_remaining    = 0;
-    _transfer_failed = false;
-    _transfer_error  = error::error_t::OK;
-    _transfer_owner  = nullptr;
+    _transfer_src        = nullptr;
+    _transfer_dst        = nullptr;
+    _tx_remaining        = 0;
+    _rx_remaining        = 0;
+    _transfer_failed     = false;
+    _transfer_error      = error::error_t::OK;
+    _transfer_owner      = nullptr;
+    _transfer_data_flags = 0u;
     _transfer_totals.clear();
 }
 
@@ -356,6 +376,7 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
                 // Use a local transaction descriptor so the persistent DMA slot
                 // never retains a dangling stack pointer.
                 ::spi_transaction_t trans = {};
+                trans.flags               = _transfer_data_flags;
                 trans.tx_buffer           = tx_inline;
                 trans.length              = n * 8u;
                 const auto err            = mapEspErr(::spi_device_polling_transmit(_device, &trans));
@@ -383,6 +404,7 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
                 _tx_remaining -= lease.len;
                 auto& transaction     = slot.transaction;
                 transaction           = {};
+                transaction.flags     = _transfer_data_flags;
                 transaction.tx_buffer = lease.ptr;
                 transaction.length    = lease.len * 8u;
                 const auto status     = polling ? ::spi_device_polling_transmit(_device, &transaction)
@@ -505,6 +527,7 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
         slot.chunk             = chunk;
         auto& transaction      = slot.transaction;
         transaction            = {};
+        transaction.flags      = _transfer_data_flags;
         transaction.tx_buffer  = tx_buf;
         transaction.rx_buffer  = rx_buf;
         const size_t wire_bits = (chunk.tx > 0 ? chunk.tx : chunk.rx) * 8u;
@@ -692,6 +715,11 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, ::spi_host_devi
     _host   = host;
     _bus_pin_flags =
         static_cast<uint8_t>((_config.pin_mosi < 0 ? kAccessNoMosi : 0u) | (_config.pin_miso < 0 ? kAccessNoRx : 0u));
+    // Dual drives MISO as an output, so an input-only pin (GPIO34-39 on ESP32) cannot take part.
+    const bool has_dual = (_config.pin_mosi >= 0 && _config.pin_miso >= 0 && _config.pin_mosi != _config.pin_miso &&
+                           GPIO_IS_VALID_OUTPUT_GPIO(_config.pin_mosi) && GPIO_IS_VALID_OUTPUT_GPIO(_config.pin_miso));
+    const bool has_quad = (has_dual && _config.pin_d2 >= 0 && _config.pin_d3 >= 0);
+    _bus_lane_caps      = static_cast<uint8_t>((has_dual ? kBusLaneDual : 0u) | (has_quad ? kBusLaneQuad : 0u));
 
     ::spi_bus_config_t bus_config = {};
     bus_config.mosi_io_num        = static_cast<int>(_config.pin_mosi);
@@ -703,6 +731,9 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, ::spi_host_devi
     bus_config.data5_io_num       = static_cast<int>(_config.pin_d5);
     bus_config.data6_io_num       = static_cast<int>(_config.pin_d6);
     bus_config.data7_io_num       = static_cast<int>(_config.pin_d7);
+    if (has_quad) {
+        bus_config.flags = SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_QUAD;
+    }
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
     bus_config.max_transfer_sz = kMaxZeroCopyChunk;
 #else
@@ -789,6 +820,7 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
         return bus::CloseOutcome::partialOrUnknown(teardown.error);
     }
     _configured_out_pins      = 0u;
+    _bus_lane_caps            = 0u;
     _ready_cs_pin             = -1;
     _access_dc_pin            = -1;
     _access_dc_configured     = false;
@@ -1014,8 +1046,10 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::Mast
     }
     if (dev.value()) {
         ::spi_transaction_t settle = {};
-        settle.length              = 1;
-        auto mapped                = impl_espidf::mapEspErr(::spi_device_polling_transmit(_device, &settle));
+        // Whole byte: from ESP-IDF v6.0 on, the driver rejects a 1-bit transfer on
+        // chips such as ESP32-S3 and ESP32-C3 / C6.
+        settle.length = 8;
+        auto mapped   = impl_espidf::mapEspErr(::spi_device_polling_transmit(_device, &settle));
         if (error::isError(mapped)) {
             _releaseSharedMisoDc();
             _releaseSdkBus();
@@ -1041,7 +1075,15 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::Mast
         unsupported |= kAccessUnsupportedFixed;
     }
     if (!cfg.line_widths.allSingle()) {
-        unsupported |= kAccessMultiLaneDefault;
+        const bool has_dual = (_bus_lane_caps & kBusLaneDual) != 0u;
+        const bool has_quad = (_bus_lane_caps & kBusLaneQuad) != 0u;
+        uint32_t tmp_flags  = 0u;
+        if (cfg.data_path != spi::DataPath::HalfDuplex || cfg.dc_mode == spi::DcMode::Bit ||
+            !impl_espidf::laneModeFlags(cfg.line_widths.command, has_dual, has_quad, tmp_flags) ||
+            !impl_espidf::laneModeFlags(cfg.line_widths.address, has_dual, has_quad, tmp_flags) ||
+            !impl_espidf::laneModeFlags(cfg.line_widths.data, has_dual, has_quad, tmp_flags)) {
+            unsupported |= kAccessMultiLaneDefault;
+        }
     }
     _access_unsupported_flags = unsupported;
     if (selected.has_value() && dc_pin >= 0) {
@@ -1182,8 +1224,19 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
             return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
         }
     }
-    if (desc.override_line_widths && !desc.line_widths.allSingle()) {
-        return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
+    const spi::PhaseWidths widths = desc.override_line_widths ? desc.line_widths : cfg.line_widths;
+    uint32_t cmd_flags            = 0u;
+    uint32_t addr_flags           = 0u;
+    uint32_t data_flags           = 0u;
+    if (!widths.allSingle()) {
+        const bool has_dual = (_bus_lane_caps & kBusLaneDual) != 0u;
+        const bool has_quad = (_bus_lane_caps & kBusLaneQuad) != 0u;
+        if (cfg.data_path != spi::DataPath::HalfDuplex || cfg.dc_mode == spi::DcMode::Bit ||
+            !impl_espidf::laneModeFlags(widths.command, has_dual, has_quad, cmd_flags) ||
+            !impl_espidf::laneModeFlags(widths.address, has_dual, has_quad, addr_flags) ||
+            !impl_espidf::laneModeFlags(widths.data, has_dual, has_quad, data_flags)) {
+            return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
+        }
     }
     // Resolved by the begin of this Access, which also made it an output.
     const types::gpio_number_t dc_pin = _access_dc_pin;
@@ -1227,7 +1280,7 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
         auto pin_3 = impl_espidf::setResolvedDC(_access_dc_configured, dc_pin, desc.command_dc_level);
         if (!pin_3.has_value()) return fail(pin_3.error());
         ::spi_transaction_t trans = {};
-        trans.flags               = SPI_TRANS_USE_TXDATA;
+        trans.flags               = SPI_TRANS_USE_TXDATA | cmd_flags;
         trans.length              = desc.command_bytes * 8u;
         for (uint8_t i = 0; i < desc.command_bytes; ++i) {
             trans.tx_data[i] = impl_espidf::metaByte(desc.command, i, desc.command_bytes);
@@ -1253,7 +1306,7 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
         auto pin_5            = impl_espidf::setResolvedDC(_access_dc_configured, dc_pin, desc.address_dc_level);
         if (!pin_5.has_value()) return fail(pin_5.error());
         ::spi_transaction_t trans = {};
-        trans.flags               = SPI_TRANS_USE_TXDATA;
+        trans.flags               = SPI_TRANS_USE_TXDATA | addr_flags;
         trans.length              = desc.address_bytes * 8u;
         for (uint8_t i = 0; i < desc.address_bytes; ++i) {
             trans.tx_data[i] = impl_espidf::metaByte(desc.address, i, desc.address_bytes);
@@ -1296,12 +1349,13 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
         if (!pin_8.has_value()) return fail(pin_8.error());
     }
 
-    _transfer_owner = owner;
-    _transfer_src   = src;
-    _transfer_dst   = dst;
-    _tx_remaining   = tx_len;
-    _rx_remaining   = rx_len;
-    _sequential     = cfg.data_path != spi::DataPath::FullDuplex;
+    _transfer_owner      = owner;
+    _transfer_src        = src;
+    _transfer_dst        = dst;
+    _tx_remaining        = tx_len;
+    _rx_remaining        = rx_len;
+    _transfer_data_flags = data_flags;
+    _sequential          = cfg.data_path != spi::DataPath::FullDuplex;
     // Full duplex shares clocks. Half duplex budgets both phases, without
     // adding arbitrary caller lengths or multiplying them by the bit rate.
     // A remote refill can leave this request open even with no queued DMA.

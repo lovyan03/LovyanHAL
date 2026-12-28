@@ -52,8 +52,12 @@ inline int gpioFailLevel                           = -1;
 inline uint64_t gpioConfiguredMask                 = 0;
 inline uint64_t gpioConfigCalledMask               = 0;
 inline uint64_t gpioHighMask                       = 0;  ///< Last level set on each pin below 64.
+inline uint64_t gpioInputOnlyMask                  = 0;  ///< Pins below 64 that cannot be outputs.
 inline void (*gpioDirectionHook)(int, gpio_mode_t) = nullptr;
 }  // namespace lhal_hostharness
+#define GPIO_IS_VALID_OUTPUT_GPIO(gpio_num) \
+    ((gpio_num) >= 0 && ((lhal_hostharness::gpioInputOnlyMask >> (gpio_num)) & 1u) == 0u)
+
 inline esp_err_t gpio_config(const gpio_config_t* cfg)
 {
     if (cfg == nullptr) return ESP_ERR_INVALID_ARG;
