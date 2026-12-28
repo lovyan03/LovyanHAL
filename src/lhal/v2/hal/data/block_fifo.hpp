@@ -443,7 +443,8 @@ public:
         if (err != error::error_t::OK) {
             return make_unexpected(err);
         }
-        return out;
+        // GCC 7 does not move a local into the converting constructor of result_t.
+        return result_t<WriteSlot>{std::move(out)};
     }
 
     /// Abort all active/pending streams and wake all waiting producers/consumer.
