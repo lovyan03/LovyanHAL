@@ -180,8 +180,8 @@ private:
 
     result_t<void> initCoreP4XPowerAndBacklight(Hal& hal)
     {
-        auto i2c =
-            bus::detail::PoolBusAcquisition::acquire(hal.I2C, i2c::BusConfig{}.setPinSda(11).setPinScl(9), i2c_owned_);
+        auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(11).setPinScl(9),
+                                                                i2c_owned_);
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
             return make_unexpected(i2c.error());

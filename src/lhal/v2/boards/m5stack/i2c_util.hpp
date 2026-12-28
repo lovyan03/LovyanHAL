@@ -29,7 +29,7 @@ ProbeResult probeIds(Hal& hal, types::gpio_number_t sda, types::gpio_number_t sc
     if (!hal.begin().has_value()) return ProbeResult::Indeterminate;
     // Identical configurations may share a registry entry owned by another caller.
     bool created = false;
-    auto bus     = lhal::v2::bus::detail::PoolBusAcquisition::acquire(
+    auto bus     = lhal::v2::bus::detail::PoolBusAcquisition::acquireOpen(
         hal.I2C, i2c::BusConfig{}.setPinSda(sda).setPinScl(scl), created);
     if (!bus.has_value()) return ProbeResult::Indeterminate;
     auto result = ProbeResult::Match;
@@ -90,7 +90,8 @@ inline ProbeResult probeAxpPmic(Hal& hal) noexcept
         return ProbeResult::Indeterminate;
     }
     bool created = false;
-    auto bus = bus::detail::PoolBusAcquisition::acquire(hal.I2C, i2c::BusConfig{}.setPinSda(21).setPinScl(22), created);
+    auto bus =
+        bus::detail::PoolBusAcquisition::acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(21).setPinScl(22), created);
     if (!bus.has_value()) {
         return ProbeResult::Indeterminate;
     }

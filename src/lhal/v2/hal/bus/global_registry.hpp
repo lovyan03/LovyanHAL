@@ -888,6 +888,20 @@ public:
         bool _incomplete = false;
     };
 
+    /*! @brief The live bus of `key` whatever native resource it is bound to, or an invalid token. */
+    BusHandleToken findLive(uint8_t owner_domain_id, types::bus_kind_t kind, BusRole role, const ResourceKey& key) const
+    {
+        ManageGuard guard{*this};
+        for (size_t i = 0; i < kCapacity; ++i) {
+            const Slot& s = _slots[i];
+            if (s.state == SlotState::Live && s.owner_domain_id == owner_domain_id && s.kind == kind &&
+                s.role == role && s.key == key) {
+                return makeToken(i, s);
+            }
+        }
+        return {};
+    }
+
     /*! @brief Whether this generation can admit an Access or wire reference. */
     bool isLive(BusHandleToken token) const
     {

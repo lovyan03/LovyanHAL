@@ -159,6 +159,10 @@ inline bool validSpiMasterLengths(const FakeSpiMaster& state, const spi_transact
     if (transaction.length > state.dma_max_bits || transaction.rxlength > state.dma_max_bits) {
         return false;
     }
+    // ESP-IDF v6.0 and later reject this on several chips (SPI_LL_TX_MINI_EXTRA_BITS == 2).
+    if (transaction.length % 8u == 1u) {
+        return false;
+    }
     if ((state.device_flags & SPI_DEVICE_HALFDUPLEX) != 0) {
         return state.half_duplex_both_supported || transaction.length == 0 || transaction.rxlength == 0;
     }

@@ -1046,8 +1046,10 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::Mast
     }
     if (dev.value()) {
         ::spi_transaction_t settle = {};
-        settle.length              = 1;
-        auto mapped                = impl_espidf::mapEspErr(::spi_device_polling_transmit(_device, &settle));
+        // Whole byte: from ESP-IDF v6.0 on, the driver rejects a 1-bit transfer on
+        // chips such as ESP32-S3 and ESP32-C3 / C6.
+        settle.length = 8;
+        auto mapped   = impl_espidf::mapEspErr(::spi_device_polling_transmit(_device, &settle));
         if (error::isError(mapped)) {
             _releaseSharedMisoDc();
             _releaseSdkBus();

@@ -74,7 +74,7 @@ struct alignas(32) Fake : BoardDevices {
                 d.write_rect = [](void*, uint64_t, uint16_t, uint16_t, const lhal_if_v2_image_const_view_t*,
                                   uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
                 d.flush      = [](void*, uint64_t, const lhal_if_v2_image_rect_t*, uint32_t,
-                                  uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
+                             uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
                 return d;
             }();
             display_ = lhal_if_v2_display_handle_t{this, &displayOps, 2};
@@ -345,6 +345,47 @@ protected:
     }
 };
 
+// An application may lend a bus it created itself (native::borrowed), which acquire(cfg)
+// refuses. Boards use it and leave it open.
+TEST(BoardProbe, UsesABusLentByTheApplication)
+{
+    Hal hal;
+    ASSERT_TRUE(hal.begin().has_value());
+    auto& registry    = v2::bus::GlobalBusRegistry::instance();
+    const auto domain = hal.resourceDomain().ownerDomainId();
+    const auto kind   = v2::types::bus_kind_t::I2C;
+    int closes        = 0;
+    auto fake         = std::make_unique<ProbeBus>();
+    auto* wire        = fake.get();
+    wire->closeCount  = &closes;
+    v2::bus::BindingDescriptor lent{};
+    lent.provider  = 1u;
+    lent.ownership = v2::bus::Ownership::Borrowed;
+    auto token     = registry.acquireOrFind(
+        domain, kind, v2::bus::BusRole::Master, v2::bus::ResourceKey::fromPins(kind, {22, 21}), lent,
+        [](v2::bus::IBus&) -> v2::result_t<void> { return {}; },
+        [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
+            return std::unique_ptr<v2::bus::IBus>(std::move(fake));
+        });
+    ASSERT_TRUE(token.has_value());
+
+    const auto cfg = v2::i2c::BusConfig{}.setPinSda(21).setPinScl(22);
+    auto plain     = hal.I2C.acquire(cfg);
+    ASSERT_FALSE(plain.has_value());
+    EXPECT_EQ(plain.error(), Error::INVALID_STATE);
+
+    bool created = true;
+    auto open    = v2::bus::detail::PoolBusAcquisition::acquireOpen(hal.I2C, cfg, created);
+    ASSERT_TRUE(open.has_value());
+    EXPECT_TRUE(open.value().token() == token.value());
+    EXPECT_FALSE(created);
+
+    EXPECT_EQ(m5stack::probeIds(hal, 21, 22, 400000, {{0x58, 0x10, 0x23}}), Result::Match);
+    EXPECT_EQ(closes, 0);
+    EXPECT_TRUE(registry.isLive(token.value()));
+    ASSERT_TRUE(registry.close(token.value()).has_value());
+}
+
 TEST(BoardProbe, IndependentAddressCheckAndSharedBusLifetime)
 {
     Hal hal;
@@ -360,7 +401,7 @@ TEST(BoardProbe, IndependentAddressCheckAndSharedBusLifetime)
     auto token        = registry.acquireOrFind(domain, kind, v2::bus::BusRole::Master, key,
                                                [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
                                             return std::unique_ptr<v2::bus::IBus>(std::move(fake));
-                                               });
+                                        });
     ASSERT_TRUE(token.has_value());
     auto run           = [&] { return m5stack::probeIds(hal, 21, 22, 400000, {{0x58, 0x10, 0x23}}); };
     wire->addressError = Error::I2C_NO_ACK;
@@ -617,7 +658,7 @@ TEST(BoardHelpers, ProbeAxpPmicClassifiesIdsAndPreservesSharedBus)
     auto token        = registry.acquireOrFind(domain, kind, v2::bus::BusRole::Master, key,
                                                [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
                                             return std::unique_ptr<v2::bus::IBus>(std::move(fake));
-                                               });
+                                        });
     ASSERT_TRUE(token.has_value());
 
     wire->axpId = 0x03u;
@@ -754,7 +795,7 @@ TEST(BoardHelpers, StopWatchProbeColdBootSafeWithoutIoe1)
     auto token        = registry.acquireOrFind(domain, kind, v2::bus::BusRole::Master, key,
                                                [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
                                             return std::unique_ptr<v2::bus::IBus>(std::move(fake));
-                                               });
+                                        });
     ASSERT_TRUE(token.has_value());
 
     // CST820 (0x15) matches even without IOE1 (0x4F) responding.

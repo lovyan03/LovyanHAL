@@ -148,8 +148,8 @@ private:
     // probe ILI9342E, and bind the backlight handle.
     result_t<void> preparePowerAndIdentify(Hal& hal)
     {
-        auto i2c =
-            bus::detail::PoolBusAcquisition::acquire(hal.I2C, i2c::BusConfig{}.setPinSda(12).setPinScl(11), i2c_owned_);
+        auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(12).setPinScl(11),
+                                                                i2c_owned_);
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
             return make_unexpected(i2c.error());

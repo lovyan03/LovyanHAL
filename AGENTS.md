@@ -77,6 +77,13 @@ Look at `examples/v2/` before writing boilerplate from scratch:
   `lhal::v2::result_t<void>` matching other LovyanHAL APIs. Inspect `lastError()` on failure, and
   even on success check `panelState()`, `touchState()`, and handle `valid()` because display and
   touch initialize independently (see `src/lhal/v2/boards/auto_detect.hpp`).
+- **Share a board's internal I2C bus with ESP-IDF drivers** (camera SCCB, codecs): create it with
+  `i2c_new_master_bus()` and `trans_queue_depth = 0`, keep the handle in an `i2c::NativeMasterBus`
+  variable, and lend it before `begin()` with `I2C.acquire(cfg, native::borrowed(variable))`, where
+  `cfg` names the board's SDA / SCL pins. Board probing and `begin()` then use that bus and never
+  close it. Keep it open while the board is in use, and do not let a driver use it from another
+  task during HAL calls that access it (probing, `begin()`, touch, backlight, `end()`): after a
+  timeout or bus error the HAL resets the bus, which would break the other transfer.
 - **Touch `read()` buffer contract**: `TouchHandle::read()` requires `capacity >= info.max_points`
   (smaller buffers return `LHAL_IF_V2_BUFFER_OVERFLOW` before I/O). Check `getInfo()` once and
   use `TouchHandle::read(points, frame)` with `firstTouchContact(points, frame.count)` for

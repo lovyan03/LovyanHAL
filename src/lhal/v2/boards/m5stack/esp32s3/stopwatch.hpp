@@ -100,7 +100,7 @@ public:
             return ProbeResult::Indeterminate;
         }
         bool i2c_created = false;
-        auto bus         = bus::detail::PoolBusAcquisition::acquire(
+        auto bus         = bus::detail::PoolBusAcquisition::acquireOpen(
             hal.I2C, i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl), i2c_created);
         if (!bus.has_value()) {
             return ProbeResult::Indeterminate;
@@ -246,7 +246,7 @@ private:
 
     result_t<void> preparePower(Hal& hal)
     {
-        auto i2c = bus::detail::PoolBusAcquisition::acquire(
+        auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(
             hal.I2C, i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl), i2c_owned_);
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
