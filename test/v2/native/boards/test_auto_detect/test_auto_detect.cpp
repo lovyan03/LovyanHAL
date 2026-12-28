@@ -26,6 +26,7 @@ struct Counts {
     Hal* probed     = nullptr;
     Hal* started    = nullptr;
     void (*onEnd)() = nullptr;
+    bool touch      = true;
 };
 template <int I>
 struct alignas(32) Fake : BoardDevices {
@@ -50,15 +51,19 @@ struct alignas(32) Fake : BoardDevices {
             std::snprintf(last_error_, sizeof last_error_, "power");
             return lhal::v2::make_unexpected(lhal::v2::error::error_t::IO_ERROR);
         }
-        static const lhal_if_v2_touch_ops_t ops{
-            [](void*, uint64_t, lhal_if_v2_touch_info_t*) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; },
-            [](void*, uint64_t, lhal_if_v2_touch_point_t*, uint16_t, lhal_if_v2_touch_frame_t*) -> lhal_if_v2_status_t {
-                return LHAL_IF_V2_OK;
-            },
-            nullptr};
-        touch_handle_ = lhal_if_v2_touch_handle_t{this, &ops, 1};
-        panel_state_  = SlotState::Failed;
-        touch_state_  = SlotState::Ready;
+        if (calls.touch) {
+            static const lhal_if_v2_touch_ops_t ops{
+                [](void*, uint64_t, lhal_if_v2_touch_info_t*) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; },
+                [](void*, uint64_t, lhal_if_v2_touch_point_t*, uint16_t,
+                   lhal_if_v2_touch_frame_t*) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; },
+                nullptr};
+            touch_handle_ = lhal_if_v2_touch_handle_t{this, &ops, 1};
+            touch_state_  = SlotState::Ready;
+        } else {
+            touch_handle_ = {};
+            touch_state_  = SlotState::NotStarted;
+        }
+        panel_state_ = SlotState::Failed;
         if (calls.panel) {
             static const auto displayOps = [] {
                 lhal_if_v2_display_ops_t d{};
@@ -213,6 +218,22 @@ TEST_F(Detection, RetriesUncertainAndAmbiguousBeforeStartingOnExplicitHal)
     EXPECT_EQ(A::calls.destroyed, 1);
     EXPECT_EQ(board.detectStatus(), Status::NotRun);
     EXPECT_STREQ(board.lastError(), "");
+}
+TEST_F(Detection, DisplayOnlyBoardHasInvalidTouchForDisplay)
+{
+    Hal hal;
+    AutoBoard<All> board;
+    A::calls.result = Result::Match;
+    A::calls.panel  = true;
+    A::calls.touch  = false;
+    ASSERT_EQ(board.begin(hal), Status::Ok);
+    EXPECT_EQ(board.displayCount(), 1u);
+    EXPECT_EQ(board.touchCount(), 0u);
+    EXPECT_TRUE(board.display(0).valid());
+    EXPECT_FALSE(board.touch(0).valid());
+    EXPECT_FALSE(board.touchForDisplay(0).valid());
+    EXPECT_EQ(board.panelState(), SlotState::Ready);
+    EXPECT_EQ(board.touchState(), SlotState::NotStarted);
 }
 TEST_F(Detection, Empty)
 {

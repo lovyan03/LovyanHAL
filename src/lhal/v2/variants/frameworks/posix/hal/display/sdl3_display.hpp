@@ -12,10 +12,13 @@
 #define LHAL_V2_VARIANTS_FRAMEWORKS_POSIX_HAL_DISPLAY_SDL3_DISPLAY_HPP_
 
 #include "../../../../../hal/display/framebuffer.hpp"
+#include "../../../../../../../lhal_if/v2/input/touch.hpp"
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -31,6 +34,7 @@ struct Sdl3DisplayConfig {
     lhal_if_v2_pixel_format_t native_format = nullptr;
     uint16_t palette_capacity               = 0u;  ///< > 0 enables EXT_PALETTE (RGBA8888 entries)
     bool hidden                             = false;
+    bool enable_touch                       = true;
 };
 
 /// PC SDL3 display provider implementing `lhal_if_v2_display_handle_t`.
@@ -61,14 +65,20 @@ public:
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
 
-        _cfg        = cfg;
-        _cfg.scale  = (cfg.scale == 0u) ? 1u : cfg.scale;
-        _format     = fmt;
-        _transform  = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
-        _power_on   = true;
-        _sleeping   = false;
-        _brightness = 65535u;
-        _quit_req   = false;
+        _cfg         = cfg;
+        _cfg.scale   = (cfg.scale == 0u) ? 1u : cfg.scale;
+        _format      = fmt;
+        _transform   = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+        _power_on    = true;
+        _sleeping    = false;
+        _brightness  = 65535u;
+        _quit_req    = false;
+        _window_id   = 0u;
+        _touch_token = 0u;
+        _touch_seq   = 0u;
+        _touch_count = 0u;
+        _touch_point = {};
+        _mouse_down  = false;
 
         _fb_mem.assign(static_cast<size_t>(row_bytes) * cfg.height, 0u);
         const lhal_if_v2_status_t fb_st = _fb.begin(_fb_mem.data(), cfg.width, cfg.height, _format);
@@ -99,7 +109,8 @@ public:
             end();
             return LHAL_IF_V2_OUT_OF_RESOURCE;
         }
-        _renderer = SDL_CreateRenderer(_window, nullptr);
+        _window_id = SDL_GetWindowID(_window);
+        _renderer  = SDL_CreateRenderer(_window, nullptr);
         if (_renderer == nullptr) {
             end();
             return LHAL_IF_V2_OUT_OF_RESOURCE;
@@ -114,13 +125,22 @@ public:
         _tex_w = cfg.width;
         _tex_h = cfg.height;
 
-        _token = nextToken();
+        _token       = nextToken();
+        _touch_token = _cfg.enable_touch ? nextToken() : 0u;
+        registerInstance();
         return LHAL_IF_V2_OK;
     }
 
     void end() noexcept
     {
-        _token = 0u;
+        unregisterInstance();
+        _token       = 0u;
+        _touch_token = 0u;
+        _window_id   = 0u;
+        _touch_seq   = 0u;
+        _touch_count = 0u;
+        _touch_point = {};
+        _mouse_down  = false;
         _fb.end();
         if (_texture != nullptr) {
             SDL_DestroyTexture(_texture);
@@ -151,14 +171,97 @@ public:
         return lhal_if::v2::DisplayHandle{lhal_if_v2_display_handle_t{this, &kOps, _token}};
     }
 
-    /// Pump SDL events; returns false once a quit event is received.
+    /// Borrowed touch/pointer handle fed by mouse events processed in pollEvents() / handleEvent().
+    lhal_if::v2::TouchHandle touchHandle() noexcept
+    {
+        if (_touch_token == 0u) {
+            return lhal_if::v2::TouchHandle{};
+        }
+        return lhal_if::v2::TouchHandle{lhal_if_v2_touch_handle_t{this, &kTouchOps, _touch_token}};
+    }
+
+    uint32_t windowId() const noexcept
+    {
+        return _window_id;
+    }
+
+    bool quitRequested() const noexcept
+    {
+        return _quit_req;
+    }
+
+    /// Feed a single SDL event into display quit / pointer state.
+    void handleEvent(const SDL_Event& ev) noexcept
+    {
+        switch (ev.type) {
+            case SDL_EVENT_QUIT:
+                _quit_req = true;
+                break;
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                if (ev.window.windowID == _window_id) {
+                    _quit_req = true;
+                }
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                if (_cfg.enable_touch && ev.button.windowID == _window_id && ev.button.button == SDL_BUTTON_LEFT) {
+                    _mouse_down = true;
+                    int32_t px = 0, py = 0;
+                    mapWindowPoint(ev.button.x, ev.button.y, px, py);
+                    publishTouchPoint(px, py, 1u, 1u, LHAL_IF_V2_TOUCH_POINT_FLAG_NONE);
+                }
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+                if (_cfg.enable_touch && ev.button.windowID == _window_id && ev.button.button == SDL_BUTTON_LEFT) {
+                    _mouse_down = false;
+                    int32_t px = 0, py = 0;
+                    mapWindowPoint(ev.button.x, ev.button.y, px, py);
+                    publishTouchPoint(px, py, 0u, 0u, LHAL_IF_V2_TOUCH_POINT_FLAG_NONE);
+                }
+                break;
+            case SDL_EVENT_MOUSE_MOTION:
+                if (_cfg.enable_touch && ev.motion.windowID == _window_id) {
+                    int32_t px = 0, py = 0;
+                    mapWindowPoint(ev.motion.x, ev.motion.y, px, py);
+                    if (_mouse_down) {
+                        publishTouchPoint(px, py, 1u, 1u, LHAL_IF_V2_TOUCH_POINT_FLAG_NONE);
+                    } else {
+                        publishTouchPoint(px, py, 0u, 0u, LHAL_IF_V2_TOUCH_POINT_FLAG_HOVER);
+                    }
+                }
+                break;
+            case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+                if (_cfg.enable_touch && ev.window.windowID == _window_id && !_mouse_down) {
+                    publishTouchEmpty();
+                }
+                break;
+            case SDL_EVENT_WINDOW_FOCUS_LOST:
+                if (_cfg.enable_touch && ev.window.windowID == _window_id && _mouse_down) {
+                    _mouse_down = false;
+                    publishTouchEmpty();
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    /// Dispatch one SDL event to all live Sdl3Display instances.
+    /// Main-thread only; do not call begin(), end(), destroy any Sdl3Display,
+    /// or reenter dispatchEvent()/pollEvents() during dispatch (end/destroy after pollEvents()).
+    static void dispatchEvent(const SDL_Event& ev) noexcept
+    {
+        for (Sdl3Display* d = liveHead(); d != nullptr; d = d->_live_next) {
+            d->handleEvent(ev);
+        }
+    }
+
+    /// Pump SDL events and dispatch to all live Sdl3Display instances.
+    /// Returns false once this window has received a quit or close request.
     bool pollEvents() noexcept
     {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_EVENT_QUIT) {
-                _quit_req = true;
-            }
+            dispatchEvent(ev);
         }
         return !_quit_req;
     }
@@ -176,9 +279,97 @@ public:
     }
 
 private:
+    static Sdl3Display*& liveHead() noexcept
+    {
+        static Sdl3Display* head = nullptr;
+        return head;
+    }
+
+    void registerInstance() noexcept
+    {
+        if (_registered) {
+            return;
+        }
+        Sdl3Display*& head = liveHead();
+        _live_prev         = nullptr;
+        _live_next         = head;
+        if (head != nullptr) {
+            head->_live_prev = this;
+        }
+        head        = this;
+        _registered = true;
+    }
+
+    void unregisterInstance() noexcept
+    {
+        if (!_registered) {
+            return;
+        }
+        if (_live_prev != nullptr) {
+            _live_prev->_live_next = _live_next;
+        } else {
+            liveHead() = _live_next;
+        }
+        if (_live_next != nullptr) {
+            _live_next->_live_prev = _live_prev;
+        }
+        _live_prev  = nullptr;
+        _live_next  = nullptr;
+        _registered = false;
+    }
+
     bool checkToken(uint64_t token) const noexcept
     {
         return _token != 0u && token == _token && _texture != nullptr;
+    }
+
+    bool checkTouchToken(uint64_t token) const noexcept
+    {
+        return _touch_token != 0u && token == _touch_token && _texture != nullptr;
+    }
+
+    void advanceTouchSeq() noexcept
+    {
+        _touch_seq = (_touch_seq == UINT32_MAX) ? 1u : (_touch_seq + 1u);
+    }
+
+    void publishTouchPoint(int32_t x, int32_t y, uint16_t size, uint16_t pressure, uint16_t flags) noexcept
+    {
+        _touch_point = lhal_if_v2_touch_point_t{x, y, 0u, size, pressure, flags};
+        _touch_count = 1u;
+        advanceTouchSeq();
+    }
+
+    void publishTouchEmpty() noexcept
+    {
+        _touch_count = 0u;
+        advanceTouchSeq();
+    }
+
+    // Reports natural panel coordinates [0, _cfg.width - 1] x [0, _cfg.height - 1],
+    // matching the touch specification and hardware boards. Callers apply
+    // lhal_if_v2_touch_rotate() for display rotation.
+    void mapWindowPoint(float wx, float wy, int32_t& out_x, int32_t& out_y) const noexcept
+    {
+        const int lw = static_cast<int>(logicalWidth());
+        const int lh = static_cast<int>(logicalHeight());
+        int win_w = 0, win_h = 0;
+        if (_window != nullptr) {
+            SDL_GetWindowSize(_window, &win_w, &win_h);
+        }
+        if (win_w <= 0 || win_h <= 0) {
+            win_w = lw * static_cast<int>(_cfg.scale);
+            win_h = lh * static_cast<int>(_cfg.scale);
+        }
+        int px = static_cast<int>(std::floor(static_cast<double>(wx) * lw / win_w));
+        int py = static_cast<int>(std::floor(static_cast<double>(wy) * lh / win_h));
+        px     = std::clamp(px, 0, lw - 1);
+        py     = std::clamp(py, 0, lh - 1);
+        if ((_transform & LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY) != 0u) {
+            std::swap(px, py);
+        }
+        out_x = px;
+        out_y = py;
     }
 
     static bool isSupportedFormat(lhal_if_v2_pixel_format_t fmt) noexcept
@@ -493,6 +684,10 @@ private:
         self->_transform     = transform_flags;
         if (prev_swap != next_swap) {
             self->rebindLogicalFb();
+            self->_mouse_down = false;
+            if (self->_cfg.enable_touch) {
+                self->publishTouchEmpty();
+            }
         }
         return LHAL_IF_V2_OK;
     }
@@ -562,6 +757,54 @@ private:
         return h.extPalette()->get_palette(h.raw.ctx, h.raw.token, start_index, out_palette);
     }
 
+    static lhal_if_v2_status_t touchGetInfo(void* ctx, uint64_t token, lhal_if_v2_touch_info_t* out_info) noexcept
+    {
+        auto* self = static_cast<Sdl3Display*>(ctx);
+        if (self == nullptr || !self->checkTouchToken(token)) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (out_info == nullptr) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        *out_info = lhal_if_v2_touch_info_t{
+            0,
+            static_cast<int32_t>(self->_cfg.width) - 1,
+            0,
+            static_cast<int32_t>(self->_cfg.height) - 1,
+            LHAL_IF_V2_TOUCH_CAP_TRACKING_ID | LHAL_IF_V2_TOUCH_CAP_HOVER | LHAL_IF_V2_TOUCH_CAP_RELEASE_POINT,
+            1u,
+            1u,
+            1u,
+            0u,
+        };
+        return LHAL_IF_V2_OK;
+    }
+
+    static lhal_if_v2_status_t touchRead(void* ctx, uint64_t token, lhal_if_v2_touch_point_t* out_points,
+                                         uint16_t capacity, lhal_if_v2_touch_frame_t* out_frame) noexcept
+    {
+        auto* self = static_cast<Sdl3Display*>(ctx);
+        if (self == nullptr || !self->checkTouchToken(token)) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (out_frame == nullptr || (capacity > 0u && out_points == nullptr)) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        if (capacity < 1u) {
+            return LHAL_IF_V2_BUFFER_OVERFLOW;
+        }
+        *out_frame = lhal_if_v2_touch_frame_t{self->_touch_seq, self->_touch_count, 0u};
+        if (self->_touch_count > 0u) {
+            out_points[0] = self->_touch_point;
+        }
+        return LHAL_IF_V2_OK;
+    }
+
+    static const void* touchQueryExt(void*, uint64_t, uint32_t) noexcept
+    {
+        return nullptr;
+    }
+
     static constexpr lhal_if_v2_display_ops_t kOps = {
         &Sdl3Display::opGetInfo,
         &Sdl3Display::opWriteRect,
@@ -594,6 +837,12 @@ private:
         &Sdl3Display::extGetPalette,
     };
 
+    static constexpr lhal_if_v2_touch_ops_t kTouchOps = {
+        &Sdl3Display::touchGetInfo,
+        &Sdl3Display::touchRead,
+        &Sdl3Display::touchQueryExt,
+    };
+
     Sdl3DisplayConfig _cfg{};
     lhal_if_v2_pixel_format_t _format = nullptr;
     lhal::v2::display::FramebufferDisplay _fb{};
@@ -603,15 +852,24 @@ private:
     SDL_Window* _window     = nullptr;
     SDL_Renderer* _renderer = nullptr;
     SDL_Texture* _texture   = nullptr;
+    uint32_t _window_id     = 0u;
     uint16_t _tex_w         = 0u;
     uint16_t _tex_h         = 0u;
     uint64_t _token         = 0u;
+    uint64_t _touch_token   = 0u;
+    uint32_t _touch_seq     = 0u;
+    uint16_t _touch_count   = 0u;
+    lhal_if_v2_touch_point_t _touch_point{};
     uint32_t _transform     = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
     uint16_t _brightness    = 65535u;
     bool _power_on          = true;
     bool _sleeping          = false;
     bool _sdl_video_inited  = false;
     bool _quit_req          = false;
+    bool _mouse_down        = false;
+    Sdl3Display* _live_prev = nullptr;
+    Sdl3Display* _live_next = nullptr;
+    bool _registered        = false;
 };
 
 }  // namespace lhal::v2::variants::frameworks::posix::display

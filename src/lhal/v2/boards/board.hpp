@@ -49,9 +49,12 @@ public:
     {
         return i == 0 ? touch_handle_ : lhal_if::v2::TouchHandle{};
     }
+    // The index k in touch(k) is not guaranteed to match a display index.
+    // Use touchForDisplay(i) to get the primary touch input for display(i),
+    // or an invalid handle if either is unavailable.
     lhal_if::v2::TouchHandle touchForDisplay(size_t i) const noexcept
     {
-        return i < displayCount() ? touch(i) : lhal_if::v2::TouchHandle{};
+        return (i == 0 && display_.valid()) ? touch_handle_ : lhal_if::v2::TouchHandle{};
     }
     SlotState panelState() const noexcept
     {
