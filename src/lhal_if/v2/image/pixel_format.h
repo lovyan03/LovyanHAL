@@ -78,6 +78,39 @@ struct lhal_if_v2_pixel_format_desc_s {
     const void* (*query_ext)(lhal_if_v2_pixel_format_t self, uint32_t ext_id);
 };
 
+/* Extension IDs for query_ext(). */
+enum { LHAL_IF_V2_PIXEL_FMT_EXT_CONVERT = 0x02000001u };
+
+/*
+ * Row conversion to/from RGBA8888 (`LHAL_IF_V2_PIXEL_FMT_EXT_CONVERT`).
+ *
+ * Contract:
+ * - Functions convert `count` consecutive pixels. `dst` and `src` do not
+ *   overlap and are NOT guaranteed to be aligned.
+ * - `to_rgba8` widens channels by bit replication so the maximum becomes 255,
+ *   and writes alpha 255 if the format has none (`to_rgba8_fast` as well).
+ *   It may be NULL if the format cannot be a source, as may `from_rgba8` if the
+ *   format cannot be a destination.
+ * - `to_rgba8_fast` (optional, NULL = use `to_rgba8`) must match `to_rgba8` in
+ *   the upper `fast_bits[c]` bits of each channel, and these must cover all bits
+ *   the format stores for that channel. Lower bits are unspecified,
+ *   so the maximum may be below 255.
+ * - `ignored_bits[c]` is how many lower bits of each channel `from_rgba8`
+ *   ignores: 0 when the output is rounded or mixes channels, 8 for a channel
+ *   that is not read. When these cover every bit the source leaves unspecified
+ *   (`fast_bits[c] + ignored_bits[c] >= 8` for all channels), the result cannot
+ *   change and `to_rgba8_fast` is used automatically.
+ * - Both arrays are in R, G, B, A order with values 0 to 8. Zero is always the
+ *   safe choice.
+ */
+typedef struct lhal_if_v2_pixel_format_ext_convert_s {
+    void (*to_rgba8)(uint8_t* dst, const uint8_t* src, uint32_t count);
+    void (*to_rgba8_fast)(uint8_t* dst, const uint8_t* src, uint32_t count);
+    void (*from_rgba8)(uint8_t* dst, const uint8_t* src, uint32_t count);
+    uint8_t fast_bits[4];
+    uint8_t ignored_bits[4];
+} lhal_if_v2_pixel_format_ext_convert_t;
+
 /* Read-only palette view (for set_palette / conversion inputs). */
 typedef struct lhal_if_v2_palette_view_s {
     const void* data;                 /* Palette entry array (non-owning) */

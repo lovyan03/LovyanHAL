@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <lhal/v2/hal/display/blitter.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -25,6 +26,8 @@ TEST(BlitterTest, CpuBlitterGetInfoAndValidation)
     EXPECT_NE(info.caps & LHAL_IF_V2_BLITTER_CAP_CONVERT, 0u);
     EXPECT_NE(info.caps & LHAL_IF_V2_BLITTER_CAP_BYTE_SWAP, 0u);
     EXPECT_NE(info.caps & LHAL_IF_V2_BLITTER_CAP_FILL, 0u);
+    EXPECT_NE(info.caps & LHAL_IF_V2_BLITTER_CAP_TRANSFORM, 0u);
+    EXPECT_EQ(info.caps & LHAL_IF_V2_BLITTER_CAP_SCALE, 0u);
     EXPECT_EQ(info.caps & LHAL_IF_V2_BLITTER_CAP_DMA_VISIBLE, 0u);
     EXPECT_EQ(info.dst_addr_align, 1u);
     EXPECT_EQ(info.dst_size_align, 1u);
@@ -35,7 +38,7 @@ TEST(BlitterTest, CpuBlitterGetInfoAndValidation)
 
     // Unknown flags -> INVALID_ARGUMENT
     EXPECT_EQ(h.blit(dst, src, 0x80u), LHAL_IF_V2_INVALID_ARGUMENT);
-    // Transform not supported on CpuBlitter -> UNSUPPORTED
+    // A quarter turn swaps width and height; 4x2 -> 4x2 would need scaling
     EXPECT_EQ(h.blit(dst, src, LHAL_IF_V2_BLITTER_FLAG_ROT_90), LHAL_IF_V2_UNSUPPORTED);
     // Empty both -> OK, empty one -> INVALID_ARGUMENT
     ImageView empty_dst(buf.data(), lhal_if_v2_pixel_format_rgb565_le(), 0u, 0u, 8);
@@ -288,6 +291,167 @@ TEST(BlitterTest, FallbackBlitterForwardsExtAsyncAndDrainsBeforeFallback)
     ASSERT_EQ(fb_sync_primary.handle().getInfo(info), LHAL_IF_V2_OK);
     EXPECT_EQ((info.caps & LHAL_IF_V2_BLITTER_CAP_ASYNC), 0u);
     EXPECT_EQ(fb_sync_primary.handle().extAsync(), nullptr);
+}
+
+namespace {
+
+// A view into its own guarded buffer. `down` == false stores the rows bottom-up (negative stride).
+struct TestImage {
+    TestImage(lhal_if_v2_pixel_format_t f, uint32_t w, uint32_t h, uint32_t misalign, uint32_t padding, bool down)
+        : format(f), width(w), height(h)
+    {
+        const uint32_t pitch = (w + kX) * f->bytes_per_pixel + padding;
+        bytes.assign(static_cast<size_t>(pitch) * (h + kY) + 64u, 0xA5u);
+        stride = down ? static_cast<int32_t>(pitch) : -static_cast<int32_t>(pitch);
+        base   = 16u + misalign + (down ? 0u : static_cast<size_t>(pitch) * (h + kY - 1u));
+    }
+    uint8_t* pixel(uint32_t x, uint32_t y)
+    {
+        return bytes.data() + static_cast<ptrdiff_t>(base) + static_cast<ptrdiff_t>(y + kY) * stride +
+               static_cast<ptrdiff_t>((x + kX) * format->bytes_per_pixel);
+    }
+    template <typename ViewT>
+    ViewT view()
+    {
+        ViewT v{};
+        v.data         = bytes.data() + base;
+        v.format       = format;
+        v.stride_bytes = stride;
+        v.x            = kX;
+        v.y            = kY;
+        v.width        = static_cast<uint16_t>(width);
+        v.height       = static_cast<uint16_t>(height);
+        return v;
+    }
+    static constexpr uint32_t kX = 3u;
+    static constexpr uint32_t kY = 2u;
+    lhal_if_v2_pixel_format_t format;
+    uint32_t width;
+    uint32_t height;
+    int32_t stride = 0;
+    size_t base    = 0u;
+    std::vector<uint8_t> bytes;
+};
+
+lhal_if_v2_status_t rawBlit(BlitterHandle h, TestImage& dst, TestImage& src, uint32_t flags)
+{
+    const auto d = dst.view<lhal_if_v2_image_view_t>();
+    const auto s = src.view<lhal_if_v2_image_const_view_t>();
+    return h.raw().ops->blit(h.raw().ctx, h.raw().token, &d, &s, flags);
+}
+
+}  // namespace
+
+TEST(BlitterTest, CpuBlitterRotatesAndMirrorsWithoutScaling)
+{
+    CpuBlitter cpu;
+    struct Pair {
+        lhal_if_v2_pixel_format_t dst;
+        lhal_if_v2_pixel_format_t src;
+    };
+    const Pair pairs[] = {
+        {lhal_if_v2_pixel_format_rgb332(), lhal_if_v2_pixel_format_rgb332()},
+        {lhal_if_v2_pixel_format_rgb565_le(), lhal_if_v2_pixel_format_rgb565_le()},
+        {lhal_if_v2_pixel_format_rgb888(), lhal_if_v2_pixel_format_rgb888()},
+        {lhal_if_v2_pixel_format_rgba8888(), lhal_if_v2_pixel_format_rgba8888()},
+        {lhal_if_v2_pixel_format_rgb565_be(), lhal_if_v2_pixel_format_rgb565_le()},
+        {lhal_if_v2_pixel_format_rgb888(), lhal_if_v2_pixel_format_rgb565_le()},
+        {lhal_if_v2_pixel_format_rgb565_le(), lhal_if_v2_pixel_format_bgra8888()},
+        {lhal_if_v2_pixel_format_rgba8888(), lhal_if_v2_pixel_format_rgb888()},
+    };
+    const std::array<uint32_t, 2> sizes[] = {{1u, 1u}, {1u, 40u}, {5u, 1u}, {32u, 64u}, {70u, 33u}, {31u, 65u}};
+    for (const Pair& p : pairs) {
+        for (const auto& size : sizes) {
+            for (uint32_t layout = 0u; layout < 8u; ++layout) {
+                // Layout bits: misaligned with odd padding, bottom-up source, bottom-up destination.
+                const uint32_t odd = layout & 1u;
+                TestImage src(p.src, size[0], size[1], odd, odd ? 5u : 4u, (layout & 2u) == 0u);
+                for (size_t i = 0u; i < src.bytes.size(); ++i) {
+                    src.bytes[i] = static_cast<uint8_t>((i * 2654435761u) >> 13);
+                }
+                // Colors come from an untransformed blit, positions from turning one step at a time.
+                TestImage plain(p.dst, size[0], size[1], 0u, 0u, true);
+                ASSERT_EQ(rawBlit(cpu.handle(), plain, src, 0u), LHAL_IF_V2_OK);
+                for (uint32_t flags = 0u; flags < 16u; ++flags) {
+                    const bool turned = (flags & LHAL_IF_V2_BLITTER_FLAG_ROT_90) != 0u;
+                    TestImage got(p.dst, turned ? size[1] : size[0], turned ? size[0] : size[1], odd * 3u, odd,
+                                  (layout & 4u) == 0u);
+                    TestImage want = got;
+                    for (uint32_t y = 0u; y < size[1]; ++y) {
+                        for (uint32_t x = 0u; x < size[0]; ++x) {
+                            uint32_t px = x;
+                            uint32_t py = y;
+                            uint32_t w  = size[0];
+                            uint32_t h  = size[1];
+                            for (uint32_t turn = flags & LHAL_IF_V2_BLITTER_FLAG_ROT_MASK; turn != 0u; --turn) {
+                                const uint32_t old_x = px;
+                                px                   = h - 1u - py;
+                                py                   = old_x;
+                                std::swap(w, h);
+                            }
+                            if ((flags & LHAL_IF_V2_BLITTER_FLAG_MIRROR_X) != 0u) {
+                                px = w - 1u - px;
+                            }
+                            if ((flags & LHAL_IF_V2_BLITTER_FLAG_MIRROR_Y) != 0u) {
+                                py = h - 1u - py;
+                            }
+                            std::memcpy(want.pixel(px, py), plain.pixel(x, y), p.dst->bytes_per_pixel);
+                        }
+                    }
+                    ASSERT_EQ(rawBlit(cpu.handle(), got, src, flags), LHAL_IF_V2_OK);
+                    ASSERT_TRUE(got.bytes == want.bytes)
+                        << "formats " << p.src->format_id << " -> " << p.dst->format_id << " size " << size[0] << "x"
+                        << size[1] << " layout " << layout << " flags " << flags;
+                }
+            }
+        }
+    }
+}
+
+TEST(BlitterTest, CpuBlitterTurnsPackedColumnAndKeepsWhite)
+{
+    CpuBlitter cpu;
+    // A 1-pixel-wide column without padding: its stride equals the pixel size.
+    const std::array<uint8_t, 6> column{{0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u}};
+    const ImageConstView src(column.data(), lhal_if_v2_pixel_format_rgb565_le(), 1u, 3u, 2);
+    std::array<uint8_t, 6> row{};
+    const ImageView dst(row.data(), lhal_if_v2_pixel_format_rgb565_le(), 3u, 1u);
+    const std::array<uint8_t, 6> reversed{{0x05u, 0x06u, 0x03u, 0x04u, 0x01u, 0x02u}};
+    ASSERT_EQ(cpu.handle().blit(dst, src, LHAL_IF_V2_BLITTER_FLAG_ROT_270), LHAL_IF_V2_OK);
+    EXPECT_EQ(row, column);
+    ASSERT_EQ(cpu.handle().blit(dst, src, LHAL_IF_V2_BLITTER_FLAG_ROT_90), LHAL_IF_V2_OK);
+    EXPECT_EQ(row, reversed);
+
+    std::array<uint8_t, 12> white565{};
+    white565.fill(0xFFu);
+    const ImageConstView white(white565.data(), lhal_if_v2_pixel_format_rgb565_le(), 2u, 3u);
+    std::array<uint8_t, 18> rgb{};
+    const ImageView turned(rgb.data(), lhal_if_v2_pixel_format_rgb888(), 3u, 2u);
+    ASSERT_EQ(cpu.handle().blit(turned, white, LHAL_IF_V2_BLITTER_FLAG_ROT_90), LHAL_IF_V2_OK);
+    for (const uint8_t v : rgb) {
+        EXPECT_EQ(v, 0xFFu);
+    }
+}
+
+TEST(BlitterTest, CpuBlitterTransformRejectsScalingAndSubByteFormats)
+{
+    CpuBlitter cpu;
+    TestImage src(lhal_if_v2_pixel_format_rgb565_le(), 8u, 4u, 0u, 0u, true);
+    TestImage same(lhal_if_v2_pixel_format_rgb565_le(), 8u, 4u, 0u, 0u, true);
+    TestImage turned(lhal_if_v2_pixel_format_rgb565_le(), 4u, 8u, 0u, 0u, true);
+    const std::vector<uint8_t> untouched_same   = same.bytes;
+    const std::vector<uint8_t> untouched_turned = turned.bytes;
+    EXPECT_EQ(rawBlit(cpu.handle(), same, src, LHAL_IF_V2_BLITTER_FLAG_ROT_90), LHAL_IF_V2_UNSUPPORTED);
+    EXPECT_EQ(rawBlit(cpu.handle(), turned, src, LHAL_IF_V2_BLITTER_FLAG_ROT_180), LHAL_IF_V2_UNSUPPORTED);
+    EXPECT_EQ(same.bytes, untouched_same);
+    EXPECT_EQ(turned.bytes, untouched_turned);
+
+    std::array<uint8_t, 8> in{};
+    std::array<uint8_t, 8> out{};
+    ImageConstView s(in.data(), lhal_if_v2_pixel_format_gray4_msb(), 4u, 4u, 2);
+    ImageView d(out.data(), lhal_if_v2_pixel_format_gray4_msb(), 4u, 4u, 2);
+    EXPECT_EQ(cpu.handle().blit(d, s), LHAL_IF_V2_OK);
+    EXPECT_EQ(cpu.handle().blit(d, s, LHAL_IF_V2_BLITTER_FLAG_MIRROR_Y), LHAL_IF_V2_UNSUPPORTED);
 }
 
 int main(int argc, char** argv)

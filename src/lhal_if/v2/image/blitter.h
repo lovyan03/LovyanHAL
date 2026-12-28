@@ -33,11 +33,12 @@ extern "C" {
 
 /* Capability flags reported by get_info(). */
 enum {
-    LHAL_IF_V2_BLITTER_CAP_NONE        = 0x00u,
-    LHAL_IF_V2_BLITTER_CAP_CONVERT     = (1u << 0), /* Cross-format pixel conversion supported */
-    LHAL_IF_V2_BLITTER_CAP_BYTE_SWAP   = (1u << 1), /* sibling_endian_id byte-swap supported */
-    LHAL_IF_V2_BLITTER_CAP_FILL        = (1u << 2), /* fill_rect() supported */
-    LHAL_IF_V2_BLITTER_CAP_TRANSFORM   = (1u << 3), /* 90-degree rotation / mirror flags supported */
+    LHAL_IF_V2_BLITTER_CAP_NONE      = 0x00u,
+    LHAL_IF_V2_BLITTER_CAP_CONVERT   = (1u << 0), /* Cross-format pixel conversion supported */
+    LHAL_IF_V2_BLITTER_CAP_BYTE_SWAP = (1u << 1), /* sibling_endian_id byte-swap supported */
+    LHAL_IF_V2_BLITTER_CAP_FILL      = (1u << 2), /* fill_rect() supported */
+    LHAL_IF_V2_BLITTER_CAP_TRANSFORM =
+        (1u << 3), /* 90-degree rotation / mirror flags supported (not necessarily for every format) */
     LHAL_IF_V2_BLITTER_CAP_SCALE       = (1u << 4), /* Src/dst dimension scaling supported */
     LHAL_IF_V2_BLITTER_CAP_DMA_VISIBLE = (1u << 5), /* On OK return, dst writes are visible to DMA/scan-out */
     LHAL_IF_V2_BLITTER_CAP_ASYNC       = (1u << 6)  /* EXT_ASYNC non-blocking submission supported */
@@ -51,7 +52,9 @@ enum {
 };
 
 /* Operation flags for blit(). Unknown bits MUST return LHAL_IF_V2_INVALID_ARGUMENT.
- * Note: combining ROT_* with MIRROR_* simultaneously is provider-defined in pre-release v2.0. */
+ * ROT_* is applied first, then MIRROR_X / MIRROR_Y flip the rotated result along the destination axes.
+ * ROT_90 / ROT_270 swap width and height: a blit scales unless dst is src->height wide and src->width high
+ * (for the other orientations, unless dst and src have the same size). */
 enum {
     LHAL_IF_V2_BLITTER_FLAG_NONE     = 0x00u,
     LHAL_IF_V2_BLITTER_FLAG_ROT_90   = (1u << 0), /* Clockwise 90 degrees */
@@ -96,6 +99,11 @@ typedef struct lhal_if_v2_blitter_ops_s {
      *   alignment/registration mismatch MUST return LHAL_IF_V2_UNSUPPORTED
      *   without modifying `dst` (so explicit composite fallback providers can
      *   safely retry on CPU).
+     * - Conversions without scaling, rotated and mirrored ones included, widen
+     *   channels by bit replication (maximum becomes 255) on every provider, so
+     *   the result does not depend on which one ran. A provider that widens
+     *   differently MUST return LHAL_IF_V2_UNSUPPORTED for them. Channel
+     *   widening under scaling is provider-defined.
      * - On LHAL_IF_V2_OK return, `dst` writes are complete and `src->data`
      *   may be reused immediately. If CAP_DMA_VISIBLE is reported, `dst`
      *   writes are also guaranteed visible in physical memory to DMA/scan-out.
@@ -137,6 +145,7 @@ typedef struct lhal_if_v2_blitter_ops_s {
  *   invalidate/writeback at row and cache-line granularity).
  * - Unsupported format/alignment/transform returns LHAL_IF_V2_UNSUPPORTED
  *   without side effects (same pre-submission guarantee as blit()).
+ * - Pixel results follow the same rules as blit(), including channel widening.
  * - Synchronous blit() / fill_rect() returning LHAL_IF_V2_OK guarantee that
  *   all prior pending async operations on the same handle have completed
  *   (including empty-rect no-ops). Non-OK returns (e.g. UNSUPPORTED) do NOT
