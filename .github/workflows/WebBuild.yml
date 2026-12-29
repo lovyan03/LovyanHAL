@@ -1,0 +1,58 @@
+name: WebBuild
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'src/**'
+      - 'impl/**'
+      - 'examples/v2/Web/**'
+      - '.github/workflows/WebBuild.yml'
+  pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  EMSDK_VERSION: 4.0.22
+
+jobs:
+  web-build:
+    name: emsdk 4.0.22 (Web example)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Cache emsdk ${{ env.EMSDK_VERSION }}
+        id: cache-emsdk
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/emsdk
+          key: ${{ runner.os }}-emsdk-${{ env.EMSDK_VERSION }}
+
+      - name: Install emsdk ${{ env.EMSDK_VERSION }}
+        if: steps.cache-emsdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "${RUNNER_TEMP}/emsdk"
+          "${RUNNER_TEMP}/emsdk/emsdk" install "${EMSDK_VERSION}"
+          "${RUNNER_TEMP}/emsdk/emsdk" activate "${EMSDK_VERSION}"
+
+      - name: Build and verify Web example
+        run: |
+          source "${RUNNER_TEMP}/emsdk/emsdk_env.sh"
+          emcc --version
+          node --version
+          node --check examples/v2/Web/app.js
+          node --check examples/v2/Web/check.js
+          make -C examples/v2/Web
+          make -C examples/v2/Web check
