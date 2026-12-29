@@ -4,14 +4,14 @@
 // 240x240 ST7789 panel on SPI0 + 8 GPIO buttons (active-low, internal pull-up).
 #pragma once
 
-#include <LovyanHAL_v2.hpp>
-
-#if !defined(LHAL_FRAMEWORK_HAS_PICOSDK) || !LHAL_FRAMEWORK_HAS_PICOSDK || \
-    (defined(LHAL_FRAMEWORK_HAS_ARDUINO) && LHAL_FRAMEWORK_HAS_ARDUINO)
+#if !defined(LHAL_FRAMEWORK_HAS_PICOSDK)
+#error "Include the v2 entry header of the library before this board header"
+#elif !LHAL_FRAMEWORK_HAS_PICOSDK || (defined(LHAL_FRAMEWORK_HAS_ARDUINO) && LHAL_FRAMEWORK_HAS_ARDUINO)
 #error "PicoSystem requires standalone Pico SDK (arduino-pico SPI only supports default pins)"
 #endif
 
 #include <lhal/v2/boards/board.hpp>
+#include <lhal/v2/hal/hal_core.hpp>
 #include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
 #include <lhal/v2/hal/display/panels/st7789.hpp>
