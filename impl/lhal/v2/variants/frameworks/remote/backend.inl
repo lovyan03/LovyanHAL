@@ -494,9 +494,7 @@ result_t<size_t> RemoteBackend::extractPinConfigFromLogical(types::bus_kind_t ki
         case types::bus_kind_t::SPI: {
             const auto& logical = *static_cast<const spi::LogicalBusConfig*>(config);
             spi::IBusConfig cfg;
-            cfg.pin_clk  = logical.pin_clk;
-            cfg.pin_mosi = logical.pin_mosi;
-            cfg.pin_miso = logical.pin_miso;
+            spi::BusTraits::applyAdopt(cfg, logical);
             return extractPinConfig(kind, cfg, out, out_size);
         }
         case types::bus_kind_t::UART: {

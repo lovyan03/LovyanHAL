@@ -2439,6 +2439,16 @@ TEST(RemoteConfigCompat, UnsupportedBusPinsAreRejectedBeforeNegotiation)
     const auto i2s = hal.I2S.acquire(i2s::BusConfig{}.setPinBclk(12).setPinWs(0).setPinDout(2).setPinMclk(3));
     ASSERT_FALSE(i2s.has_value());
     EXPECT_EQ(i2s.error(), error::error_t::UNSUPPORTED);
+    // The logical form must not drop the data pins either: the peer would open
+    // another wiring than the one asked for.
+    for (const auto& cfg :
+         {spi::LogicalBusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19).setPinD2(5),
+          spi::LogicalBusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19).setPinD3(4),
+          spi::LogicalBusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19).setPinD2(5).setPinD3(4)}) {
+        const auto logical = hal.SPI.acquire(cfg);
+        ASSERT_FALSE(logical.has_value());
+        EXPECT_EQ(logical.error(), error::error_t::UNSUPPORTED);
+    }
     EXPECT_EQ(polls, 0u);
 }
 
