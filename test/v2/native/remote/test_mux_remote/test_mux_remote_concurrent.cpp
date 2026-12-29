@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "test_mux_remote_fixture.hpp"
 
+#include <algorithm>
+
 using namespace test_mux_remote;
 
 namespace {
@@ -1985,13 +1987,17 @@ TEST(RemoteServerWorkerPool, SameKeyWorkExecutesInEnqueueOrder)
     for (int i = 0; i < 2000 && ctx.done.load(std::memory_order_acquire) < 1; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    std::vector<uint8_t> before_release;
     {
         std::lock_guard<std::mutex> lk(ctx.mu);
-        ASSERT_EQ(ctx.started.size(), 2u);
-        EXPECT_EQ(ctx.started[0], 1);
-        EXPECT_EQ(ctx.started[1], 3);
+        before_release = ctx.started;
     }
+    // Release before the checks: a failed ASSERT would leave the worker spinning.
     ctx.release_first.store(true, std::memory_order_release);
+    // Items 1 and 3 have different keys and run on two workers, so either may
+    // record its start first.
+    std::sort(before_release.begin(), before_release.end());
+    ASSERT_EQ(before_release, (std::vector<uint8_t>{1, 3}));
     for (int i = 0; i < 5000 && ctx.done.load(std::memory_order_acquire) < 4; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
