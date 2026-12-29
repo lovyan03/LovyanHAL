@@ -573,19 +573,23 @@ TEST(PicoSdkBoards, PicoSystemInitOrderPinsButtonsAndEnd)
 
     // Verify exact PicoSystem SDK command sequence (D/C-tagged).
     const auto cmds = parseSpiCommands(fakeSpiStates()[0].tx_dc_log);
-    ASSERT_GE(cmds.size(), 22u);
+    ASSERT_GE(cmds.size(), 21u);
     EXPECT_EQ(cmds[0].cmd, 0x01u);  // SWRESET
     const size_t after_table = expectCmdTable(cmds, 1u, lhal::v2::display::panels::st7789::kPicoSystemSetupCmds);
-    ASSERT_GE(cmds.size(), after_table + 6u);
-    EXPECT_EQ(cmds[after_table + 0u].cmd, 0x21u);  // INVON
-    EXPECT_EQ(cmds[after_table + 1u].cmd, 0x11u);  // SLPOUT
-    EXPECT_EQ(cmds[after_table + 2u].cmd, 0x29u);  // DISPON
-    EXPECT_EQ(cmds[after_table + 3u].cmd, 0x2Au);  // CASET
-    EXPECT_EQ(cmds[after_table + 4u].cmd, 0x2Bu);  // RASET
-    EXPECT_EQ(cmds[after_table + 5u].cmd, 0x2Cu);  // RAMWR (black clear)
-    EXPECT_EQ(cmds[after_table + 5u].data.size(), static_cast<size_t>(Board::kScreenW) * Board::kScreenH * 2u);
-    EXPECT_EQ(cmds[after_table + 5u].data.front(), 0x00u);
-    EXPECT_EQ(cmds[after_table + 5u].data.back(), 0x00u);
+    ASSERT_GE(cmds.size(), after_table + 8u);
+    EXPECT_EQ(cmds[after_table + 0u].cmd, 0x3Au);  // COLMOD
+    EXPECT_EQ(cmds[after_table + 0u].data, (std::vector<uint8_t>{0x55u}));
+    EXPECT_EQ(cmds[after_table + 1u].cmd, 0x36u);  // MADCTL
+    EXPECT_EQ(cmds[after_table + 1u].data, (std::vector<uint8_t>{0x00u}));
+    EXPECT_EQ(cmds[after_table + 2u].cmd, 0x21u);  // INVON
+    EXPECT_EQ(cmds[after_table + 3u].cmd, 0x11u);  // SLPOUT
+    EXPECT_EQ(cmds[after_table + 4u].cmd, 0x29u);  // DISPON
+    EXPECT_EQ(cmds[after_table + 5u].cmd, 0x2Au);  // CASET
+    EXPECT_EQ(cmds[after_table + 6u].cmd, 0x2Bu);  // RASET
+    EXPECT_EQ(cmds[after_table + 7u].cmd, 0x2Cu);  // RAMWR (black clear)
+    EXPECT_EQ(cmds[after_table + 7u].data.size(), static_cast<size_t>(Board::kScreenW) * Board::kScreenH * 2u);
+    EXPECT_EQ(cmds[after_table + 7u].data.front(), 0x00u);
+    EXPECT_EQ(cmds[after_table + 7u].data.back(), 0x00u);
 
     // Button bitmask mapping (active-low).
     EXPECT_EQ(board.readButtons(), 0u);

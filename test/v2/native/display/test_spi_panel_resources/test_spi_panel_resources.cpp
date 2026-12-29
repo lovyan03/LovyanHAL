@@ -514,6 +514,27 @@ TEST(SpiPanelResources, Ili9342SetupTableOmitsStandardDcsCommands)
     EXPECT_GT(count, 0u);
 }
 
+TEST(SpiPanelResources, SetupTableCheckRejectsPanelConfigCommands)
+{
+    using v2::display::panels::leavesPanelConfigAlone;
+    static constexpr uint8_t ok[]        = {1u, 0xB1u, 0x36u, 0x82u, 0xC1u, 0x3Au, 0x21u, 0u, 0x38u, 0xFFu};
+    static constexpr uint8_t madctl[]    = {0u, 0x38u, 1u, 0x36u, 0x00u, 0xFFu};
+    static constexpr uint8_t colmod[]    = {1u, 0x3Au, 0x55u, 0xFFu};
+    static constexpr uint8_t inv_off[]   = {0u, 0x20u, 0xFFu};
+    static constexpr uint8_t inv_on[]    = {0x80u, 0x21u, 0xFFu};
+    static constexpr uint8_t no_end[]    = {1u, 0xB1u, 0x00u};
+    static constexpr uint8_t too_short[] = {3u, 0xB1u, 0x00u, 0xFFu};
+    static_assert(leavesPanelConfigAlone(ok));  // Parameters are not commands.
+    static_assert(!leavesPanelConfigAlone(ok, 0xC1));
+    static_assert(!leavesPanelConfigAlone(ok, 0xD5, 0xB1));
+    static_assert(!leavesPanelConfigAlone(madctl));
+    static_assert(!leavesPanelConfigAlone(colmod));
+    static_assert(!leavesPanelConfigAlone(inv_off));
+    static_assert(!leavesPanelConfigAlone(inv_on));
+    static_assert(!leavesPanelConfigAlone(no_end));
+    static_assert(!leavesPanelConfigAlone(too_short));
+}
+
 TEST(SpiPanelResources, Ili9342ProbeVariantChecksKeyWithoutSendingC8)
 {
     v2::ResourceDomain domain;

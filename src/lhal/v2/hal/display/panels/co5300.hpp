@@ -17,6 +17,7 @@
 #include "../../runtime/runtime.hpp"
 #include "../../spi/spi.hpp"
 #include "../../types.hpp"
+#include "setup_table.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +35,7 @@ namespace lhal::v2::display::panels::co5300 {
 inline constexpr uint8_t kCo5300StopWatchSetupCmds[] = {
     1u, 0xC4u, 0x80u, 1u, 0x35u, 0x80u, 2u, 0x44u, 0x01u, 0xD2u, 1u, 0x53u, 0x20u, 0xFFu,
 };
+static_assert(leavesPanelConfigAlone(kCo5300StopWatchSetupCmds));
 
 struct Co5300Config {
     types::gpio_number_t pin_cs             = -1;

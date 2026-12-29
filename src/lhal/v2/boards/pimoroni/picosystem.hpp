@@ -218,9 +218,8 @@ private:
         }
         // Sequence from PicoSystem SDK hardware.cpp _init_hardware() (some panels stay
         // blank if reordered): RST low 100 ms -> SWRESET + 5 ms -> setup table ->
-        // INVON + 115 ms -> SLPOUT -> DISPON -> clear black -> backlight on.
-        static constexpr uint8_t kInvOnCmd[] = {0u, 0x21u, 0xFFu};
-        rc                                   = display_device_.hardwareReset(100u, 0u);
+        // panel config (INVON last) + 115 ms -> SLPOUT -> DISPON -> clear black -> backlight on.
+        rc = display_device_.hardwareReset(100u, 0u);
         if (rc == LHAL_IF_V2_OK) {
             rc = display_device_.softwareReset();
         }
@@ -229,7 +228,7 @@ private:
             rc = display_device_.sendCommands(display::panels::st7789::kPicoSystemSetupCmds);
         }
         if (rc == LHAL_IF_V2_OK) {
-            rc = display_device_.sendCommands(kInvOnCmd);
+            rc = display_device_.applyConfig();
         }
         if (rc == LHAL_IF_V2_OK) {
             runtime::delayMs(115u);
