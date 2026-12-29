@@ -57,7 +57,9 @@ protected:
         if (!server.hasPendingStreams()) return;
         // One real UART chunk per tick. Ten ticks exceed the call budget
         // while each gap stays well below it. Keep servicing Ping throughout.
-        std::this_thread::sleep_for(std::chrono::milliseconds(65));
+        // The first chunk goes at once: a sleep that overruns on a slow machine
+        // must not use up the first-byte budget.
+        if (polls != 0) std::this_thread::sleep_for(std::chrono::milliseconds(65));
         ++polls;
         if (polls <= chunks || polls > 16) {
             auto polled = remote::RemoteServerHandler::poll(&handler, pair.enc_b);
