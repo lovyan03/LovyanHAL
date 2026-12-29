@@ -19,8 +19,9 @@ using Candidates = BoardList<CoreS3, StopWatch>;
 }
 #elif defined(CONFIG_IDF_TARGET_ESP32P4)
 #include "esp32p4/corep4x.hpp"
+#include "esp32p4/tab5.hpp"
 namespace lhal::v2::boards::m5stack {
-using Candidates = BoardList<CoreP4X>;
+using Candidates = BoardList<CoreP4X, Tab5>;
 }
 #else
 namespace lhal::v2::boards::m5stack {

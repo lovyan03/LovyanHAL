@@ -28,6 +28,8 @@
 #include <lhal/v2/hal/data/waiting_fifo.hpp>
 #include <lhal/v2/hal/display/strip_session.hpp>
 #include <lhal/v2/hal/input/touch.hpp>
+#include <lhal/v2/hal/input/touch_gt911.hpp>
+#include <lhal/v2/hal/input/touch_st7123.hpp>
 #include <lhal/v2/hal/input/touch_xpt2046.hpp>
 #include <lhal_if/v2/input/touch_transform.h>
 
@@ -386,6 +388,14 @@ static void checkDisplayBoardsAndTouch()
             bool down = false;
             (void)cyd.rawTouch().readRawPoint(rx, ry, down);
             cyd.end();
+        }
+#endif
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
+        lhal_bt::boards::m5stack::Tab5 tab5;
+        if (tab5.begin(lhal_bt::Lovyan_Hal).has_value()) {
+            (void)tab5.name();
+            (void)tab5.detectedPanel();
+            tab5.end();
         }
 #endif
     }
