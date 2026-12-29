@@ -78,6 +78,8 @@ static_assert(
     "standalone Pico SDK must use ThreadlessTask");
 static_assert(LHAL_V2_SELECTED_VARIANT_GPIO == LHAL_V2_VARIANT_ID_FRAMEWORK_PICOSDK,
               "standalone Pico SDK must select the Pico SDK GPIO backend");
+static_assert(LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_PICOSDK,
+              "standalone Pico SDK must select the Pico SDK SPI backend");
 #endif
 #endif
 
