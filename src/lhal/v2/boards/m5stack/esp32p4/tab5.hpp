@@ -423,11 +423,10 @@ private:
             if (!sendDsiTable(display::panels::st7121::kInitSetup)) return false;
             if (!sendDsiCmd(0x36u, &madctl_rgb, 1u)) return false;
             if (!sendDsiCmd(0x3Au, &colmod, 1u)) return false;
+            if (!sendDsiCmd(0x35u, &teon_param, 1u)) return false;
             if (!sendDsiCmd(0x11u)) return false;  // SLPOUT
-            runtime::delayMs(80u);
-            if (!sendDsiCmd(0x29u)) return false;  // DISPON
-            runtime::delayMs(800u);
-            return sendDsiCmd(0x35u, &teon_param, 1u);
+            runtime::delayMs(120u);
+            return sendDsiCmd(0x29u);  // DISPON
         }
         return false;
     }
