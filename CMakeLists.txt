@@ -87,7 +87,10 @@ elseif(TARGET pico_stdlib)
     target_link_libraries(lovyan_hal PUBLIC
         pico_stdlib
         pico_sync
+        hardware_clocks
+        hardware_dma
         hardware_gpio
+        hardware_spi
         hardware_sync
     )
 elseif((DEFINED PICO_SDK_PATH OR DEFINED ENV{PICO_SDK_PATH}) AND NOT DEFINED ENV{IDF_PATH})

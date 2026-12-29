@@ -63,6 +63,40 @@ TEST(PicoSdkGpio48Pin, LocatePinIndividualIoAndBoundaryReject)
     EXPECT_FALSE(raw_port._readPinEncoded(48u));
 }
 
+TEST(PicoSdkSpi48Pin, HighBankPinsValidAndInvalid)
+{
+    lhal_fake_pico::resetGpio();
+    lhal_fake_pico::resetSpi();
+    lhal_fake_pico::resetDma();
+
+    // RP2350B high pins: SPI1 (CLK=30, MOSI=31, MISO=28) and SPI0 (CLK=34, MOSI=35, MISO=32) and SPI1 (CLK=46, MOSI=47,
+    // MISO=44).
+    lhal::v2::spi::Bus_picosdk bus;
+    auto r1 = bus.init(lhal::v2::spi::BusConfig{}.setPinClk(30).setPinMosi(31).setPinMiso(28));
+    ASSERT_TRUE(r1.has_value()) << lhal::v2::error::toString(r1.error());
+    EXPECT_EQ(bus.controllerId(), 1);
+    EXPECT_TRUE(bus.close().has_value());
+
+    auto r0 = bus.init(lhal::v2::spi::BusConfig{}.setPinClk(34).setPinMosi(35).setPinMiso(32));
+    ASSERT_TRUE(r0.has_value()) << lhal::v2::error::toString(r0.error());
+    EXPECT_EQ(bus.controllerId(), 0);
+    EXPECT_TRUE(bus.close().has_value());
+
+    auto r1_hi = bus.init(lhal::v2::spi::BusConfig{}.setPinClk(46).setPinMosi(47).setPinMiso(44));
+    ASSERT_TRUE(r1_hi.has_value()) << lhal::v2::error::toString(r1_hi.error());
+    EXPECT_EQ(bus.controllerId(), 1);
+    EXPECT_TRUE(bus.close().has_value());
+
+    // Mismatched high pins (SPI0 CLK=34 + SPI1 MOSI=47) and out-of-range (48) rejected.
+    auto bad_cross = bus.init(lhal::v2::spi::BusConfig{}.setPinClk(34).setPinMosi(47));
+    ASSERT_FALSE(bad_cross.has_value());
+    EXPECT_EQ(bad_cross.error(), Error::INVALID_ARGUMENT);
+
+    auto bad_oob = bus.init(lhal::v2::spi::BusConfig{}.setPinClk(48));
+    ASSERT_FALSE(bad_oob.has_value());
+    EXPECT_EQ(bad_oob.error(), Error::INVALID_ARGUMENT);
+}
+
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

@@ -9,6 +9,7 @@
 #endif
 
 enum gpio_function_t {
+    GPIO_FUNC_SPI  = 1,
     GPIO_FUNC_SIO  = 5,
     GPIO_FUNC_NULL = 0x1f,
 };
@@ -62,6 +63,16 @@ inline void gpio_set_function(unsigned int gpio, gpio_function_t fn)
     p.input_enabled = true;
     p.oe_forced     = false;
     ++p.set_func_calls;
+}
+
+inline bool gpio_get_out_level(unsigned int gpio)
+{
+    return gpio < NUM_BANK0_GPIOS && lhal_fake_pico::fakeGpioPins()[gpio].out_level;
+}
+
+inline void gpio_deinit(unsigned int gpio)
+{
+    gpio_set_function(gpio, GPIO_FUNC_NULL);
 }
 
 inline void gpio_set_dir(unsigned int gpio, bool out)

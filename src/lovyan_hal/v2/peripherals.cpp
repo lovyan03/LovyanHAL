@@ -28,6 +28,10 @@
 #include "../../../impl/lhal/v2/variants/frameworks/espidf/hal.inl"
 #endif
 
+#if LHAL_FRAMEWORK_HAS_PICOSDK
+#include "../../../impl/lhal/v2/variants/frameworks/picosdk/hal.inl"
+#endif
+
 #if LHAL_FRAMEWORK_HAS_POSIX
 #include "../../../impl/lhal/v2/variants/frameworks/posix/hal.inl"
 #endif
