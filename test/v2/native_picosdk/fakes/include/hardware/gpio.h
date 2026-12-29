@@ -10,6 +10,7 @@
 
 enum gpio_function_t {
     GPIO_FUNC_SPI  = 1,
+    GPIO_FUNC_PWM  = 4,
     GPIO_FUNC_SIO  = 5,
     GPIO_FUNC_NULL = 0x1f,
 };
@@ -40,6 +41,7 @@ inline FakeGpioPin* fakeGpioPins()
 }
 
 using PinEventHook = void (*)(unsigned int gpio, bool is_put, bool value, bool dir_out);
+using PinFuncHook  = void (*)(unsigned int gpio, gpio_function_t fn);
 
 inline PinEventHook& gpioEventHook()
 {
@@ -47,9 +49,16 @@ inline PinEventHook& gpioEventHook()
     return s_hook;
 }
 
+inline PinFuncHook& gpioFuncHook()
+{
+    static PinFuncHook s_hook = nullptr;
+    return s_hook;
+}
+
 inline void resetGpio()
 {
     gpioEventHook() = nullptr;
+    gpioFuncHook()  = nullptr;
     auto* pins      = fakeGpioPins();
     for (unsigned int i = 0; i < NUM_BANK0_GPIOS; ++i) {
         pins[i] = FakeGpioPin{};
@@ -73,6 +82,9 @@ inline void gpio_set_function(unsigned int gpio, gpio_function_t fn)
     p.input_enabled = true;
     p.oe_forced     = false;
     ++p.set_func_calls;
+    if (auto* hook = lhal_fake_pico::gpioFuncHook()) {
+        hook(gpio, fn);
+    }
 }
 
 inline bool gpio_get_out_level(unsigned int gpio)

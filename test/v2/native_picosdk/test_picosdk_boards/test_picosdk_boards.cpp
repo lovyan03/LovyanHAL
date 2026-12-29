@@ -4,6 +4,7 @@
 #include <LovyanHAL_v2.hpp>
 #include <lhal/v2/boards/pimoroni/picosystem.hpp>
 #include <lhal/v2/boards/waveshare/rp2350_touch_lcd_2.hpp>
+#include <lhal/v2/hal/display/strip_session.hpp>
 
 #include <cstdint>
 #include <vector>
@@ -11,12 +12,17 @@
 namespace {
 
 using lhal_fake_pico::claimedDmaChannelCount;
+using lhal_fake_pico::clockHz;
 using lhal_fake_pico::fakeDma;
 using lhal_fake_pico::fakeGpioPins;
+using lhal_fake_pico::fakePwmSlices;
 using lhal_fake_pico::fakeSpiStates;
 using lhal_fake_pico::gpioEventHook;
+using lhal_fake_pico::gpioFuncHook;
+using lhal_fake_pico::pwmLevelHook;
 using lhal_fake_pico::resetDma;
 using lhal_fake_pico::resetGpio;
+using lhal_fake_pico::resetPwm;
 using lhal_fake_pico::resetSpi;
 using lhal_fake_pico::resetTime;
 
@@ -331,6 +337,14 @@ void onGpioEvent(unsigned int gpio, bool is_put, bool value, bool dir_out)
     }
 }
 
+void onPwmLevel(unsigned int slice, unsigned int chan, uint16_t level)
+{
+    if (slice == pwm_gpio_to_slice_num(g_tl.bl_pin) && chan == pwm_gpio_to_channel(g_tl.bl_pin) && level > 0u &&
+        g_tl.bl_on_seq == 0u) {
+        g_tl.bl_on_seq = ++g_tl.seq;
+    }
+}
+
 void onSpiTx(uint8_t value, bool dc)
 {
     if (!dc) {
@@ -349,12 +363,15 @@ void onSpiTx(uint8_t value, bool dc)
 
 void resetAll(unsigned int dc_pin, unsigned int rst_pin, unsigned int bl_pin, bool enable_i2c_slave)
 {
+    clockHz() = 125000000u;
     resetTime();
     resetGpio();
+    resetPwm();
     resetSpi();
     resetDma();
     g_tl.reset(rst_pin, bl_pin, enable_i2c_slave);
     gpioEventHook()            = &onGpioEvent;
+    pwmLevelHook()             = &onPwmLevel;
     fakeSpiStates()[0].dc_pin  = static_cast<int>(dc_pin);
     fakeSpiStates()[0].tx_hook = &onSpiTx;
 }
@@ -389,9 +406,11 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2InitOrderPinsTouchAndEnd)
     EXPECT_EQ(pins[kRst].func, GPIO_FUNC_SIO);
     EXPECT_TRUE(pins[kRst].dir_out);
     EXPECT_TRUE(pins[kRst].out_level);
-    EXPECT_EQ(pins[kBl].func, GPIO_FUNC_SIO);
-    EXPECT_TRUE(pins[kBl].dir_out);
-    EXPECT_TRUE(pins[kBl].out_level);
+    EXPECT_EQ(pins[kBl].func, GPIO_FUNC_PWM);
+    const unsigned int bl_slice = pwm_gpio_to_slice_num(kBl);
+    const unsigned int bl_chan  = pwm_gpio_to_channel(kBl);
+    EXPECT_TRUE(fakePwmSlices()[bl_slice].enabled);
+    EXPECT_EQ(fakePwmSlices()[bl_slice].cc[bl_chan], static_cast<uint16_t>(fakePwmSlices()[bl_slice].top + 1u));
     EXPECT_EQ(pins[kTpInt].func, GPIO_FUNC_SIO);
     EXPECT_FALSE(pins[kTpInt].dir_out);
     EXPECT_TRUE(pins[18].fast_slew);
@@ -549,9 +568,11 @@ TEST(PicoSdkBoards, PicoSystemInitOrderPinsButtonsAndEnd)
     EXPECT_EQ(pins[kRst].func, GPIO_FUNC_SIO);
     EXPECT_TRUE(pins[kRst].dir_out);
     EXPECT_TRUE(pins[kRst].out_level);
-    EXPECT_EQ(pins[kBl].func, GPIO_FUNC_SIO);
-    EXPECT_TRUE(pins[kBl].dir_out);
-    EXPECT_TRUE(pins[kBl].out_level);
+    EXPECT_EQ(pins[kBl].func, GPIO_FUNC_PWM);
+    const unsigned int bl_slice = pwm_gpio_to_slice_num(kBl);
+    const unsigned int bl_chan  = pwm_gpio_to_channel(kBl);
+    EXPECT_TRUE(fakePwmSlices()[bl_slice].enabled);
+    EXPECT_EQ(fakePwmSlices()[bl_slice].cc[bl_chan], static_cast<uint16_t>(fakePwmSlices()[bl_slice].top + 1u));
     for (unsigned int p : btn_pins) {
         EXPECT_EQ(pins[p].func, GPIO_FUNC_SIO);
         EXPECT_FALSE(pins[p].dir_out);
@@ -648,6 +669,285 @@ TEST(PicoSdkBoards, PicoSystemDisplayFailureKeepsBlOffAndButtonsUsable)
 
     fakeGpioPins()[Board::kPinBtnY].in_level = false;
     EXPECT_EQ(board.readButtons(), Board::BtnY);
+    board.end();
+}
+
+TEST(PicoSdkPwmBacklight, LevelsAndTokens)
+{
+    clockHz() = 125000000u;
+    resetTime();
+    resetGpio();
+    resetPwm();
+
+    lhal::v2::Hal hal{};
+    ASSERT_TRUE(hal.begin().has_value());
+
+    lhal::v2::variants::frameworks::picosdk::display::PwmBacklight bl{};
+    constexpr unsigned int kPin   = 15u;
+    constexpr unsigned int kSlice = 7u;
+    constexpr unsigned int kChan  = 1u;
+    ASSERT_EQ(bl.begin(hal.Gpio, static_cast<lhal::v2::types::gpio_number_t>(kPin), 20000u, true, 0u), LHAL_IF_V2_OK);
+
+    const auto& s = fakePwmSlices()[kSlice];
+    EXPECT_TRUE(s.enabled);
+    EXPECT_EQ(s.div_int, 1u);
+    EXPECT_EQ(s.div_frac4, 0u);
+    EXPECT_EQ(s.top, 6249u);
+    EXPECT_EQ(s.cc[kChan], 0u);
+    EXPECT_EQ(fakeGpioPins()[kPin].func, GPIO_FUNC_PWM);
+
+    auto h = bl.handle();
+    ASSERT_TRUE(h.valid());
+
+    uint16_t got = 0xFFFFu;
+    EXPECT_EQ(h.getLevel(got), LHAL_IF_V2_OK);
+    EXPECT_EQ(got, 0u);
+
+    // Level 1 must produce a non-zero compare value.
+    EXPECT_EQ(h.setLevel(1u), LHAL_IF_V2_OK);
+    EXPECT_EQ(s.cc[kChan], 1u);
+    EXPECT_EQ(h.getLevel(got), LHAL_IF_V2_OK);
+    EXPECT_EQ(got, 1u);
+
+    // Half brightness (32768 / 65535 * 6250 ~= 3125).
+    EXPECT_EQ(h.setLevel(32768u), LHAL_IF_V2_OK);
+    EXPECT_EQ(s.cc[kChan], 3125u);
+
+    // Full brightness (65535) must equal top + 1 (6250) so there is no narrow off-pulse.
+    EXPECT_EQ(h.setLevel(65535u), LHAL_IF_V2_OK);
+    EXPECT_EQ(s.cc[kChan], 6250u);
+
+    // Level 0 must be exact 0 (no narrow on-pulse).
+    EXPECT_EQ(h.setLevel(0u), LHAL_IF_V2_OK);
+    EXPECT_EQ(s.cc[kChan], 0u);
+
+    // Null output pointer in get_level returns INVALID_ARGUMENT.
+    EXPECT_EQ(h.ops->get_level(h.ctx, h.token, nullptr), LHAL_IF_V2_INVALID_ARGUMENT);
+
+    // end() invalidates old handle and drives pin off as SIO output.
+    bl.end();
+    EXPECT_FALSE(bl.handle().valid());
+    EXPECT_EQ(h.setLevel(1000u), LHAL_IF_V2_CLOSED);
+    EXPECT_EQ(h.getLevel(got), LHAL_IF_V2_CLOSED);
+    EXPECT_EQ(fakeGpioPins()[kPin].func, GPIO_FUNC_SIO);
+    EXPECT_TRUE(fakeGpioPins()[kPin].dir_out);
+    EXPECT_FALSE(fakeGpioPins()[kPin].out_level);
+
+    // Re-begin issues a new token; stale handle stays CLOSED.
+    ASSERT_EQ(bl.begin(hal.Gpio, static_cast<lhal::v2::types::gpio_number_t>(kPin), 20000u, true, 65535u),
+              LHAL_IF_V2_OK);
+    EXPECT_EQ(s.cc[kChan], 6250u);
+    EXPECT_EQ(h.setLevel(0u), LHAL_IF_V2_CLOSED);
+    bl.end();
+}
+
+TEST(PicoSdkPwmBacklight, ActiveLow)
+{
+    clockHz() = 125000000u;
+    resetTime();
+    resetGpio();
+    resetPwm();
+
+    lhal::v2::Hal hal{};
+    ASSERT_TRUE(hal.begin().has_value());
+
+    lhal::v2::variants::frameworks::picosdk::display::PwmBacklight bl{};
+    constexpr unsigned int kPin   = 12u;
+    constexpr unsigned int kSlice = 6u;
+    constexpr unsigned int kChan  = 0u;
+    ASSERT_EQ(bl.begin(hal.Gpio, static_cast<lhal::v2::types::gpio_number_t>(kPin), 20000u, false, 0u), LHAL_IF_V2_OK);
+
+    const auto& s = fakePwmSlices()[kSlice];
+    EXPECT_EQ(s.top, 6249u);
+    // Level 0 (off) for active-low: 100% HIGH (cc = top + 1 = 6250).
+    EXPECT_EQ(s.cc[kChan], 6250u);
+
+    auto h = bl.handle();
+    EXPECT_EQ(h.setLevel(1u), LHAL_IF_V2_OK);
+    EXPECT_EQ(s.cc[kChan], 6249u);
+
+    EXPECT_EQ(h.setLevel(32768u), LHAL_IF_V2_OK);
+    EXPECT_EQ(s.cc[kChan], 3125u);
+
+    // Level 65535 (full on) for active-low: 0% HIGH = 100% LOW (cc = 0).
+    EXPECT_EQ(h.setLevel(65535u), LHAL_IF_V2_OK);
+    EXPECT_EQ(s.cc[kChan], 0u);
+
+    bl.end();
+    EXPECT_EQ(s.cc[kChan], 6250u);
+    EXPECT_EQ(fakeGpioPins()[kPin].func, GPIO_FUNC_SIO);
+    EXPECT_TRUE(fakeGpioPins()[kPin].dir_out);
+    EXPECT_TRUE(fakeGpioPins()[kPin].out_level);  // driven HIGH (off)
+}
+
+TEST(PicoSdkPwmBacklight, FrequencyCalculation125And150MHzAndInvalid)
+{
+    resetTime();
+    resetGpio();
+    resetPwm();
+
+    lhal::v2::Hal hal{};
+    ASSERT_TRUE(hal.begin().has_value());
+    lhal::v2::variants::frameworks::picosdk::display::PwmBacklight bl{};
+
+    // 125 MHz, 20 kHz -> div = 1.0, wrap = 6249 (exact 20000 Hz).
+    clockHz() = 125000000u;
+    ASSERT_EQ(bl.begin(hal.Gpio, 12, 20000u, true, 0u), LHAL_IF_V2_OK);
+    EXPECT_EQ(fakePwmSlices()[6].div_int, 1u);
+    EXPECT_EQ(fakePwmSlices()[6].div_frac4, 0u);
+    EXPECT_EQ(fakePwmSlices()[6].top, 6249u);
+
+    // 150 MHz, 20 kHz -> div = 1.0, wrap = 7499 (exact 20000 Hz).
+    clockHz() = 150000000u;
+    ASSERT_EQ(bl.begin(hal.Gpio, 12, 20000u, true, 0u), LHAL_IF_V2_OK);
+    EXPECT_EQ(fakePwmSlices()[6].div_int, 1u);
+    EXPECT_EQ(fakePwmSlices()[6].div_frac4, 0u);
+    EXPECT_EQ(fakePwmSlices()[6].top, 7499u);
+
+    // 125 MHz, 100 Hz -> fractional divider > 1.0, wrap near max.
+    clockHz() = 125000000u;
+    ASSERT_EQ(bl.begin(hal.Gpio, 12, 100u, true, 0u), LHAL_IF_V2_OK);
+    EXPECT_EQ(fakePwmSlices()[6].div_int, 19u);
+    EXPECT_EQ(fakePwmSlices()[6].div_frac4, 2u);
+    EXPECT_EQ(fakePwmSlices()[6].top, 65358u);
+
+    // Unachievable frequencies return INVALID_ARGUMENT without disturbing active slice.
+    EXPECT_EQ(bl.begin(hal.Gpio, 12, 0u, true, 0u), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(bl.begin(hal.Gpio, 12, 1u, true, 0u), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(bl.begin(hal.Gpio, 12, 62500001u, true, 0u), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(bl.begin(hal.Gpio, 12, 125000000u, true, 0u), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(bl.begin(hal.Gpio, -1, 20000u, true, 0u), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(fakePwmSlices()[6].top, 65358u);
+
+    clockHz() = 0u;
+    EXPECT_EQ(bl.begin(hal.Gpio, 12, 20000u, true, 0u), LHAL_IF_V2_INVALID_ARGUMENT);
+    clockHz() = 125000000u;
+    bl.end();
+}
+
+struct FlashCheckState {
+    unsigned int pin       = 0u;
+    bool active_high       = true;
+    bool saw_sio_on        = false;
+    bool saw_pwm_func      = false;
+    bool pwm_was_off_at_fn = false;
+};
+FlashCheckState g_flash{};
+
+void onFlashGpioEvent(unsigned int gpio, bool /*is_put*/, bool value, bool dir_out)
+{
+    if (gpio != g_flash.pin) return;
+    if (dir_out && fakeGpioPins()[gpio].func == GPIO_FUNC_SIO && value == g_flash.active_high) {
+        g_flash.saw_sio_on = true;
+    }
+}
+
+void onFlashGpioFunc(unsigned int gpio, gpio_function_t fn)
+{
+    if (gpio != g_flash.pin || fn != GPIO_FUNC_PWM) return;
+    g_flash.saw_pwm_func      = true;
+    const auto& s             = fakePwmSlices()[pwm_gpio_to_slice_num(gpio)];
+    const unsigned int ch     = pwm_gpio_to_channel(gpio);
+    const uint16_t off_cc     = g_flash.active_high ? 0u : static_cast<uint16_t>(s.top + 1u);
+    g_flash.pwm_was_off_at_fn = s.enabled && (s.cc[ch] == off_cc);
+}
+
+TEST(PicoSdkPwmBacklight, NoStartupFlashBeforeEnable)
+{
+    for (const bool active_high : {true, false}) {
+        clockHz() = 125000000u;
+        resetTime();
+        resetGpio();
+        resetPwm();
+        g_flash         = FlashCheckState{15u, active_high, false, false, false};
+        gpioEventHook() = &onFlashGpioEvent;
+        gpioFuncHook()  = &onFlashGpioFunc;
+
+        lhal::v2::Hal hal{};
+        ASSERT_TRUE(hal.begin().has_value());
+        lhal::v2::variants::frameworks::picosdk::display::PwmBacklight bl{};
+        ASSERT_EQ(bl.begin(hal.Gpio, 15, 20000u, active_high, 0u), LHAL_IF_V2_OK);
+        EXPECT_FALSE(g_flash.saw_sio_on);
+        EXPECT_TRUE(g_flash.saw_pwm_func);
+        EXPECT_TRUE(g_flash.pwm_was_off_at_fn);
+        bl.end();
+    }
+}
+
+TEST(PicoSdkPwmBacklight, EndDoesNotStopSliceOrClobberSiblingChannel)
+{
+    clockHz() = 125000000u;
+    resetTime();
+    resetGpio();
+    resetPwm();
+
+    // GPIO 12 (slice 6, chan A = 0) shares slice 6 with GPIO 13 (chan B = 1).
+    auto& s   = fakePwmSlices()[6];
+    s.enabled = true;
+    s.cc[1]   = 1234u;
+
+    lhal::v2::Hal hal{};
+    ASSERT_TRUE(hal.begin().has_value());
+    lhal::v2::variants::frameworks::picosdk::display::PwmBacklight bl{};
+    ASSERT_EQ(bl.begin(hal.Gpio, 12, 20000u, true, 0u), LHAL_IF_V2_OK);
+    EXPECT_EQ(s.cc[1], 1234u);
+    EXPECT_EQ(bl.handle().setLevel(32768u), LHAL_IF_V2_OK);
+    EXPECT_EQ(s.cc[0], 3125u);
+    EXPECT_EQ(s.cc[1], 1234u);
+
+    bl.end();
+    EXPECT_TRUE(s.enabled);
+    EXPECT_EQ(s.disable_calls, 0u);
+    EXPECT_EQ(s.cc[0], 0u);
+    EXPECT_EQ(s.cc[1], 1234u);
+    EXPECT_EQ(fakeGpioPins()[12].func, GPIO_FUNC_SIO);
+    EXPECT_TRUE(fakeGpioPins()[12].dir_out);
+    EXPECT_FALSE(fakeGpioPins()[12].out_level);
+}
+
+TEST(PicoSdkBoards, StripSessionTwoStripBorrowAndOrderedCommit)
+{
+    using Board = lhal::v2::boards::pimoroni::PicoSystem;
+    resetAll(Board::kPinDc, Board::kPinRst, Board::kPinBl, /*enable_i2c_slave=*/false);
+
+    lhal::v2::Hal hal{};
+    Board board{};
+    ASSERT_TRUE(board.begin(hal).has_value());
+    ASSERT_EQ(board.displayCount(), 1u);
+
+    // Test both even (30 strips @ 8 rows) and odd (15 strips @ 16 rows) counts.
+    for (const uint16_t strip_rows : {uint16_t{8u}, uint16_t{16u}}) {
+        lhal::v2::display::StripSessionConfig cfg{};
+        cfg.strip_rows  = strip_rows;
+        cfg.pool_blocks = 6u;
+        lhal::v2::display::StripSession session{board.display(0u), cfg};
+        ASSERT_TRUE(session);
+
+        ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
+        uint16_t committed = 0u;
+        uint16_t prev_y    = 0u;
+        while (auto top = session.borrow()) {
+            if (auto bot = session.borrow()) {
+                EXPECT_LT(top.y(), bot.y());
+                if (committed > 0u) {
+                    EXPECT_GT(top.y(), prev_y);
+                }
+                ASSERT_EQ(top.commit(), LHAL_IF_V2_OK);
+                ASSERT_EQ(bot.commit(), LHAL_IF_V2_OK);
+                prev_y = bot.y();
+                committed += 2u;
+            } else {
+                ASSERT_EQ(top.commit(), LHAL_IF_V2_OK);
+                prev_y = top.y();
+                committed += 1u;
+            }
+        }
+        EXPECT_EQ(committed, session.stripCount());
+        EXPECT_EQ(session.endFrame(), LHAL_IF_V2_OK);
+        EXPECT_EQ(session.finish(), LHAL_IF_V2_OK);
+        EXPECT_EQ(session.lastError(), LHAL_IF_V2_OK);
+    }
+
     board.end();
 }
 

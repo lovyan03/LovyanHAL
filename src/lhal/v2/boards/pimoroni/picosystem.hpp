@@ -16,6 +16,7 @@
 #include <lhal/v2/hal/display/display.hpp>
 #include <lhal/v2/hal/display/panels/st7789.hpp>
 #include <lhal/v2/hal/runtime/runtime.hpp>
+#include <lhal/v2/variants/frameworks/picosdk/hal/display/pwm_backlight.hpp>
 
 #include <cstdio>
 
@@ -37,10 +38,11 @@ public:
         BtnY     = 1u << 7,
     };
 
-    static constexpr uint16_t kScreenW       = 240u;
-    static constexpr uint16_t kScreenH       = 240u;
-    static constexpr uint32_t kDisplayFreqHz = 62500000u;
-    static constexpr uint32_t kSetupFreqHz   = 8000000u;  // as the PicoSystem SDK sets the panel up
+    static constexpr uint16_t kScreenW         = 240u;
+    static constexpr uint16_t kScreenH         = 240u;
+    static constexpr uint32_t kDisplayFreqHz   = 62500000u;
+    static constexpr uint32_t kSetupFreqHz     = 8000000u;  // as the PicoSystem SDK sets the panel up
+    static constexpr uint32_t kBacklightFreqHz = 20000u;
 
     static constexpr types::gpio_number_t kPinSclk = 6;
     static constexpr types::gpio_number_t kPinMosi = 7;
@@ -96,7 +98,7 @@ public:
             hal_ = nullptr;
             return status;
         }
-        const auto bl_st = backlight_dev_.begin(hal.Gpio, kPinBl, true, 0u);
+        const auto bl_st = backlight_dev_.begin(hal.Gpio, kPinBl, kBacklightFreqHz, true, 0u);
         if (bl_st != LHAL_IF_V2_OK) {
             end();
             std::snprintf(last_error_, sizeof(last_error_), "backlight.begin err=%d", static_cast<int>(bl_st));
@@ -166,7 +168,7 @@ private:
     bool buttons_ready_   = false;
     spi::BusHandle spi_bus_{};
     gpio::Pin btn_pins_[8]{};
-    display::GpioBacklight backlight_dev_{};
+    variants::frameworks::picosdk::display::PwmBacklight backlight_dev_{};
     display::PortableSpiDisplay display_device_{};
 
     void initButtons(Hal& hal) noexcept
