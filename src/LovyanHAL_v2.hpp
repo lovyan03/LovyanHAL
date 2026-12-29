@@ -196,6 +196,12 @@ static_assert(LHAL_CONFIG_VARIANT_UART == LHAL_CONFIG_VARIANT_UART,
 #include "./lhal/v2/variants/frameworks/espidf/hal.hpp"
 #endif
 
+// Raspberry Pi Pico SDK framework variant: supplies runtime time/GPIO on
+// standalone Pico SDK and multicore Mutex/Event on Pico SDK and arduino-pico.
+#if LHAL_FRAMEWORK_HAS_PICOSDK
+#include "./lhal/v2/variants/frameworks/picosdk/hal.hpp"
+#endif
+
 // POSIX host framework variant: real serial port via termios. Active on a
 // plain POSIX host build (see frameworks/_checker.hpp). Offers UART only.
 #if LHAL_FRAMEWORK_HAS_POSIX
@@ -222,8 +228,8 @@ static_assert(LHAL_CONFIG_VARIANT_UART == LHAL_CONFIG_VARIANT_UART,
 // === variant scan and winner alias generation ===
 //
 // Scan order: platform -> freertos framework -> arduino framework ->
-// espidf framework -> posix framework -> remote framework -> software
-// framework -> stub fallback.
+// espidf framework -> picosdk framework -> posix framework -> remote
+// framework -> software framework -> stub fallback.
 // Each pass includes the variant's _offer.hpp followed by
 // offer_all.inl, which on the first eligible hit per kind binds the winner's
 // suffixed types (`Bus_<variant>` etc., defined directly in
@@ -261,6 +267,12 @@ static_assert(LHAL_CONFIG_VARIANT_UART == LHAL_CONFIG_VARIANT_UART,
 // 4. espidf framework _offer.hpp scan
 #if LHAL_FRAMEWORK_HAS_ESPIDF
 #include "./lhal/v2/variants/frameworks/espidf/_offer.hpp"
+#include "./lhal/v2/_macro/offer_all.inl"
+#endif
+
+// 4b. picosdk framework _offer.hpp scan
+#if LHAL_FRAMEWORK_HAS_PICOSDK
+#include "./lhal/v2/variants/frameworks/picosdk/_offer.hpp"
 #include "./lhal/v2/_macro/offer_all.inl"
 #endif
 

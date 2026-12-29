@@ -77,7 +77,9 @@ inline void (*registry_gate_test_point)(RegistryGatePoint) = nullptr;
   so the value must be within 1..254.
  */
 #ifndef LHAL_CONFIG_BUS_REGISTRY_CAPACITY
-#if (defined(LHAL_FRAMEWORK_HAS_POSIX) && LHAL_FRAMEWORK_HAS_POSIX) || (!defined(ESP_PLATFORM) && !defined(ARDUINO))
+#if (defined(LHAL_FRAMEWORK_HAS_POSIX) && LHAL_FRAMEWORK_HAS_POSIX) || \
+    (!defined(ESP_PLATFORM) && !defined(ARDUINO) &&                    \
+     !(defined(LHAL_FRAMEWORK_HAS_PICOSDK) && LHAL_FRAMEWORK_HAS_PICOSDK))
 #define LHAL_CONFIG_BUS_REGISTRY_CAPACITY 32
 #else
 #define LHAL_CONFIG_BUS_REGISTRY_CAPACITY 16

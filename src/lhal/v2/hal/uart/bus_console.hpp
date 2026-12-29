@@ -35,7 +35,7 @@ public:
     }
     types::backend_kind_t backendKind(void) const override
     {
-#if defined(_WIN32) || (defined(ARDUINO) && !defined(ESP_PLATFORM))
+#if defined(_WIN32) || ((defined(ARDUINO) || LHAL_FRAMEWORK_HAS_PICOSDK) && !defined(ESP_PLATFORM))
         return types::backend_kind_t::Software;
 #else
         if (_delegate != nullptr) {
@@ -47,7 +47,7 @@ public:
     }
     const char* backendName(void) const override
     {
-#if defined(_WIN32) || (defined(ARDUINO) && !defined(ESP_PLATFORM))
+#if defined(_WIN32) || ((defined(ARDUINO) || LHAL_FRAMEWORK_HAS_PICOSDK) && !defined(ESP_PLATFORM))
         return "console";
 #else
         return _delegate != nullptr ? _delegate->backendName() : "console";
@@ -55,7 +55,7 @@ public:
     }
     uint32_t effectiveFrequency(void) const override
     {
-#if defined(_WIN32) || (defined(ARDUINO) && !defined(ESP_PLATFORM))
+#if defined(_WIN32) || ((defined(ARDUINO) || LHAL_FRAMEWORK_HAS_PICOSDK) && !defined(ESP_PLATFORM))
         return Bus_streaming::effectiveFrequency();
 #else
         return _delegate != nullptr ? _delegate->effectiveFrequency() : Bus_streaming::effectiveFrequency();
@@ -63,7 +63,7 @@ public:
     }
     bus::BusCapabilities capabilities(void) const override
     {
-#if defined(_WIN32) || (defined(ARDUINO) && !defined(ESP_PLATFORM))
+#if defined(_WIN32) || ((defined(ARDUINO) || LHAL_FRAMEWORK_HAS_PICOSDK) && !defined(ESP_PLATFORM))
         return bus::IBus::capabilities();
 #else
         return _delegate != nullptr ? _delegate->capabilities() : Bus_streaming::capabilities();

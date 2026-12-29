@@ -1,0 +1,77 @@
+name: PicoSdkBuild
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'src/**'
+      - 'impl/**'
+      - 'examples/v2/Test/build_test/**'
+      - 'test/pico_sdk_build/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/PicoSdkBuild.yml'
+  pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PICO_SDK_VERSION: 2.3.1
+  ARM_TOOLCHAIN_VERSION: 14.2.rel1
+
+jobs:
+  pico-sdk-build:
+    name: pico-sdk 2.3.1 (${{ matrix.board }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        board:
+          - pico
+          - pico2
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build
+
+      - name: Cache Arm GNU Toolchain ${{ env.ARM_TOOLCHAIN_VERSION }}
+        id: cache-toolchain
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/arm-gnu-toolchain
+          key: ${{ runner.os }}-arm-gnu-toolchain-${{ env.ARM_TOOLCHAIN_VERSION }}
+
+      - name: Download Arm GNU Toolchain ${{ env.ARM_TOOLCHAIN_VERSION }}
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/arm-gnu-toolchain"
+          curl -fsSL "https://developer.arm.com/-/media/Files/downloads/gnu/${ARM_TOOLCHAIN_VERSION}/binrel/arm-gnu-toolchain-${ARM_TOOLCHAIN_VERSION}-x86_64-arm-none-eabi.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${RUNNER_TEMP}/arm-gnu-toolchain"
+
+      - name: Fetch Pico SDK ${{ env.PICO_SDK_VERSION }}
+        run: |
+          git clone --depth 1 --branch "${PICO_SDK_VERSION}" https://github.com/raspberrypi/pico-sdk.git "${RUNNER_TEMP}/pico-sdk"
+
+      - name: Configure and build BuildTest (${{ matrix.board }})
+        env:
+          PICO_SDK_PATH: ${{ runner.temp }}/pico-sdk
+        run: |
+          export PATH="${RUNNER_TEMP}/arm-gnu-toolchain/bin:${PATH}"
+          arm-none-eabi-g++ --version
+          cmake -S test/pico_sdk_build -B "${RUNNER_TEMP}/build-${{ matrix.board }}" -G Ninja \
+            -DPICO_BOARD=${{ matrix.board }} \
+            -DPICO_NO_PICOTOOL=1
+          cmake --build "${RUNNER_TEMP}/build-${{ matrix.board }}"

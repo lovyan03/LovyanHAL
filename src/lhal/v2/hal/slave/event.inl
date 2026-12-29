@@ -102,14 +102,14 @@ inline result_t<void> SlaveEventEndpoint::dispatchEvents()
     if (!active_.load(std::memory_order_acquire)) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
     }
-    if (dispatching_.test_and_set(std::memory_order_acquire)) {
+    if (dispatching_.exchange(true, std::memory_order_acquire)) {
         return lhal::v2::make_unexpected(error::error_t::BUSY);
     }
     struct DispatchGuard {
-        std::atomic_flag& flag;
+        std::atomic<bool>& flag;
         ~DispatchGuard()
         {
-            flag.clear(std::memory_order_release);
+            flag.store(false, std::memory_order_release);
         }
     } guard{dispatching_};
 

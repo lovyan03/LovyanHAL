@@ -228,14 +228,8 @@ void FixedBlockPool<BlockSize, BlockCount>::lockPool() const
 {
 #if LHAL_POOL_FREERTOS_CRITICAL_
     portENTER_CRITICAL_SAFE(&_mux);
-#elif defined(PICO_RP2040)
-    noInterrupts();
-    while (_lock) {
-        interrupts();
-        noInterrupts();
-    }
-    _lock = true;
-    interrupts();
+#elif LHAL_POOL_PICO_SPINLOCK_
+    _saved_irq = ::spin_lock_blocking(_spin_lock);
 #else
     while (_lock.test_and_set(std::memory_order_acquire)) {
     }
@@ -247,10 +241,8 @@ void FixedBlockPool<BlockSize, BlockCount>::unlockPool() const
 {
 #if LHAL_POOL_FREERTOS_CRITICAL_
     portEXIT_CRITICAL_SAFE(&_mux);
-#elif defined(PICO_RP2040)
-    noInterrupts();
-    _lock = false;
-    interrupts();
+#elif LHAL_POOL_PICO_SPINLOCK_
+    ::spin_unlock(_spin_lock, _saved_irq);
 #else
     _lock.clear(std::memory_order_release);
 #endif

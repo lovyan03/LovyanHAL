@@ -13,7 +13,7 @@
 #include "lhal/v2/variants/frameworks/espidf/hal/uart/usb_jtag.hpp"
 
 #include <driver/uart.h>
-#elif !defined(_WIN32) && !defined(ARDUINO)
+#elif !defined(_WIN32) && !defined(ARDUINO) && !LHAL_FRAMEWORK_HAS_PICOSDK
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
@@ -24,7 +24,7 @@ namespace lhal::v2::uart {
 
 result_t<void> Bus_console::init(FILE* in, FILE* out)
 {
-#if defined(_WIN32) || (defined(ARDUINO) && !defined(ESP_PLATFORM))
+#if defined(_WIN32) || ((defined(ARDUINO) || LHAL_FRAMEWORK_HAS_PICOSDK) && !defined(ESP_PLATFORM))
     (void)in;
     (void)out;
     return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
@@ -238,7 +238,7 @@ result_t<size_t> Bus_console::rawWrite(const uint8_t* data, size_t len, uint32_t
         default:
             return static_cast<size_t>(0);
     }
-#elif !defined(_WIN32) && !defined(ARDUINO)
+#elif !defined(_WIN32) && !defined(ARDUINO) && !LHAL_FRAMEWORK_HAS_PICOSDK
     // Borrowed stdio has no deadline API; changing shared FILE/fd state needs a separate ownership contract.
     (void)timeout_ms;
     if (len == 0) {
@@ -289,7 +289,7 @@ result_t<size_t> Bus_console::rawRead(uint8_t* buf, size_t len, uint32_t timeout
         default:
             return static_cast<size_t>(0);
     }
-#elif !defined(_WIN32) && !defined(ARDUINO)
+#elif !defined(_WIN32) && !defined(ARDUINO) && !LHAL_FRAMEWORK_HAS_PICOSDK
     fd_set fds;
     FD_ZERO(&fds);
     FD_SET(_fd_in, &fds);
@@ -340,7 +340,7 @@ result_t<size_t> Bus_console::rawReadableBytes()
         default:
             return static_cast<size_t>(0);
     }
-#elif !defined(_WIN32) && !defined(ARDUINO)
+#elif !defined(_WIN32) && !defined(ARDUINO) && !LHAL_FRAMEWORK_HAS_PICOSDK
     int avail = 0;
     if (::ioctl(_fd_in, FIONREAD, &avail) != 0 || avail < 0) {
         return static_cast<size_t>(0);

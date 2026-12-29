@@ -19,6 +19,19 @@
 #define LHAL_POOL_FREERTOS_CRITICAL_ 0
 #endif
 
+// The layout must not depend on what was included before this header, so the
+// detection is read here. Only on these chips: host tests of the ESP-IDF
+// backends define ESP_PLATFORM after including this header.
+#if defined(PICO_RP2040) || defined(PICO_RP2350)
+#include "../../variants/frameworks/_checker.hpp"
+#endif
+#if defined(LHAL_FRAMEWORK_HAS_PICOSDK) && LHAL_FRAMEWORK_HAS_PICOSDK && __has_include(<hardware/sync.h>)
+#include <hardware/sync.h>
+#define LHAL_POOL_PICO_SPINLOCK_ 1
+#else
+#define LHAL_POOL_PICO_SPINLOCK_ 0
+#endif
+
 namespace lhal::v2::memory::detail {
 
 inline constexpr size_t kTempAlignment = 64;
@@ -159,18 +172,15 @@ private:
      */
 #if LHAL_POOL_FREERTOS_CRITICAL_
     mutable ::portMUX_TYPE _mux = portMUX_INITIALIZER_UNLOCKED;
-#elif defined(PICO_RP2040)
-    // RP2040's Cortex-M0+ (ARMv6-M) has no hardware atomic
-    // read-modify-write instruction, and arduino-pico ships no libatomic,
-    // so std::atomic_flag is unlinkable there (undefined reference to
-    // __atomic_test_and_set). lockPool()/unlockPool() fall back to an
-    // interrupt-disable critical section instead — same task-context-only,
-    // no-ISR contract as above, but note this guards only the CURRENT core:
-    // RP2040's second core is not covered (no hardware spinlock used), so a
-    // pool must not be shared across cores on that target. RP2350
-    // (Cortex-M33) and SAMD51 (Cortex-M4F, ARMv7E-M) have atomic RMW
-    // instructions and stay on the std::atomic_flag path below.
-    mutable bool _lock = false;
+#elif LHAL_POOL_PICO_SPINLOCK_
+    // RP2040 / RP2350: a striped Pico SDK spin lock, held with interrupts off,
+    // guards the pool across both cores without claiming a lock of its own. A
+    // plain atomic_flag would not do: RP2040 cannot link it (no
+    // __atomic_test_and_set), and under FreeRTOS a task holding it could be
+    // preempted by one that spins on it. Same task-context-only, non-nested
+    // contract as the FreeRTOS critical section path above.
+    mutable ::spin_lock_t* _spin_lock = ::spin_lock_instance(::next_striped_spin_lock_num());
+    mutable uint32_t _saved_irq       = 0;
 #else
     mutable std::atomic_flag _lock = ATOMIC_FLAG_INIT;
 #endif
