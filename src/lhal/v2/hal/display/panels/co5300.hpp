@@ -124,7 +124,8 @@ struct Co5300Config {
 /// Y coordinates (`RASET 0x2B`) accept 1-pixel granularity.
 class Co5300QspiDisplay {
 public:
-    constexpr Co5300QspiDisplay() noexcept = default;
+    // No explicit noexcept: GCC 8 deletes the constructor when a member's differs.
+    constexpr Co5300QspiDisplay() = default;
     ~Co5300QspiDisplay() noexcept
     {
         end();
