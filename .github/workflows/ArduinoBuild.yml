@@ -101,7 +101,7 @@ jobs:
           path: |
             ~/.platformio
             ~/.cache/pip
-          key: ${{ runner.os }}-lhal-pio-core2-py3.14-6.12.0
+          key: ${{ runner.os }}-lhal-pio-core2-py3.14-6.12.0-esp32-esp32s3
           restore-keys: |
             ${{ runner.os }}-lhal-pio-core2-py3.14-
 
@@ -113,13 +113,18 @@ jobs:
           proj="$(mktemp -d "${RUNNER_TEMP}/lhal-pio-core2.XXXXXX")"
           mkdir -p "$proj/src"
           cat > "$proj/platformio.ini" <<EOF
-          [env:esp32_core2]
+          [env]
           platform = espressif32@6.12.0
-          board = esp32dev
           framework = arduino
           build_unflags = -std=gnu++11
           build_flags = -std=gnu++17 -Wall -Wextra
           lib_deps = symlink://${GITHUB_WORKSPACE}
+
+          [env:esp32_core2]
+          board = esp32dev
+
+          [env:esp32s3_core2]
+          board = esp32-s3-devkitc-1
           EOF
           ln -s "${GITHUB_WORKSPACE}/examples/v2/Test/build_test/BuildTest.cpp" "$proj/src/BuildTest.cpp"
           pio run -d "$proj"

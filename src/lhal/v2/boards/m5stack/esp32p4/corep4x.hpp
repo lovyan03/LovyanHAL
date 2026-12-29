@@ -343,12 +343,9 @@ private:
             std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_new_panel_dpi failed");
             return false;
         }
-        if (esp_lcd_panel_init(dpi_panel_) != ESP_OK) {
-            std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_panel_init failed");
-            return false;
-        }
 
-        // ST7102 panel initialization sequence
+        // ST7102 panel initialization sequence. Send it before the video starts: with the video
+        // running, every command waits for the next frame.
         static constexpr uint8_t list0[] = {
             4,    0x99, 0x71, 0x02, 0xA2, 4,    0x99, 0x71, 0x02, 0xA3, 4,    0x99, 0x71, 0x02, 0xA4, 2,    0x78, 0x21,
             2,    0x79, 0xCF, 8,    0xB0, 0x22, 0x43, 0x1E, 0x43, 0x2F, 0x57, 0x57, 3,    0xB7, 0x7D, 0x7D, 3,    0xBF,
@@ -382,6 +379,10 @@ private:
         if (!sendSt7102InitList(list2)) return false;
         vTaskDelay(pdMS_TO_TICKS(20));
         if (!sendSt7102InitList(list3)) return false;
+        if (esp_lcd_panel_init(dpi_panel_) != ESP_OK) {
+            std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_panel_init failed");
+            return false;
+        }
 
         if (esp_lcd_dpi_panel_get_frame_buffer(dpi_panel_, 1, &framebuffer_) != ESP_OK || framebuffer_ == nullptr) {
             std::snprintf(last_error_, sizeof(last_error_), "get_frame_buffer(1) failed");

@@ -18,6 +18,7 @@
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
 #include <lhal/v2/hal/input/touch_cst816s.hpp>
 #include <lhal/v2/hal/runtime/runtime.hpp>
+#include <lhal/v2/variants/frameworks/picosdk/hal/display/pwm_backlight.hpp>
 
 #include <hardware/gpio.h>
 
@@ -34,11 +35,12 @@ namespace lhal::v2::boards::waveshare {
 /// when setting another transform.
 class Rp2350TouchLcd2 final : public BoardDevices {
 public:
-    static constexpr uint16_t kScreenW       = 240u;
-    static constexpr uint16_t kScreenH       = 320u;
-    static constexpr uint32_t kDisplayFreqHz = 62500000u;
-    static constexpr uint32_t kTouchFreqHz   = 400000u;
-    static constexpr uint8_t kAddrTouch      = 0x15u;
+    static constexpr uint16_t kScreenW         = 240u;
+    static constexpr uint16_t kScreenH         = 320u;
+    static constexpr uint32_t kDisplayFreqHz   = 62500000u;
+    static constexpr uint32_t kBacklightFreqHz = 20000u;
+    static constexpr uint32_t kTouchFreqHz     = 400000u;
+    static constexpr uint8_t kAddrTouch        = 0x15u;
 
     static constexpr types::gpio_number_t kPinSclk     = 18;
     static constexpr types::gpio_number_t kPinMosi     = 19;
@@ -73,7 +75,7 @@ public:
             hal_ = nullptr;
             return status;
         }
-        const auto bl_st = backlight_dev_.begin(hal.Gpio, kPinBl, true, 0u);
+        const auto bl_st = backlight_dev_.begin(hal.Gpio, kPinBl, kBacklightFreqHz, true, 0u);
         if (bl_st != LHAL_IF_V2_OK) {
             end();
             std::snprintf(last_error_, sizeof(last_error_), "backlight.begin err=%d", static_cast<int>(bl_st));
@@ -141,7 +143,7 @@ private:
     bool i2c_owned_       = false;
     spi::BusHandle spi_bus_{};
     i2c::BusHandle i2c_bus_{};
-    display::GpioBacklight backlight_dev_{};
+    variants::frameworks::picosdk::display::PwmBacklight backlight_dev_{};
     display::PortableSpiDisplay display_device_{};
     input::Cst816sTouch touch_{};
 

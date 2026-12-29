@@ -177,6 +177,7 @@ private:
     bool linesIdle() const;
     result_t<void> waitLinesIdle();
     result_t<void> confirmBusIdle();
+    result_t<void> settleAfterReset();
 
     ::i2c_master_bus_handle_t _bus_handle = nullptr;
     ::i2c_master_dev_handle_t _dev_handle = nullptr;

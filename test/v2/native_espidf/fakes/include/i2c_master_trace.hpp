@@ -13,10 +13,11 @@ namespace lhal_hostharness {
 struct I2cMasterTrace {
     std::vector<std::string> calls;
     std::vector<int64_t> waits;
+    std::vector<uint16_t> probe_addresses;
     std::vector<uint32_t> stall_settings;
-    uint32_t stall_register = 0;
-    uint32_t source_hz      = 40000000;
-    uint32_t apb_hz         = 80000000;
+    uint32_t stall_register       = 0;
+    uint32_t source_hz            = 40000000;
+    uint32_t apb_hz               = 80000000;
     esp_err_t wire_error          = ESP_OK;
     esp_err_t reset_error         = ESP_OK;
     esp_err_t new_bus_error       = ESP_OK;

@@ -41,6 +41,17 @@ if(PICO_BOARD STREQUAL "pico2")
         lovyan_hal
         pico_stdlib
     )
+
+    add_executable(lovyanhal_dual_core_strips_rp2350_touch_lcd_2
+        "${LOVYANHAL_ROOT}/examples/v2/PicoSdk/DualCoreStrips/main.cpp"
+    )
+    target_compile_definitions(lovyanhal_dual_core_strips_rp2350_touch_lcd_2 PRIVATE LHAL_BOARD_RP2350_TOUCH_LCD_2=1)
+    target_compile_options(lovyanhal_dual_core_strips_rp2350_touch_lcd_2 PRIVATE -Wall -Wextra)
+    target_link_libraries(lovyanhal_dual_core_strips_rp2350_touch_lcd_2 PRIVATE
+        lovyan_hal
+        pico_stdlib
+        pico_multicore
+    )
 elseif(PICO_BOARD STREQUAL "pimoroni_picosystem")
     add_executable(lovyanhal_board_demo_picosystem
         "${LOVYANHAL_ROOT}/examples/v2/PicoSdk/BoardDemo/main.cpp"
@@ -50,5 +61,16 @@ elseif(PICO_BOARD STREQUAL "pimoroni_picosystem")
     target_link_libraries(lovyanhal_board_demo_picosystem PRIVATE
         lovyan_hal
         pico_stdlib
+    )
+
+    add_executable(lovyanhal_dual_core_strips_picosystem
+        "${LOVYANHAL_ROOT}/examples/v2/PicoSdk/DualCoreStrips/main.cpp"
+    )
+    target_compile_definitions(lovyanhal_dual_core_strips_picosystem PRIVATE LHAL_BOARD_PICOSYSTEM=1)
+    target_compile_options(lovyanhal_dual_core_strips_picosystem PRIVATE -Wall -Wextra)
+    target_link_libraries(lovyanhal_dual_core_strips_picosystem PRIVATE
+        lovyan_hal
+        pico_stdlib
+        pico_multicore
     )
 endif()

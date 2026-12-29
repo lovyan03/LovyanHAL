@@ -90,6 +90,7 @@ elseif(TARGET pico_stdlib)
         hardware_clocks
         hardware_dma
         hardware_gpio
+        hardware_pwm
         hardware_spi
         hardware_sync
     )

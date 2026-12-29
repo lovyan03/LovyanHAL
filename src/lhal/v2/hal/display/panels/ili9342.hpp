@@ -13,6 +13,7 @@
 #include "../../error.hpp"
 #include "../../spi/spi.hpp"
 #include "../../types.hpp"
+#include "setup_table.hpp"
 
 #include <cstdint>
 
@@ -33,9 +34,12 @@ inline constexpr uint32_t kDefaultProbeFreqHz = 4000000u;
 /// by `0xFF`. Standard DCS commands (SWRESET, SLPIN, SLPOUT, INVOFF, INVON,
 /// DISPOFF, DISPON, MADCTL, COLMOD) are intentionally omitted so callers
 /// control reset, sleep, configuration, and display enable explicitly.
+/// MADCTL_EOR (0xD5) inverts the MADCTL bits. It is not written: it read 0x00
+/// after a hardware reset on the panels measured. SWRESET did not restore a
+/// changed value there, so use the hardware reset.
 inline constexpr uint8_t kIli9342ESetupCmds[] = {
-    1u,    0xDDu, 0x01u,                                            // Enable extended commands
-    1u,    0xD5u, 0x00u, 1u,    0xB1u, 0x22u, 1u,    0xC8u, 0x38u,  // Power control 3 (VCOM)
+    1u,    0xDDu, 0x01u,                       // Enable extended commands
+    1u,    0xB1u, 0x22u, 1u,    0xC8u, 0x38u,  // Power control 3 (VCOM)
     1u,    0xCBu, 0x1Cu, 1u,    0xC9u, 0x1Au, 1u,    0xCAu, 0x1Au, 4u,    0xB7u, 0x5Au, 0x41u, 0x11u, 0x19u, 15u,
     0xE4u, 0x04u, 0x08u, 0x11u, 0x06u, 0x12u, 0x07u, 0x3Au, 0x76u, 0x47u, 0x07u, 0x0Fu, 0x0Au, 0x11u, 0x19u,
     0x05u,  // Positive gamma
@@ -44,6 +48,9 @@ inline constexpr uint8_t kIli9342ESetupCmds[] = {
     0u,    0x38u,  // IDMOFF
     0xFFu,
 };
+
+// 0xB6: scan direction, 0xD5: MADCTL_EOR.
+static_assert(leavesPanelConfigAlone(kIli9342ESetupCmds, 0xB6, 0xD5));
 
 /// Probe whether the attached panel responds to the ILI9342E extended-command
 /// read-back key (DDh=01h, CBh=1Ch) over shared-MOSI half-duplex SPI.

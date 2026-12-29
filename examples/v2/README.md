@@ -1,10 +1,11 @@
 # examples/v2 — LovyanHAL v2 examples
 
-Examples are organized into five directories by scope:
+Examples are organized into six directories by scope:
 
 - **[`HowToUse/`](HowToUse/)** — minimal starter sketches (Arduino IDE / ESP-IDF compatible `.ino`), one basic flow per peripheral.
 - **[`Advanced/`](Advanced/)** — multi-pattern and advanced API sketches (`ScopedAccess`, backend selection, bus registry, framed SPI, UART echo, dynamic `BytecodeEncoder` scripts).
-- **[`PicoSdk/`](PicoSdk/)** — standalone Raspberry Pi Pico SDK (CMake) demos (`BoardDemo` for Waveshare RP2350-Touch-LCD-2 and Pimoroni PicoSystem).
+- **[`PicoSdk/`](PicoSdk/)** — standalone Raspberry Pi Pico SDK (CMake) demos (`BoardDemo` and `DualCoreStrips` for Waveshare RP2350-Touch-LCD-2 and Pimoroni PicoSystem).
+- **[`Web/`](Web/)** — browser WebAssembly (Emscripten) display + touch demo using `DisplayHandle`, `StripSession`, `FramebufferDisplay`, and `TouchHandle` (`make`, `make check`, `make serve`).
 - **[`Remote/`](Remote/)** — PC host clients (`RemoteClient`, `RemoteI2S`), device-side firmware (`RemoteServer`, `RemoteServerTCP`), and protocol test harness (`RemoteTest`).
 - **[`Test/`](Test/)** — CI build-verification fixture (not a runnable user example).
 
