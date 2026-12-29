@@ -522,6 +522,11 @@ result_t<void> Bus_espidf::removeDevice(void)
 //     races transaction teardown. Rebuilding the bus is the only
 //     application-level way to reset that state, so rebuild owned buses.
 //  3. Idle/settle phases use independent finite recovery limits.
+//  4. The clear pulses of i2c_master_bus_reset() may leave a target in the
+//     middle of a byte. A GT911 then ignores the next address, whatever the
+//     delay, and since ESP-IDF 5.x cannot tell a NACK from a bus error, that
+//     failure would start another recovery: the target never came back. One
+//     empty START / address / STOP to a reserved address resynchronizes it.
 // A known reset/rebuild/idle failure is returned to the caller as Stuck.
 result_t<void> Bus_espidf::recoverBusAfterWireFault(error::error_t mapped)
 {
@@ -558,11 +563,33 @@ result_t<void> Bus_espidf::recoverBusAfterWireFault(error::error_t mapped)
             return lhal::v2::make_unexpected(rebuilt.error());
         }
     }
-    auto idle = confirmBusIdle();
-    if (!idle.has_value()) {
-        LHAL_LOGE("i2c", "i2c recovery idle check failed: %s", error::toString(idle.error()));
+    auto settled = settleAfterReset();
+    if (!settled.has_value()) {
+        LHAL_LOGE("i2c", "i2c recovery settle failed: %s", error::toString(settled.error()));
     }
-    return idle;
+    return settled;
+}
+
+// Step 4 above, for every path that ends a reset or a rebuild.
+result_t<void> Bus_espidf::settleAfterReset()
+{
+    auto idle = confirmBusIdle();
+    if (!idle.has_value()) return idle;
+    // Only on a bus that was just rebuilt. A borrowed one keeps the driver's contains_read flag
+    // of an unfinished read, and the interrupt of the probe would then store through a null
+    // pointer (ESP-IDF 5.5 and 6.1).
+    if (!_owns_bus) return {};
+
+    constexpr uint16_t kReservedAddress = 0x7F;
+    constexpr uint32_t kResyncTimeoutMs = 10;
+    const auto timeout                  = impl_espidf_gen5::transactionTimeoutMs(kResyncTimeoutMs);
+    if (!timeout.has_value()) return lhal::v2::make_unexpected(timeout.error());
+    const auto mapped = impl_espidf_gen5::mapEspErr(::i2c_master_probe(_bus_handle, kReservedAddress, *timeout));
+    // With or without an ACK the probe ended with STOP.
+    if (!error::isError(mapped) || mapped == error::error_t::I2C_NO_ACK) return {};
+    // Otherwise the controller may still be in the middle of it, even with both lines high, and
+    // the driver has already dropped its timeout state. Let the next access recover again.
+    return lhal::v2::make_unexpected(mapped);
 }
 
 bool Bus_espidf::linesIdle() const
@@ -665,7 +692,7 @@ result_t<void> Bus_espidf::recoverAccessBackend(const bus::OperationRuntime&)
     const auto config = _config;
     auto rebuilt      = initBackend(config, _rebuild_port, true);
     if (!rebuilt.has_value()) return rebuilt;
-    return confirmBusIdle();
+    return settleAfterReset();
 }
 
 result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,

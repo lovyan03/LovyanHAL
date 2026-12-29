@@ -78,8 +78,9 @@ inline esp_err_t i2c_master_bus_reset(i2c_master_bus_handle_t)
     lhal_hostharness::i2cMaster.calls.emplace_back("reset");
     return lhal_hostharness::i2cMaster.reset_error;
 }
-inline esp_err_t i2c_master_probe(i2c_master_bus_handle_t, uint16_t, int ms)
+inline esp_err_t i2c_master_probe(i2c_master_bus_handle_t, uint16_t address, int ms)
 {
+    lhal_hostharness::i2cMaster.probe_addresses.push_back(address);
     return lhal_hostharness::completeI2c("probe", ms);
 }
 inline esp_err_t i2c_master_transmit(i2c_master_dev_handle_t, const uint8_t*, size_t, int ms)
