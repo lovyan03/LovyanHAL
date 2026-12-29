@@ -9,9 +9,8 @@ BUILD_DIR ?= build
 
 LHAL_ROOT := ../../..
 SRCS := main.cpp $(wildcard $(LHAL_ROOT)/src/lovyan_hal/v2/*.cpp)
-HDRS := demo.hpp \
-        $(wildcard $(LHAL_ROOT)/src/lhal/v2/hal/display/*.hpp) \
-        $(LHAL_ROOT)/src/lhal/v2/hal/input/touch.hpp
+# Every library header: a stale build would let "make check" pass.
+HDRS := demo.hpp $(shell find $(LHAL_ROOT)/src $(LHAL_ROOT)/impl -name '*.h' -o -name '*.hpp' -o -name '*.inl')
 
 CXXFLAGS := -O2 -std=c++17 -Wall -Wextra \
             -DSCREEN_W=$(SCREEN_W) -DSCREEN_H=$(SCREEN_H) \
@@ -38,7 +37,7 @@ check: $(BUILD_DIR)/app.wasm
 	$(NODE) check.js $(BUILD_DIR)/app.wasm
 
 serve: all
-	$(PYTHON) -m http.server -d $(BUILD_DIR) $(PORT)
+	$(PYTHON) -m http.server --bind 127.0.0.1 -d $(BUILD_DIR) $(PORT)
 
 clean:
 	rm -rf $(BUILD_DIR)

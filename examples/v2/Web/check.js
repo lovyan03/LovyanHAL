@@ -25,6 +25,7 @@ async function main() {
   assert.equal(ex.app_init(), 0, 'app_init');
 
   const w = ex.app_width(), h = ex.app_height(), fbPtr = ex.app_fb();
+  assert.ok(w >= 160 && h >= 200, 'this check needs a screen of at least 160x200');
   const boxY = Math.trunc((h - BOX_SIZE) / 2);
 
   // Coordinate conversion under non-integer scaling (1.5x) + offset + clamping.
@@ -51,6 +52,17 @@ async function main() {
   assert.equal(pxAt(ex, fbPtr, w, mapped.x + 20, mapped.y), COLOR_BG, 'outside touch circle');
   assert.equal(ex.app_frame(), 0, 'frame after release');
   assert.equal(pxAt(ex, fbPtr, w, mapped.x, mapped.y), COLOR_BG, 'touch circle cleared');
+
+  // A held contact stays without new events, and follows a move.
+  ex.app_pointer_down(mapped.x, mapped.y);
+  for (let f = 0; f < 3; f++) assert.equal(ex.app_frame(), 0, 'held frame ' + f);
+  assert.equal(pxAt(ex, fbPtr, w, mapped.x, mapped.y), COLOR_TOUCH, 'held touch');
+  ex.app_pointer_move(mapped.x + 40, mapped.y);
+  assert.equal(ex.app_frame(), 0, 'frame after move');
+  assert.equal(pxAt(ex, fbPtr, w, mapped.x + 40, mapped.y), COLOR_TOUCH, 'moved touch');
+  assert.equal(pxAt(ex, fbPtr, w, mapped.x, mapped.y), COLOR_BG, 'touch left the old point');
+  ex.app_pointer_up();
+  assert.equal(ex.app_frame(), 0, 'frame after up');
 
   // RGB565 (BE) -> RGBA conversion against actual framebuffer bytes.
   const rgba = new Uint8Array(w * h * 4);

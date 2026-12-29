@@ -82,6 +82,7 @@ async function start() {
   };
   canvas.addEventListener('pointerup', release);
   canvas.addEventListener('pointercancel', release);
+  canvas.addEventListener('lostpointercapture', release);
 
   status.textContent = w + 'x' + h + ' RGB565 (BE) — click or touch the canvas';
   const tick = () => {

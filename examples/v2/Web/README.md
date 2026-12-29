@@ -11,11 +11,11 @@ Runs a LovyanHAL v2 display + touch scene in a web browser (WebAssembly) without
 
 ## Build, check, and serve
 
-Requires Emscripten (`emcc`) and Node.js (`node`):
+Requires Emscripten (`emcc`) and Node.js (`node`); `make serve` also needs Python 3:
 
 ```bash
 make                  # builds build/app.wasm (default 320x240) and copies page assets
-make check            # runs headless pixel + touch + coordinate checks in Node.js
+make check            # runs headless pixel + touch + coordinate checks in Node.js (screen >= 160x200)
 make serve            # serves build/ at http://localhost:8000/ (override with PORT=...)
 ```
 
