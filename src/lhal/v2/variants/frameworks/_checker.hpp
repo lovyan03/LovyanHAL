@@ -80,15 +80,37 @@
 // uses Espressif extensions (xTaskCreatePinnedToCore). When a portable
 // FreeRTOS backend is added, widen this to also match <FreeRTOS.h>.
 // The header alone does not identify ESP-IDF: arduino-pico ships one at the
-// same path that is an #error unless the sketch opts in to FreeRTOS.
-#if (!defined(ARDUINO) || defined(ESP_PLATFORM)) && __has_include(<freertos/FreeRTOS.h>)
+// same path that is an #error unless the sketch opts in to FreeRTOS
+// (__FREERTOS). When it does, only the Mutex, Event and task identity are
+// used; see frameworks/freertos/_offer.hpp.
+#if (!defined(ARDUINO) || defined(ESP_PLATFORM) || (defined(ARDUINO_ARCH_RP2040) && defined(__FREERTOS))) && \
+    __has_include(<freertos/FreeRTOS.h>)
 #define LHAL_FRAMEWORK_HAS_FREERTOS 1
 #else
 #define LHAL_FRAMEWORK_HAS_FREERTOS 0
 #endif
 
+// Raspberry Pi Pico SDK detection: active on RP2040 / RP2350 device builds
+// (both standalone Pico SDK and earlephilhower's arduino-pico core, including
+// 4.6.0 where PICO_ON_DEVICE is not defined on RP2040). Pico SDK host builds
+// (PICO_ON_DEVICE == 0), ESP-IDF, and ArduinoCore-mbed are excluded.
+#if (defined(PICO_RP2040) || defined(PICO_RP2350)) && (!defined(PICO_ON_DEVICE) || PICO_ON_DEVICE) && \
+    !defined(ESP_PLATFORM) && !defined(ARDUINO_ARCH_MBED)
+#if !__has_include(<pico/mutex.h>) || !__has_include(<pico/sem.h>)
+#error "LHAL on RP2040 / RP2350 requires Pico SDK pico_sync (<pico/mutex.h> and <pico/sem.h>)"
+#endif
+// Without this, neither variant would offer a Mutex and the single-task fake
+// would be used under a preemptive scheduler.
+#if defined(__FREERTOS) && !LHAL_FRAMEWORK_HAS_FREERTOS
+#error "LHAL with FreeRTOS on RP2040 / RP2350 requires an arduino-pico core that provides <freertos/FreeRTOS.h>"
+#endif
+#define LHAL_FRAMEWORK_HAS_PICOSDK 1
+#else
+#define LHAL_FRAMEWORK_HAS_PICOSDK 0
+#endif
+
 // POSIX host framework variant: active on a plain POSIX host (no Arduino /
-// ESP-IDF SDK in the build). Offers UART (termios serial) and runtime
+// ESP-IDF / Pico SDK in the build). Offers UART (termios serial) and runtime
 // (CLOCK_MONOTONIC time + std::timed_mutex). UART is opt-out, not opt-in:
 // the host serial port is what a real application wants, so posix is the
 // default UART provider there; set LHAL_CONFIG_POSIX_UART=0 to leave UART
@@ -99,7 +121,7 @@
 #ifndef LHAL_CONFIG_POSIX_UART
 #define LHAL_CONFIG_POSIX_UART 1
 #endif
-#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && __has_include(<termios.h>)
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !LHAL_FRAMEWORK_HAS_PICOSDK && __has_include(<termios.h>)
 #define LHAL_FRAMEWORK_HAS_POSIX 1
 #else
 #define LHAL_FRAMEWORK_HAS_POSIX 0
@@ -108,10 +130,8 @@
 // BSD socket API: available on POSIX hosts (macOS / Linux) and on
 // ESP-IDF targets (lwIP exposes <sys/socket.h> through the VFS).
 // The bsd framework variant backs the TCP transport for the remote bus.
-// SPRESENSE's NuttX SDK exposes BSD-shaped headers, but the current transport
-// is verified only against POSIX libc and ESP-IDF/lwIP. Do not silently turn a
-// compile-only Arduino fence into a claim that the NuttX socket semantics work.
-#if defined(ARDUINO_ARCH_SPRESENSE)
+// SPRESENSE's NuttX SDK and Pico SDK/lwIP are excluded until verified.
+#if defined(ARDUINO_ARCH_SPRESENSE) || LHAL_FRAMEWORK_HAS_PICOSDK
 #define LHAL_FRAMEWORK_HAS_BSD_SOCKET 0
 #elif __has_include(<sys/socket.h>) && __has_include(<netinet/tcp.h>) && __has_include(<netdb.h>)
 #define LHAL_FRAMEWORK_HAS_BSD_SOCKET 1

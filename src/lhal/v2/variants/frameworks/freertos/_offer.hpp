@@ -20,6 +20,10 @@
 #define LHAL_VARIANT_CURRENT_ID_      LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS
 
 #define LHAL_VARIANT_CURRENT_HAS_HAL_RUNTIME_MUTEX_ 1
+#if !defined(ARDUINO) || defined(ESP_PLATFORM)
+// Task uses the ESP-IDF extension xTaskCreatePinnedToCore(), which other
+// FreeRTOS ports (arduino-pico) do not have.
 #define LHAL_VARIANT_CURRENT_HAS_HAL_RUNTIME_TASK_  1
+#endif
 #define LHAL_VARIANT_CURRENT_HAS_HAL_RUNTIME_EVENT_ 1
 // clang-format on

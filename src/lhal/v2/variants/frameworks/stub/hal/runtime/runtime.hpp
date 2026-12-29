@@ -19,7 +19,7 @@
 // <thread> exists as a header but declares no std::this_thread /
 // std::thread (same condition M5Utility's compatibility_feature.cpp
 // gates on). Only pull in <thread> where it actually works.
-#if !defined(ARDUINO) || defined(ESP_PLATFORM)
+#if (!defined(ARDUINO) || defined(ESP_PLATFORM)) && !LHAL_FRAMEWORK_HAS_PICOSDK
 #define LHAL_STUB_RUNTIME_HAS_STD_THREAD_ 1
 #include <new>
 #include <system_error>
@@ -65,7 +65,7 @@ inline void yield(void)
 {
 #if LHAL_STUB_RUNTIME_HAS_STD_THREAD_
     std::this_thread::yield();
-#else
+#elif defined(ARDUINO)
     ::yield();  // Arduino API: cooperative yield to background tasks
 #endif
 }

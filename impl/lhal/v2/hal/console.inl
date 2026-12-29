@@ -6,6 +6,7 @@
 #include "lhal/v2/hal/uart/uart.hpp"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 
 #if LHAL_FRAMEWORK_HAS_ARDUINO
@@ -19,7 +20,7 @@ result_t<void> beginDefault()
 
 bool writeDefault(const uint8_t* bytes, size_t size, void*)
 {
-#if LHAL_FRAMEWORK_HAS_ESPIDF || LHAL_FRAMEWORK_HAS_POSIX
+#if LHAL_FRAMEWORK_HAS_ESPIDF || LHAL_FRAMEWORK_HAS_POSIX || LHAL_FRAMEWORK_HAS_PICOSDK
     const auto written = std::fwrite(bytes, 1, size, stdout);
     return std::fflush(stdout) == 0 && written == size;
 #else

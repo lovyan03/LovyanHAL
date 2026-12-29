@@ -78,23 +78,22 @@ namespace v2 {
   calling task/thread. The only defined operation is same-value
   comparison (never dereference it); it never returns null in a running
   task context. A null value outside a running task is unknown, not an
-  identity: ownership comparisons must skip it. It follows the RUNTIME_TASK winner so the id matches the
-  task runtime::Task creates (FreeRTOS handle / posix thread_local
-  address). The stub returns a single fixed id, consistent with its
-  single-task fake — code that needs to distinguish tasks (e.g. the
-  ServiceRunner self-call check) is a no-op there, which is correct
-  because the stub never runs a second task.
+  identity: ownership comparisons must skip it. It follows the variant
+  that provides the matching Mutex owner identity (freertos/posix when
+  selected for RUNTIME_TASK, picosdk when selected for RUNTIME_MUTEX,
+  otherwise stub). The stub returns a single fixed id when threadless,
+  consistent with its single-task fake.
 
   EARLY SCAN: unlike the bus kinds, runtime is resolved HERE rather
   than at the end of the HAL entry header, because bus::IBus embeds
   runtime::Mutex by value and therefore needs the complete type. The
   passes below mirror the main scan's framework order (freertos ->
-  arduino -> espidf -> posix -> stub; software does not offer runtime) and ride
-  the same dispatch block in offer_all.inl with the non-runtime kinds
-  masked (_macro/offer_runtime_only.inl). Platform variants do not
-  currently offer runtime; when one does, add its pass FIRST here so
-  the documented platform-before-framework scan order keeps holding
-  for this kind too.
+  arduino -> espidf -> picosdk -> posix -> stub; software does not offer
+  runtime) and ride the same dispatch block in offer_all.inl with the
+  non-runtime kinds masked (_macro/offer_runtime_only.inl). Platform
+  variants do not currently offer runtime; when one does, add its pass
+  FIRST here so the documented platform-before-framework scan order
+  keeps holding for this kind too.
  */
 
 #include "../../variants/ids.hpp"
@@ -118,8 +117,11 @@ namespace v2 {
 // (which win RUNTIME = time functions).
 #if LHAL_FRAMEWORK_HAS_FREERTOS
 #include "../../variants/frameworks/freertos/hal/runtime/mutex.hpp"
-#include "../../variants/frameworks/freertos/hal/runtime/task.hpp"
 #include "../../variants/frameworks/freertos/hal/runtime/event.hpp"
+#include "../../variants/frameworks/freertos/hal/runtime/task_id.hpp"
+#if !defined(ARDUINO) || defined(ESP_PLATFORM)
+#include "../../variants/frameworks/freertos/hal/runtime/task.hpp"
+#endif
 #include "../../variants/frameworks/freertos/_offer.hpp"
 #include "../../_macro/offer_runtime_only.inl"
 #endif
@@ -133,6 +135,12 @@ namespace v2 {
 #if LHAL_FRAMEWORK_HAS_ESPIDF
 #include "../../variants/frameworks/espidf/hal/runtime/runtime.hpp"
 #include "../../variants/frameworks/espidf/_offer.hpp"
+#include "../../_macro/offer_runtime_only.inl"
+#endif
+
+#if LHAL_FRAMEWORK_HAS_PICOSDK
+#include "../../variants/frameworks/picosdk/hal/runtime/runtime.hpp"
+#include "../../variants/frameworks/picosdk/_offer.hpp"
 #include "../../_macro/offer_runtime_only.inl"
 #endif
 
@@ -180,16 +188,12 @@ namespace v2 {
 #error "runtime: no variant offered runtime::Event (the stub fallback must always offer it)"
 #endif
 
-// currentTaskId(): a free function that must follow the RUNTIME_TASK
-// winner (the same variant that provides runtime::Task), so the id it
-// returns matches the task runtime::Task creates. It is a single name
-// (not a namespace of functions), so it rides a using-declaration here
-// keyed on the RUNTIME_TASK marker rather than the RUNTIME `using
-// namespace` block (which is won by arduino/espidf for the time
-// functions, neither of which can name a FreeRTOS task). Only
-// freertos/posix/stub offer RUNTIME_TASK, so those three are the only
-// reachable cases; the #else guards against a future task backend
-// forgetting to provide currentTaskId.
+// currentTaskId(): a free function that follows the variant supplying
+// the matching Mutex owner identity (FreeRTOS task handle / POSIX
+// thread_local address / Pico SDK lock_get_caller_owner_id / stub).
+// It is a single name (not a namespace of functions), so it rides a
+// using-declaration here rather than the RUNTIME `using namespace`
+// block (which is won by arduino/espidf for time functions).
 namespace lhal {
 namespace v2 {
 namespace runtime {
@@ -197,6 +201,10 @@ namespace runtime {
 using ::lhal::v2::variants::frameworks::freertos::hal::runtime::currentTaskId;
 #elif LHAL_V2_SELECTED_VARIANT_RUNTIME_TASK == LHAL_V2_VARIANT_ID_FRAMEWORK_POSIX
 using ::lhal::v2::variants::frameworks::posix::hal::runtime::currentTaskId;
+#elif LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS
+using ::lhal::v2::variants::frameworks::freertos::hal::runtime::currentTaskId;
+#elif LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == LHAL_V2_VARIANT_ID_FRAMEWORK_PICOSDK
+using ::lhal::v2::variants::frameworks::picosdk::hal::runtime::currentTaskId;
 #elif LHAL_V2_SELECTED_VARIANT_RUNTIME_TASK == LHAL_V2_VARIANT_ID_FRAMEWORK_STUB
 using ::lhal::v2::variants::frameworks::stub::hal::runtime::currentTaskId;
 #else

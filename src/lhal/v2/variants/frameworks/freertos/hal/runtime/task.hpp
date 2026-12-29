@@ -15,6 +15,7 @@
 #include "../../../../../hal/error.hpp"
 #include "../../../../../hal/types.hpp"
 #include "event.hpp"
+#include "task_id.hpp"
 
 namespace lhal::v2::variants::frameworks::freertos::hal::runtime {
 
@@ -114,19 +115,6 @@ private:
     std::atomic<bool> _done{true};
     Event _done_event;
 };
-
-/*!
-  @brief Opaque identity of the calling task: its FreeRTOS handle.
-
-  Value is meaningful for same-value comparison only (never
-  dereferenced). ServiceRunner uses it to tell a self-call (add/remove
-  issued from inside a service running on the runner's own task) from a
-  foreign thread. Never null in a running task context.
- */
-inline void* currentTaskId(void)
-{
-    return static_cast<void*>(xTaskGetCurrentTaskHandle());
-}
 
 }  // namespace lhal::v2::variants::frameworks::freertos::hal::runtime
 

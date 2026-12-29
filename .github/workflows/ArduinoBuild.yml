@@ -134,6 +134,9 @@ jobs:
         fqbn: ['rp2040:rp2040:rpipico', 'rp2040:rp2040:rpipico2']
         # An older core without its own <freertos/FreeRTOS.h>, and a current one.
         rp2040_version: ['4.6.0', '6.5.0']
+        include:
+          - fqbn: 'rp2040:rp2040:rpipico:os=freertos'
+            rp2040_version: '6.5.0'
     steps:
       - uses: actions/checkout@v6
 

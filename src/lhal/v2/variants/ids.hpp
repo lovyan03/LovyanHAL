@@ -46,6 +46,7 @@
 #define LHAL_V2_VARIANT_ID_FRAMEWORK_STUB     5
 #define LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS 6
 #define LHAL_V2_VARIANT_ID_FRAMEWORK_REMOTE   7
+#define LHAL_V2_VARIANT_ID_FRAMEWORK_PICOSDK  8
 
 // --- platform variants: host OS (50-99); detection-only so far ---
 #define LHAL_V2_VARIANT_ID_PLATFORM_WINDOWS 50
@@ -83,6 +84,7 @@
     X(FRAMEWORK_STUB)               \
     X(FRAMEWORK_FREERTOS)           \
     X(FRAMEWORK_REMOTE)             \
+    X(FRAMEWORK_PICOSDK)            \
     X(PLATFORM_WINDOWS)             \
     X(PLATFORM_MACOS)               \
     X(PLATFORM_LINUX)               \

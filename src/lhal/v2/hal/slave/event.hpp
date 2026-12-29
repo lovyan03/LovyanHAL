@@ -83,7 +83,8 @@ private:
     std::atomic<size_t> tx_available_{0};
     std::atomic<uint32_t> generation_{0};
     std::atomic<bool> active_{false};
-    std::atomic_flag dispatching_ = ATOMIC_FLAG_INIT;
+    // Use atomic<bool> instead of atomic_flag so RP2040 links without __atomic_test_and_set.
+    std::atomic<bool> dispatching_{false};
 
     SlaveEventCallback callback_ = nullptr;
     void* callback_user_         = nullptr;

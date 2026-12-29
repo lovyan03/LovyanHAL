@@ -41,6 +41,46 @@ static_assert(LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_PLATFORM_ESP32,
               "the register-level SPI backend is the default on dual-core ESP32 / ESP32-S3");
 #endif
 
+// Verify default variant selection on RP2040 / RP2350 (Pico SDK and arduino-pico).
+#if (defined(PICO_RP2040) || defined(PICO_RP2350)) && (!defined(PICO_ON_DEVICE) || PICO_ON_DEVICE) && \
+    !defined(ESP_PLATFORM) && !defined(ARDUINO_ARCH_MBED)
+static_assert(LHAL_FRAMEWORK_HAS_PICOSDK == 1, "Pico SDK variant must be detected on RP2040 / RP2350 device builds");
+static_assert(LHAL_FRAMEWORK_HAS_POSIX == 0, "POSIX variant must stay disabled on Pico SDK builds");
+static_assert(LHAL_FRAMEWORK_HAS_BSD_SOCKET == 0, "BSD socket must stay disabled on Pico SDK builds");
+static_assert(LHAL_CONFIG_BUS_REGISTRY_CAPACITY == 16, "RP2040 / RP2350 must use MCU bus registry capacity (16)");
+#if LHAL_FRAMEWORK_HAS_ARDUINO
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME == LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
+              "arduino-pico must keep the Arduino runtime clock");
+static_assert(LHAL_V2_SELECTED_VARIANT_GPIO == LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
+              "arduino-pico must keep the Arduino GPIO backend");
+#if !defined(__FREERTOS)
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == LHAL_V2_VARIANT_ID_FRAMEWORK_PICOSDK,
+              "arduino-pico without FreeRTOS must use the Pico SDK Mutex");
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == LHAL_V2_VARIANT_ID_FRAMEWORK_PICOSDK,
+              "arduino-pico without FreeRTOS must use the Pico SDK Event");
+#else
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
+              "arduino-pico with FreeRTOS must use the FreeRTOS Mutex");
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
+              "arduino-pico with FreeRTOS must use the FreeRTOS Event");
+#endif
+#else
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME == LHAL_V2_VARIANT_ID_FRAMEWORK_PICOSDK,
+              "standalone Pico SDK must select the Pico SDK runtime clock");
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == LHAL_V2_VARIANT_ID_FRAMEWORK_PICOSDK,
+              "standalone Pico SDK must select the Pico SDK Mutex");
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == LHAL_V2_VARIANT_ID_FRAMEWORK_PICOSDK,
+              "standalone Pico SDK must select the Pico SDK Event");
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_TASK == LHAL_V2_VARIANT_ID_FRAMEWORK_STUB,
+              "standalone Pico SDK must leave RUNTIME_TASK on stub");
+static_assert(
+    std::is_same_v<lhal_bt::runtime::Task, lhal::v2::variants::frameworks::stub::hal::runtime::ThreadlessTask>,
+    "standalone Pico SDK must use ThreadlessTask");
+static_assert(LHAL_V2_SELECTED_VARIANT_GPIO == LHAL_V2_VARIANT_ID_FRAMEWORK_PICOSDK,
+              "standalone Pico SDK must select the Pico SDK GPIO backend");
+#endif
+#endif
+
 // Prevent dead-code elimination so the linker verifies out-of-line API symbols.
 static volatile bool kExecuteChecks = false;
 
@@ -236,6 +276,11 @@ static void checkDataFrameBytecode()
         (void)writer.reserve(4u);
         (void)reader.peek(4u);
         fifo.abort();
+
+        lhal_bt::slave::SlaveEventEndpoint slave_events;
+        (void)slave_events.begin(1u);
+        (void)slave_events.dispatchEvents();
+        slave_events.end(1u);
     }
 }
 
