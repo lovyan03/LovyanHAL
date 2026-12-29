@@ -34,6 +34,7 @@ public:
         _hw_inited       = false;
         _observed        = false;
         _last_had_active = false;
+        _asleep          = false;
         auto status      = _device.begin(bus, cfg.i2c_addr, cfg.freq_hz, false, cfg.lock_wait_us);
         if (status != LHAL_IF_V2_OK) return status;
         _cfg = cfg;
@@ -42,7 +43,7 @@ public:
         const auto init_rc = tryInitController();
         if (init_rc == LHAL_IF_V2_OK) {
             _hw_inited = true;
-        } else if (!(cfg.allow_sleep_nack && init_rc == LHAL_IF_V2_I2C_NO_ACK)) {
+        } else if (!detectSleep(init_rc)) {
             return init_rc;
         }
         return TouchDevice::begin({cfg.min_x, cfg.max_x, cfg.min_y, cfg.max_y, 0u, 1u, 1u, 1u, 0u}, cfg.axis);
@@ -50,19 +51,16 @@ public:
 
     lhal_if_v2_status_t readRaw(lhal_if_v2_touch_point_t* points, uint16_t capacity, uint16_t& count) noexcept
     {
+        // An empty write is enough to see that it still sleeps. A failed transfer can make the bus
+        // recover, which is too slow to repeat for every poll.
+        if (_asleep) {
+            if (ping() == LHAL_IF_V2_I2C_NO_ACK) return reportIdle(count);
+            _asleep = false;
+        }
         if (!_hw_inited) {
             const auto init_rc = tryInitController();
-            if (init_rc == LHAL_IF_V2_OK) {
-                _hw_inited = true;
-            } else if (_cfg.allow_sleep_nack && init_rc == LHAL_IF_V2_I2C_NO_ACK) {
-                if (_observed && !_last_had_active) return LHAL_IF_V2_WOULD_BLOCK;
-                count            = 0u;
-                _last_had_active = false;
-                _observed        = true;
-                return LHAL_IF_V2_OK;
-            } else {
-                return init_rc;
-            }
+            if (init_rc != LHAL_IF_V2_OK) return detectSleep(init_rc) ? reportIdle(count) : init_rc;
+            _hw_inited = true;
         }
 
         uint8_t buf[6]{};
@@ -71,13 +69,7 @@ public:
         do {
             const auto st = normalizeBusStatus(_device.readRegister(0x02u, buf, sizeof(buf)));
             if (st != LHAL_IF_V2_OK) {
-                if (_cfg.allow_sleep_nack && st == LHAL_IF_V2_I2C_NO_ACK && !_last_had_active) {
-                    if (_observed) return LHAL_IF_V2_WOULD_BLOCK;
-                    count     = 0u;
-                    _observed = true;
-                    return LHAL_IF_V2_OK;
-                }
-                return st;
+                return (!_last_had_active && detectSleep(st)) ? reportIdle(count) : st;
             }
             raw_count = buf[0];
         } while (raw_count > 1u && --retry > 0);
@@ -103,6 +95,29 @@ public:
     }
 
 private:
+    lhal_if_v2_status_t ping() noexcept
+    {
+        return normalizeBusStatus(_device.write(nullptr, 0u));
+    }
+
+    // Some I2C drivers (ESP-IDF) report a missing ACK like any other bus error, so ask again with
+    // an empty write, which every backend answers with I2C_NO_ACK when nobody is there.
+    bool detectSleep(lhal_if_v2_status_t failure) noexcept
+    {
+        _asleep = _cfg.allow_sleep_nack && (failure == LHAL_IF_V2_I2C_NO_ACK ||
+                                            (failure == LHAL_IF_V2_I2C_BUS_ERROR && ping() == LHAL_IF_V2_I2C_NO_ACK));
+        return _asleep;
+    }
+
+    lhal_if_v2_status_t reportIdle(uint16_t& count) noexcept
+    {
+        if (_observed && !_last_had_active) return LHAL_IF_V2_WOULD_BLOCK;
+        count            = 0u;
+        _last_had_active = false;
+        _observed        = true;
+        return LHAL_IF_V2_OK;
+    }
+
     lhal_if_v2_status_t writeReg8(uint8_t reg, uint8_t val) noexcept
     {
         const uint8_t buf[2] = {reg, val};
@@ -123,6 +138,7 @@ private:
     }
 
     lhal_if::v2::I2cDevice _device{};
+    bool _asleep = false;
     Cst816sConfig _cfg{};
     bool _hw_inited       = false;
     bool _observed        = false;

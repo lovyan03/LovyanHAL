@@ -344,10 +344,12 @@ TEST(EspidfI2cMaster, UnfinishedTransferIsABusErrorAndRecovers)
         Harness h;
         i2cMaster.calls.clear();
         i2cMaster.wire_error = kUnfinished;
-        auto result          = h.transfer(receive);
+        uint8_t byte         = 0;
+        auto result          = h.accessor.transfer(i2c::TransferDesc{}, data::ConstDataSpan{&byte, receive ? 0u : 1u},
+                                                   data::DataSpan{&byte, receive ? 1u : 0u});
         EXPECT_EQ(lhal_test_support::resultOperation(result), error::error_t::I2C_BUS_ERROR);
         EXPECT_EQ(h.accessor.context().runtime.ending, bus::EndState::Released);
-        EXPECT_EQ(i2cMaster.calls, (std::vector<std::string>{"write", "reset", "probe"}));
+        EXPECT_EQ(i2cMaster.calls, (std::vector<std::string>{receive ? "read" : "write", "reset", "probe"}));
     }
 }
 
@@ -594,8 +596,12 @@ TEST(EspidfI2cNative, BorrowedTransferWaitsForQueuedCompletion)
     EXPECT_TRUE(accessor.endAccess().has_value());
 
     // The empty write needs no ACK, but it must have started.
-    for (const auto& [error, ending] : {std::pair<esp_err_t, bus::EndState>{kUnfinished, bus::EndState::Released},
-                                        {ESP_ERR_TIMEOUT, bus::EndState::Stuck}}) {
+    std::vector<std::pair<esp_err_t, bus::EndState>> cases{{kUnfinished, bus::EndState::Released},
+                                                           {ESP_ERR_TIMEOUT, bus::EndState::Stuck}};
+#if defined(LHAL_TEST_ESPIDF_I2C_MASTER_IDF6)
+    cases.push_back({ESP_ERR_INVALID_STATE, bus::EndState::Stuck});  // the clear-bus before the start failed
+#endif
+    for (const auto& [error, ending] : cases) {
         i2cMaster.calls.clear();
         i2cMaster.wire_hook = [&, error = error] {
             if (i2cMaster.calls.back() == "write" && i2cMaster.calls.size() == 1) i2cMaster.wire_error = error;
@@ -606,10 +612,10 @@ TEST(EspidfI2cNative, BorrowedTransferWaitsForQueuedCompletion)
         EXPECT_EQ(i2cMaster.removed_devices, i2cMaster.device_addresses.size());
         i2cMaster.wire_hook = {};
         (void)accessor.endAccess();
+        // The next access recovers from a stuck ending.
+        ASSERT_TRUE(accessor.beginAccess(bus::WaitFor::ms(1000)).has_value());
+        EXPECT_TRUE(accessor.endAccess().has_value());
     }
-    // The next access recovers from the stuck ending.
-    ASSERT_TRUE(accessor.beginAccess(bus::WaitFor::ms(1000)).has_value());
-    EXPECT_TRUE(accessor.endAccess().has_value());
 
     i2cMaster.calls.clear();
     i2cMaster.reset_error = ESP_ERR_INVALID_STATE;
