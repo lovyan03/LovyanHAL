@@ -22,9 +22,13 @@
 
 #include <LovyanHAL_v2_remote.hpp>
 #include <lhal/v2/boards/m5stack/candidates.hpp>
+#if defined(CONFIG_IDF_TARGET_ESP32) && CONFIG_IDF_TARGET_ESP32
+#include <lhal/v2/boards/cyd/esp32_2432s028.hpp>
+#endif
 #include <lhal/v2/hal/data/waiting_fifo.hpp>
 #include <lhal/v2/hal/display/strip_session.hpp>
 #include <lhal/v2/hal/input/touch.hpp>
+#include <lhal/v2/hal/input/touch_xpt2046.hpp>
 #include <lhal_if/v2/input/touch_transform.h>
 
 #include <cstdint>
@@ -39,6 +43,37 @@ namespace lhal_bt = lhal::v2;
     !defined(CONFIG_FREERTOS_UNICORE) && (defined(CONFIG_IDF_TARGET_ESP32) || defined(CONFIG_IDF_TARGET_ESP32S3))
 static_assert(LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_PLATFORM_ESP32,
               "the register-level SPI backend is the default on dual-core ESP32 / ESP32-S3");
+#endif
+
+#if defined(CONFIG_IDF_TARGET_ESP32) && CONFIG_IDF_TARGET_ESP32
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kScreenW == 240u);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kScreenH == 320u);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kDisplayFreqHz == 40000000u);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kProbeFreqHz == 4000000u);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kTouchFreqHz == 2000000u);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kPinLcdSclk == 14);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kPinLcdMosi == 13);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kPinLcdMiso == 12);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kPinLcdCs == 15);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kPinLcdDc == 2);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kPinBl == 21);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kPinTouchSclk == 25);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kPinTouchMosi == 32);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kPinTouchMiso == 39);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kPinTouchCs == 33);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::kPinTouchIrq == 36);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::panelDefaults(lhal_bt::boards::cyd::Esp32_2432S028::Panel::Ili9341)
+                  .bgr_order == true);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::panelDefaults(lhal_bt::boards::cyd::Esp32_2432S028::Panel::Ili9341)
+                  .invert_color == false);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::panelDefaults(lhal_bt::boards::cyd::Esp32_2432S028::Panel::Ili9341)
+                  .transform == LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::panelDefaults(lhal_bt::boards::cyd::Esp32_2432S028::Panel::St7789)
+                  .bgr_order == false);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::panelDefaults(lhal_bt::boards::cyd::Esp32_2432S028::Panel::St7789)
+                  .invert_color == false);
+static_assert(lhal_bt::boards::cyd::Esp32_2432S028::panelDefaults(lhal_bt::boards::cyd::Esp32_2432S028::Panel::St7789)
+                  .transform == LHAL_IF_V2_DISPLAY_TRANSFORM_NONE);
 #endif
 
 // Verify default variant selection on RP2040 / RP2350 (Pico SDK and arduino-pico).
@@ -341,6 +376,18 @@ static void checkDisplayBoardsAndTouch()
         lhal_if_v2_touch_point_t tp{};
         (void)lhal_if_v2_touch_apply_affine(&affine, &tp);
         (void)lhal_if_v2_touch_rotate(&tp, 320, 240, 90);
+
+#if defined(CONFIG_IDF_TARGET_ESP32) && CONFIG_IDF_TARGET_ESP32
+        lhal_bt::boards::cyd::Esp32_2432S028 cyd;
+        if (cyd.begin(lhal_bt::Lovyan_Hal).has_value()) {
+            (void)cyd.name();
+            (void)cyd.detectedPanel();
+            int32_t rx = 0, ry = 0;
+            bool down = false;
+            (void)cyd.rawTouch().readRawPoint(rx, ry, down);
+            cyd.end();
+        }
+#endif
     }
 }
 
