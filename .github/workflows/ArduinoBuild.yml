@@ -27,6 +27,7 @@ concurrency:
 
 env:
   ESP32_INDEX_URL: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+  RP2040_INDEX_URL: https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
 
 jobs:
   build-test:
@@ -122,6 +123,38 @@ jobs:
           EOF
           ln -s "${GITHUB_WORKSPACE}/examples/v2/Test/build_test/BuildTest.cpp" "$proj/src/BuildTest.cpp"
           pio run -d "$proj"
+
+  build-test-rp2:
+    name: build_test (${{ matrix.fqbn }} @ ${{ matrix.rp2040_version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        fqbn: ['rp2040:rp2040:rpipico', 'rp2040:rp2040:rpipico2']
+        # An older core without its own <freertos/FreeRTOS.h>, and a current one.
+        rp2040_version: ['4.6.0', '6.5.0']
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup arduino-cli
+        uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2
+        with:
+          version: 1.1.1
+
+      - name: Install arduino-pico ${{ matrix.rp2040_version }}
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls "$RP2040_INDEX_URL"
+          arduino-cli core update-index
+          arduino-cli core install "rp2040:rp2040@${{ matrix.rp2040_version }}"
+          arduino-cli core list
+
+      - name: Compile build_test
+        run: |
+          mkdir -p "$HOME/Arduino/libraries"
+          ln -s "$GITHUB_WORKSPACE" "$HOME/Arduino/libraries/LovyanHAL"
+          arduino-cli compile --warnings all --fqbn "${{ matrix.fqbn }}" examples/v2/Test/build_test
 
   examples:
     name: examples HowToUse+Advanced (${{ matrix.fqbn }})
