@@ -1,0 +1,656 @@
+// SPDX-License-Identifier: MIT
+#include <gtest/gtest.h>
+
+#include <LovyanHAL_v2.hpp>
+#include <lhal/v2/boards/pimoroni/picosystem.hpp>
+#include <lhal/v2/boards/waveshare/rp2350_touch_lcd_2.hpp>
+
+#include <cstdint>
+#include <vector>
+
+namespace {
+
+using lhal_fake_pico::claimedDmaChannelCount;
+using lhal_fake_pico::fakeDma;
+using lhal_fake_pico::fakeGpioPins;
+using lhal_fake_pico::fakeSpiStates;
+using lhal_fake_pico::gpioEventHook;
+using lhal_fake_pico::resetDma;
+using lhal_fake_pico::resetGpio;
+using lhal_fake_pico::resetSpi;
+using lhal_fake_pico::resetTime;
+
+struct SpiCmdRecord {
+    uint8_t cmd = 0u;
+    std::vector<uint8_t> data;
+};
+
+// Parse D/C-tagged SPI stream into command + data sequences.
+std::vector<SpiCmdRecord> parseSpiCommands(const std::vector<lhal_fake_pico::FakeSpiState::SpiByte>& log)
+{
+    std::vector<SpiCmdRecord> out;
+    for (const auto& b : log) {
+        if (!b.dc) {
+            out.push_back(SpiCmdRecord{b.value, {}});
+        } else if (!out.empty()) {
+            out.back().data.push_back(b.value);
+        }
+    }
+    return out;
+}
+
+// Verify a [len|0x80, cmd, params..., 0xFF] table appears contiguously starting at `start_idx`.
+size_t expectCmdTable(const std::vector<SpiCmdRecord>& cmds, size_t start_idx, const uint8_t* table)
+{
+    size_t idx       = start_idx;
+    const uint8_t* p = table;
+    while (*p != 0xFFu) {
+        const uint8_t plen = static_cast<uint8_t>(*p & 0x7Fu);
+        const uint8_t cmd  = p[1];
+        EXPECT_LT(idx, cmds.size());
+        if (idx >= cmds.size()) {
+            return idx;
+        }
+        EXPECT_EQ(cmds[idx].cmd, cmd);
+        EXPECT_EQ(cmds[idx].data.size(), plen);
+        for (uint8_t i = 0u; i < plen && i < cmds[idx].data.size(); ++i) {
+            EXPECT_EQ(cmds[idx].data[i], p[2 + i]);
+        }
+        ++idx;
+        p += static_cast<size_t>(2u + plen);
+    }
+    return idx;
+}
+
+// Minimal bit-banged I2C slave simulator for CST816D (addr 0x15) on GPIO 12/13.
+struct FakeCst816Slave {
+    unsigned int sda_pin = 12u;
+    unsigned int scl_pin = 13u;
+    uint8_t addr         = 0x15u;
+    bool respond         = false;
+    bool prev_sda        = true;
+    bool prev_scl        = true;
+    bool slave_sda_low   = false;
+
+    enum class Phase : uint8_t {
+        Idle,
+        Addr,
+        AckAddr,
+        AckReadHold,
+        AckWriteHold,
+        RxData,
+        AckRx,
+        AckRxHold,
+        TxData,
+        AckTx
+    };
+    Phase phase            = Phase::Idle;
+    uint8_t bit_idx        = 0u;
+    uint8_t cur            = 0u;
+    bool is_read           = false;
+    uint8_t reg_ptr        = 0u;
+    uint8_t auto_sleep_off = 0u;  // register 0xFE
+    bool reg_set           = false;
+
+    bool touch_down = false;
+    uint16_t tx     = 0u;
+    uint16_t ty     = 0u;
+
+    void reset(bool enable_respond)
+    {
+        respond        = enable_respond;
+        prev_sda       = true;
+        prev_scl       = true;
+        slave_sda_low  = false;
+        phase          = Phase::Idle;
+        bit_idx        = 0u;
+        cur            = 0u;
+        is_read        = false;
+        reg_ptr        = 0u;
+        auto_sleep_off = 0u;
+        reg_set        = false;
+        touch_down     = false;
+        tx             = 0u;
+        ty             = 0u;
+        updatePads();
+    }
+
+    bool masterDrivesLow(unsigned int pin) const
+    {
+        const auto& p = fakeGpioPins()[pin];
+        return p.dir_out && !p.out_level;
+    }
+
+    void updatePads()
+    {
+        auto* pins             = fakeGpioPins();
+        const bool sda_low     = masterDrivesLow(sda_pin) || slave_sda_low;
+        const bool scl_low     = masterDrivesLow(scl_pin);
+        pins[sda_pin].in_level = !sda_low;
+        pins[scl_pin].in_level = !scl_low;
+    }
+
+    uint8_t readRegByte(uint8_t reg) const
+    {
+        switch (reg) {
+            case 0xA7u:
+                return 0xB6u;  // CST816D chip ID
+            case 0x02u:
+                return touch_down ? 1u : 0u;
+            case 0x03u:
+                return static_cast<uint8_t>((tx >> 8) & 0x0Fu);
+            case 0x04u:
+                return static_cast<uint8_t>(tx & 0xFFu);
+            case 0x05u:
+                return static_cast<uint8_t>((ty >> 8) & 0x0Fu);
+            case 0x06u:
+                return static_cast<uint8_t>(ty & 0xFFu);
+            default:
+                return 0u;
+        }
+    }
+
+    void onPinChange(unsigned int gpio)
+    {
+        if (gpio != sda_pin && gpio != scl_pin) {
+            return;
+        }
+        const bool sda_m = !masterDrivesLow(sda_pin);
+        const bool scl   = !masterDrivesLow(scl_pin);
+
+        // START: SDA falls while SCL is high.
+        if (prev_scl && scl && prev_sda && !sda_m) {
+            phase         = Phase::Addr;
+            bit_idx       = 0u;
+            cur           = 0u;
+            slave_sda_low = false;
+            prev_sda      = sda_m;
+            prev_scl      = scl;
+            updatePads();
+            return;
+        }
+        // STOP: SDA rises while SCL is high.
+        if (prev_scl && scl && !prev_sda && sda_m) {
+            phase         = Phase::Idle;
+            slave_sda_low = false;
+            prev_sda      = sda_m;
+            prev_scl      = scl;
+            updatePads();
+            return;
+        }
+
+        // Rising edge of SCL: sample master bit.
+        if (!prev_scl && scl) {
+            switch (phase) {
+                case Phase::Addr:
+                    cur = static_cast<uint8_t>((static_cast<unsigned int>(cur) << 1u) | (sda_m ? 1u : 0u));
+                    if (++bit_idx == 8u) {
+                        is_read = (cur & 1u) != 0u;
+                        phase   = Phase::AckAddr;
+                    }
+                    break;
+                case Phase::RxData:
+                    cur = static_cast<uint8_t>((static_cast<unsigned int>(cur) << 1u) | (sda_m ? 1u : 0u));
+                    if (++bit_idx == 8u) {
+                        if (!reg_set) {
+                            reg_ptr = cur;
+                            reg_set = true;
+                        } else {
+                            if (reg_ptr == 0xFEu) auto_sleep_off = cur;
+                            ++reg_ptr;
+                        }
+                        phase = Phase::AckRx;
+                    }
+                    break;
+                case Phase::AckTx:
+                    // Master NACK ends read; ACK continues to next byte.
+                    if (sda_m) {
+                        phase = Phase::Idle;
+                    } else {
+                        ++reg_ptr;
+                        cur     = readRegByte(reg_ptr);
+                        bit_idx = 0u;
+                        phase   = Phase::TxData;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        // Falling edge of SCL: drive slave ACK / TX bit.
+        if (prev_scl && !scl) {
+            switch (phase) {
+                case Phase::AckAddr:
+                    if (respond && ((cur >> 1) == addr)) {
+                        slave_sda_low = true;
+                        phase         = is_read ? Phase::AckReadHold : Phase::AckWriteHold;
+                    } else {
+                        slave_sda_low = false;
+                        phase         = Phase::Idle;
+                    }
+                    break;
+                case Phase::AckReadHold:
+                    cur           = readRegByte(reg_ptr);
+                    slave_sda_low = ((cur & 0x80u) == 0u);
+                    bit_idx       = 1u;
+                    phase         = Phase::TxData;
+                    break;
+                case Phase::AckWriteHold:
+                    slave_sda_low = false;
+                    reg_set       = false;
+                    bit_idx       = 0u;
+                    cur           = 0u;
+                    phase         = Phase::RxData;
+                    break;
+                case Phase::AckRx:
+                    slave_sda_low = true;
+                    phase         = Phase::AckRxHold;
+                    break;
+                case Phase::AckRxHold:
+                    slave_sda_low = false;
+                    bit_idx       = 0u;
+                    cur           = 0u;
+                    phase         = Phase::RxData;
+                    break;
+                case Phase::RxData:
+                    slave_sda_low = false;
+                    break;
+                case Phase::TxData:
+                    if (bit_idx < 8u) {
+                        slave_sda_low = ((cur & (0x80u >> bit_idx)) == 0u);
+                        ++bit_idx;
+                    } else {
+                        slave_sda_low = false;
+                        phase         = Phase::AckTx;
+                    }
+                    break;
+                case Phase::AckTx:
+                    slave_sda_low = false;
+                    break;
+                default:
+                    slave_sda_low = false;
+                    break;
+            }
+        }
+
+        prev_sda = sda_m;
+        prev_scl = scl;
+        updatePads();
+    }
+};
+
+struct Timeline {
+    unsigned int rst_pin    = 0u;
+    unsigned int bl_pin     = 0u;
+    uint32_t seq            = 0u;
+    uint32_t rst_low_seq    = 0u;
+    uint32_t rst_high_seq   = 0u;
+    uint32_t rst_low_count  = 0u;
+    uint32_t first_cmd_seq  = 0u;
+    uint32_t ramwr_seq      = 0u;
+    uint32_t last_clear_seq = 0u;
+    uint32_t clear_bytes    = 0u;
+    uint32_t bl_on_seq      = 0u;
+    bool in_ramwr           = false;
+    FakeCst816Slave i2c_slave{};
+
+    void reset(unsigned int rst, unsigned int bl, bool enable_i2c_slave)
+    {
+        rst_pin        = rst;
+        bl_pin         = bl;
+        seq            = 0u;
+        rst_low_seq    = 0u;
+        rst_high_seq   = 0u;
+        rst_low_count  = 0u;
+        first_cmd_seq  = 0u;
+        ramwr_seq      = 0u;
+        last_clear_seq = 0u;
+        clear_bytes    = 0u;
+        bl_on_seq      = 0u;
+        in_ramwr       = false;
+        i2c_slave.reset(enable_i2c_slave);
+    }
+};
+
+Timeline g_tl{};
+
+void onGpioEvent(unsigned int gpio, bool is_put, bool value, bool dir_out)
+{
+    g_tl.i2c_slave.onPinChange(gpio);
+    if (gpio == g_tl.rst_pin && is_put && dir_out) {
+        if (!value) {
+            ++g_tl.rst_low_count;
+            if (g_tl.rst_low_seq == 0u) g_tl.rst_low_seq = ++g_tl.seq;
+        } else if (g_tl.rst_low_seq != 0u && g_tl.rst_high_seq == 0u) {
+            g_tl.rst_high_seq = ++g_tl.seq;
+        }
+    }
+    if (gpio == g_tl.bl_pin && is_put && dir_out && value && g_tl.bl_on_seq == 0u) {
+        g_tl.bl_on_seq = ++g_tl.seq;
+    }
+}
+
+void onSpiTx(uint8_t value, bool dc)
+{
+    if (!dc) {
+        if (g_tl.first_cmd_seq == 0u) g_tl.first_cmd_seq = ++g_tl.seq;
+        if (value == 0x2Cu) {
+            if (g_tl.ramwr_seq == 0u) g_tl.ramwr_seq = ++g_tl.seq;
+            g_tl.in_ramwr = true;
+        } else {
+            g_tl.in_ramwr = false;
+        }
+    } else if (g_tl.in_ramwr) {
+        ++g_tl.clear_bytes;
+        g_tl.last_clear_seq = ++g_tl.seq;
+    }
+}
+
+void resetAll(unsigned int dc_pin, unsigned int rst_pin, unsigned int bl_pin, bool enable_i2c_slave)
+{
+    resetTime();
+    resetGpio();
+    resetSpi();
+    resetDma();
+    g_tl.reset(rst_pin, bl_pin, enable_i2c_slave);
+    gpioEventHook()            = &onGpioEvent;
+    fakeSpiStates()[0].dc_pin  = static_cast<int>(dc_pin);
+    fakeSpiStates()[0].tx_hook = &onSpiTx;
+}
+
+TEST(PicoSdkBoards, Rp2350TouchLcd2InitOrderPinsTouchAndEnd)
+{
+    using Board = lhal::v2::boards::waveshare::Rp2350TouchLcd2;
+    // Literal hardware pin numbers from board schematic (independent of Board::kPin*).
+    constexpr unsigned int kSclk = 18u, kMosi = 19u, kCs = 17u, kDc = 16u, kRst = 20u, kBl = 15u, kTpInt = 29u;
+    resetAll(kDc, kRst, kBl, /*enable_i2c_slave=*/true);
+
+    lhal::v2::Hal hal{};
+    Board board{};
+    ASSERT_TRUE(board.begin(hal).has_value());
+    EXPECT_STREQ(board.name(), "Waveshare RP2350-Touch-LCD-2");
+    EXPECT_EQ(board.boardId(), lhal::v2::boards::kBoardIdUnknown);
+    EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Ready);
+    EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::Ready);
+    EXPECT_EQ(board.displayCount(), 1u);
+    EXPECT_EQ(board.backlightCount(), 1u);
+    EXPECT_EQ(board.touchCount(), 1u);
+    EXPECT_EQ(claimedDmaChannelCount(), 1u);
+
+    // Pin assignments verified on fake GPIO against schematic literals.
+    const auto* pins = fakeGpioPins();
+    EXPECT_EQ(pins[kSclk].func, GPIO_FUNC_SPI);
+    EXPECT_EQ(pins[kMosi].func, GPIO_FUNC_SPI);
+    EXPECT_EQ(pins[kCs].func, GPIO_FUNC_SIO);
+    EXPECT_TRUE(pins[kCs].dir_out);
+    EXPECT_EQ(pins[kDc].func, GPIO_FUNC_SIO);
+    EXPECT_TRUE(pins[kDc].dir_out);
+    EXPECT_EQ(pins[kRst].func, GPIO_FUNC_SIO);
+    EXPECT_TRUE(pins[kRst].dir_out);
+    EXPECT_TRUE(pins[kRst].out_level);
+    EXPECT_EQ(pins[kBl].func, GPIO_FUNC_SIO);
+    EXPECT_TRUE(pins[kBl].dir_out);
+    EXPECT_TRUE(pins[kBl].out_level);
+    EXPECT_EQ(pins[kTpInt].func, GPIO_FUNC_SIO);
+    EXPECT_FALSE(pins[kTpInt].dir_out);
+    EXPECT_TRUE(pins[18].fast_slew);
+    EXPECT_TRUE(pins[19].fast_slew);
+    EXPECT_TRUE(pins[16].fast_slew);
+
+    EXPECT_EQ(g_tl.i2c_slave.auto_sleep_off, 1u);
+    // Shared RST must be pulsed only once (by display init, never again by touch).
+    EXPECT_EQ(g_tl.rst_low_count, 1u);
+
+    // Strict lifecycle order: RST -> init commands -> black clear -> backlight on.
+    EXPECT_GT(g_tl.rst_low_seq, 0u);
+    EXPECT_LT(g_tl.rst_low_seq, g_tl.rst_high_seq);
+    EXPECT_LT(g_tl.rst_high_seq, g_tl.first_cmd_seq);
+    EXPECT_LT(g_tl.first_cmd_seq, g_tl.ramwr_seq);
+    EXPECT_LT(g_tl.ramwr_seq, g_tl.last_clear_seq);
+    EXPECT_LT(g_tl.last_clear_seq, g_tl.bl_on_seq);
+    EXPECT_EQ(g_tl.clear_bytes, static_cast<uint32_t>(Board::kScreenW) * Board::kScreenH * 2u);
+
+    // Verify exact SPI command sequence (D/C-tagged).
+    const auto cmds = parseSpiCommands(fakeSpiStates()[0].tx_dc_log);
+    ASSERT_GE(cmds.size(), 20u);
+    EXPECT_EQ(cmds[0].cmd, 0x11u);  // SLPOUT
+    EXPECT_TRUE(cmds[0].data.empty());
+    EXPECT_EQ(cmds[1].cmd, 0x36u);  // MADCTL: MX | BGR = 0x48
+    ASSERT_EQ(cmds[1].data.size(), 1u);
+    EXPECT_EQ(cmds[1].data[0], 0x48u);
+    const size_t after_table =
+        expectCmdTable(cmds, 2u, lhal::v2::display::panels::st7789::kWaveshareRp2350TouchLcd2SetupCmds);
+    ASSERT_GE(cmds.size(), after_table + 7u);
+    EXPECT_EQ(cmds[after_table + 0u].cmd, 0x3Au);  // COLMOD 0x55
+    EXPECT_EQ(cmds[after_table + 1u].cmd, 0x36u);  // MADCTL 0x48
+    ASSERT_EQ(cmds[after_table + 1u].data.size(), 1u);
+    EXPECT_EQ(cmds[after_table + 1u].data[0], 0x48u);
+    EXPECT_EQ(cmds[after_table + 2u].cmd, 0x21u);  // INVON
+    EXPECT_EQ(cmds[after_table + 3u].cmd, 0x2Au);  // CASET
+    EXPECT_EQ(cmds[after_table + 4u].cmd, 0x2Bu);  // RASET
+    EXPECT_EQ(cmds[after_table + 5u].cmd, 0x2Cu);  // RAMWR (black clear)
+    EXPECT_EQ(cmds[after_table + 5u].data.size(), static_cast<size_t>(Board::kScreenW) * Board::kScreenH * 2u);
+    EXPECT_EQ(cmds[after_table + 5u].data.front(), 0x00u);
+    EXPECT_EQ(cmds[after_table + 5u].data.back(), 0x00u);
+    EXPECT_EQ(cmds[after_table + 6u].cmd, 0x29u);  // DISPON
+
+    // Touch coordinates match upright portrait space.
+    g_tl.i2c_slave.touch_down = true;
+    g_tl.i2c_slave.tx         = 120u;
+    g_tl.i2c_slave.ty         = 200u;
+    lhal_if_v2_touch_point_t pt{};
+    lhal_if_v2_touch_frame_t frame{};
+    ASSERT_EQ(board.touch(0u).read(&pt, 1u, frame), LHAL_IF_V2_OK);
+    ASSERT_EQ(frame.count, 1u);
+    EXPECT_EQ(pt.x, 120);
+    EXPECT_EQ(pt.y, 200);
+
+    // end() turns backlight off and releases pins + DMA.
+    board.end();
+    EXPECT_EQ(board.displayCount(), 0u);
+    EXPECT_EQ(board.touchCount(), 0u);
+    EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::NotStarted);
+    EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::NotStarted);
+    EXPECT_EQ(claimedDmaChannelCount(), 0u);
+    EXPECT_FALSE(pins[Board::kPinBl].out_level);
+    EXPECT_TRUE(pins[Board::kPinBl].dir_out);  // driven off, not floating
+    EXPECT_FALSE(pins[Board::kPinRst].dir_out);
+    EXPECT_FALSE(pins[Board::kPinCs].dir_out);
+    EXPECT_FALSE(pins[Board::kPinDc].dir_out);
+    EXPECT_EQ(pins[Board::kPinSclk].func, GPIO_FUNC_NULL);
+    EXPECT_EQ(pins[Board::kPinMosi].func, GPIO_FUNC_NULL);
+}
+
+TEST(PicoSdkBoards, Rp2350TouchLcd2FailureHandling)
+{
+    using Board = lhal::v2::boards::waveshare::Rp2350TouchLcd2;
+
+    // 1) Touch NACK: display stays Ready and usable, touchState is Failed.
+    resetAll(Board::kPinDc, Board::kPinRst, Board::kPinBl, /*enable_i2c_slave=*/false);
+    {
+        lhal::v2::Hal hal{};
+        Board board{};
+        ASSERT_TRUE(board.begin(hal).has_value());
+        EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Ready);
+        EXPECT_EQ(board.displayCount(), 1u);
+        EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::Failed);
+        EXPECT_EQ(board.touchCount(), 0u);
+        const lhal_if_v2_image_rect_t r{0, 0, 8, 8};
+        EXPECT_EQ(board.display(0u).fillRect(r, 0x00F8u), LHAL_IF_V2_OK);
+        board.end();
+    }
+
+    // 2) Display init failure (DMA exhausted): panelState is Failed, backlight stays off.
+    resetAll(Board::kPinDc, Board::kPinRst, Board::kPinBl, /*enable_i2c_slave=*/false);
+    fakeDma().fail_claim = true;
+    {
+        lhal::v2::Hal hal{};
+        Board board{};
+        ASSERT_TRUE(board.begin(hal).has_value());
+        EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Failed);
+        EXPECT_EQ(board.displayCount(), 0u);
+        EXPECT_FALSE(fakeGpioPins()[Board::kPinBl].out_level);
+        EXPECT_EQ(g_tl.bl_on_seq, 0u);
+        board.end();
+    }
+}
+
+TEST(PicoSdkBoards, OtherUserOfTheControllerKeepsItsPins)
+{
+    // The usual SPI wiring of pico2 has MISO on GPIO16, this board's D/C.
+    using Board = lhal::v2::boards::waveshare::Rp2350TouchLcd2;
+    resetAll(Board::kPinDc, Board::kPinRst, Board::kPinBl, /*enable_i2c_slave=*/false);
+    lhal::v2::Hal hal{};
+    ASSERT_TRUE(hal.begin().has_value());
+    auto other = hal.SPI.acquire(lhal::v2::spi::BusConfig{}.setPinClk(18).setPinMosi(19).setPinMiso(16));
+    ASSERT_TRUE(other.has_value());
+    Board board{};
+    ASSERT_TRUE(board.begin(hal).has_value());
+    EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Failed);
+    EXPECT_EQ(fakeGpioPins()[16].func, GPIO_FUNC_SPI);
+    board.end();
+    EXPECT_EQ(fakeGpioPins()[16].func, GPIO_FUNC_SPI);
+    EXPECT_TRUE(hal.SPI.close(*other).has_value());
+}
+
+TEST(PicoSdkBoards, PicoSystemInitOrderPinsButtonsAndEnd)
+{
+    using Board = lhal::v2::boards::pimoroni::PicoSystem;
+    // Literal hardware pin numbers from pimoroni_picosystem.h (independent of Board::kPin*).
+    constexpr unsigned int kSclk = 6u, kMosi = 7u, kCs = 5u, kDc = 9u, kRst = 4u, kBl = 12u;
+    resetAll(kDc, kRst, kBl, /*enable_i2c_slave=*/false);
+
+    // Pull-up buttons idle High (UP=23, DOWN=20, LEFT=22, RIGHT=21, A=18, B=19, X=17, Y=16).
+    const unsigned int btn_pins[8] = {23u, 20u, 22u, 21u, 18u, 19u, 17u, 16u};
+    for (unsigned int p : btn_pins) {
+        fakeGpioPins()[p].in_level = true;
+    }
+
+    lhal::v2::Hal hal{};
+    Board board{};
+    ASSERT_TRUE(board.begin(hal).has_value());
+    EXPECT_STREQ(board.name(), "Pimoroni PicoSystem");
+    EXPECT_EQ(board.boardId(), lhal::v2::boards::kBoardIdUnknown);
+    EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Ready);
+    EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::NotStarted);
+    EXPECT_EQ(board.displayCount(), 1u);
+    EXPECT_EQ(board.backlightCount(), 1u);
+    EXPECT_EQ(claimedDmaChannelCount(), 1u);
+
+    // Pin assignments verified on fake GPIO against SDK header literals.
+    const auto* pins = fakeGpioPins();
+    EXPECT_EQ(pins[kSclk].func, GPIO_FUNC_SPI);
+    EXPECT_EQ(pins[kMosi].func, GPIO_FUNC_SPI);
+    EXPECT_EQ(pins[kCs].func, GPIO_FUNC_SIO);
+    EXPECT_TRUE(pins[kCs].dir_out);
+    EXPECT_EQ(pins[kDc].func, GPIO_FUNC_SIO);
+    EXPECT_TRUE(pins[kDc].dir_out);
+    EXPECT_EQ(pins[kRst].func, GPIO_FUNC_SIO);
+    EXPECT_TRUE(pins[kRst].dir_out);
+    EXPECT_TRUE(pins[kRst].out_level);
+    EXPECT_EQ(pins[kBl].func, GPIO_FUNC_SIO);
+    EXPECT_TRUE(pins[kBl].dir_out);
+    EXPECT_TRUE(pins[kBl].out_level);
+    for (unsigned int p : btn_pins) {
+        EXPECT_EQ(pins[p].func, GPIO_FUNC_SIO);
+        EXPECT_FALSE(pins[p].dir_out);
+        EXPECT_TRUE(pins[p].pull_up);
+    }
+
+    // Strict lifecycle order: RST -> init commands -> black clear -> backlight on.
+    EXPECT_GT(g_tl.rst_low_seq, 0u);
+    EXPECT_LT(g_tl.rst_low_seq, g_tl.rst_high_seq);
+    EXPECT_LT(g_tl.rst_high_seq, g_tl.first_cmd_seq);
+    EXPECT_LT(g_tl.first_cmd_seq, g_tl.ramwr_seq);
+    EXPECT_LT(g_tl.ramwr_seq, g_tl.last_clear_seq);
+    EXPECT_LT(g_tl.last_clear_seq, g_tl.bl_on_seq);
+    EXPECT_EQ(g_tl.clear_bytes, static_cast<uint32_t>(Board::kScreenW) * Board::kScreenH * 2u);
+
+    // The panel is set up at 8 MHz and drawn at 62.5 MHz.
+    EXPECT_EQ(fakeSpiStates()[0].baud_at_first_tx, 8000000u);
+    EXPECT_EQ(fakeSpiStates()[0].baudrate, 62500000u);
+
+    // Verify exact PicoSystem SDK command sequence (D/C-tagged).
+    const auto cmds = parseSpiCommands(fakeSpiStates()[0].tx_dc_log);
+    ASSERT_GE(cmds.size(), 22u);
+    EXPECT_EQ(cmds[0].cmd, 0x01u);  // SWRESET
+    const size_t after_table = expectCmdTable(cmds, 1u, lhal::v2::display::panels::st7789::kPicoSystemSetupCmds);
+    ASSERT_GE(cmds.size(), after_table + 6u);
+    EXPECT_EQ(cmds[after_table + 0u].cmd, 0x21u);  // INVON
+    EXPECT_EQ(cmds[after_table + 1u].cmd, 0x11u);  // SLPOUT
+    EXPECT_EQ(cmds[after_table + 2u].cmd, 0x29u);  // DISPON
+    EXPECT_EQ(cmds[after_table + 3u].cmd, 0x2Au);  // CASET
+    EXPECT_EQ(cmds[after_table + 4u].cmd, 0x2Bu);  // RASET
+    EXPECT_EQ(cmds[after_table + 5u].cmd, 0x2Cu);  // RAMWR (black clear)
+    EXPECT_EQ(cmds[after_table + 5u].data.size(), static_cast<size_t>(Board::kScreenW) * Board::kScreenH * 2u);
+    EXPECT_EQ(cmds[after_table + 5u].data.front(), 0x00u);
+    EXPECT_EQ(cmds[after_table + 5u].data.back(), 0x00u);
+
+    // Button bitmask mapping (active-low).
+    EXPECT_EQ(board.readButtons(), 0u);
+    const uint8_t expected_bits[8] = {
+        Board::BtnUp, Board::BtnDown, Board::BtnLeft, Board::BtnRight,
+        Board::BtnA,  Board::BtnB,    Board::BtnX,    Board::BtnY,
+    };
+    for (size_t i = 0u; i < 8u; ++i) {
+        fakeGpioPins()[btn_pins[i]].in_level = false;
+        EXPECT_EQ(board.readButtons(), expected_bits[i]);
+        fakeGpioPins()[btn_pins[i]].in_level = true;
+    }
+    fakeGpioPins()[Board::kPinBtnUp].in_level = false;
+    fakeGpioPins()[Board::kPinBtnA].in_level  = false;
+    EXPECT_EQ(board.readButtons(), static_cast<uint8_t>(Board::BtnUp | Board::BtnA));
+
+    // end() turns backlight off and releases all pins + DMA.
+    board.end();
+    EXPECT_EQ(board.displayCount(), 0u);
+    EXPECT_EQ(board.readButtons(), 0u);
+    EXPECT_EQ(claimedDmaChannelCount(), 0u);
+    EXPECT_FALSE(pins[Board::kPinBl].out_level);
+    EXPECT_TRUE(pins[Board::kPinBl].dir_out);  // driven off, not floating
+    EXPECT_FALSE(pins[Board::kPinRst].dir_out);
+    EXPECT_FALSE(pins[Board::kPinCs].dir_out);
+    EXPECT_FALSE(pins[Board::kPinDc].dir_out);
+    EXPECT_EQ(pins[Board::kPinSclk].func, GPIO_FUNC_NULL);
+    EXPECT_EQ(pins[Board::kPinMosi].func, GPIO_FUNC_NULL);
+    for (unsigned int p : btn_pins) {
+        EXPECT_FALSE(pins[p].dir_out);
+        EXPECT_FALSE(pins[p].pull_up);
+    }
+}
+
+TEST(PicoSdkBoards, PicoSystemDisplayFailureKeepsBlOffAndButtonsUsable)
+{
+    using Board = lhal::v2::boards::pimoroni::PicoSystem;
+    resetAll(Board::kPinDc, Board::kPinRst, Board::kPinBl, /*enable_i2c_slave=*/false);
+    fakeDma().fail_claim = true;
+
+    const unsigned int btn_pins[8] = {
+        Board::kPinBtnUp, Board::kPinBtnDown, Board::kPinBtnLeft, Board::kPinBtnRight,
+        Board::kPinBtnA,  Board::kPinBtnB,    Board::kPinBtnX,    Board::kPinBtnY,
+    };
+    for (unsigned int p : btn_pins) {
+        fakeGpioPins()[p].in_level = true;
+    }
+
+    lhal::v2::Hal hal{};
+    Board board{};
+    ASSERT_TRUE(board.begin(hal).has_value());
+    EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Failed);
+    EXPECT_EQ(board.displayCount(), 0u);
+    EXPECT_FALSE(fakeGpioPins()[Board::kPinBl].out_level);
+    EXPECT_EQ(g_tl.bl_on_seq, 0u);
+
+    fakeGpioPins()[Board::kPinBtnY].in_level = false;
+    EXPECT_EQ(board.readButtons(), Board::BtnY);
+    board.end();
+}
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}
