@@ -92,8 +92,8 @@ struct StripJob {
     uint32_t frame       = 0u;
 };
 
-// Explicit core 1 stack (2048 bytes, 4-byte aligned).
-uint32_t g_core1_stack[512]{};
+// Explicit core 1 stack (2048 bytes). The SDK does not align it, and Arm needs 8 bytes.
+alignas(8) uint32_t g_core1_stack[512]{};
 StripJob g_core1_job{};
 
 void core1Entry()

@@ -905,6 +905,25 @@ TEST(PicoSdkPwmBacklight, EndDoesNotStopSliceOrClobberSiblingChannel)
     EXPECT_FALSE(fakeGpioPins()[12].out_level);
 }
 
+TEST(PicoSdkPwmBacklight, BeginClearsOnlyItsOwnInversion)
+{
+    constexpr uint32_t kBoth = PWM_CH0_CSR_A_INV_BITS | PWM_CH0_CSR_B_INV_BITS;
+    for (const unsigned int pin : {12u, 13u}) {
+        clockHz() = 125000000u;
+        resetTime();
+        resetGpio();
+        resetPwm();
+        pwm_hw->slice[6].csr = kBoth;
+
+        lhal::v2::Hal hal{};
+        ASSERT_TRUE(hal.begin().has_value());
+        lhal::v2::variants::frameworks::picosdk::display::PwmBacklight bl{};
+        ASSERT_EQ(bl.begin(hal.Gpio, static_cast<lhal::v2::types::gpio_number_t>(pin)), LHAL_IF_V2_OK);
+        EXPECT_EQ(pwm_hw->slice[6].csr, pin == 12u ? PWM_CH0_CSR_B_INV_BITS : PWM_CH0_CSR_A_INV_BITS);
+        bl.end();
+    }
+}
+
 TEST(PicoSdkBoards, StripSessionTwoStripBorrowAndOrderedCommit)
 {
     using Board = lhal::v2::boards::pimoroni::PicoSystem;

@@ -2,7 +2,12 @@
 #ifndef LHAL_TEST_FAKE_HARDWARE_PWM_H_
 #define LHAL_TEST_FAKE_HARDWARE_PWM_H_
 
+#include <hardware/dma.h>  // hw_clear_bits()
+
 #include <cstdint>
+
+#define PWM_CH0_CSR_A_INV_BITS 0x00000004u
+#define PWM_CH0_CSR_B_INV_BITS 0x00000008u
 
 enum pwm_clkdiv_mode {
     PWM_DIV_FREE_RUNNING = 0,
@@ -39,6 +44,18 @@ inline FakePwmSlice* fakePwmSlices()
     return s_slices;
 }
 
+// Only the inversion bits of csr are modeled.
+struct FakePwmHw {
+    struct {
+        uint32_t csr = 0u;
+    } slice[kFakePwmSliceCount];
+};
+inline FakePwmHw* fakePwmHw()
+{
+    static FakePwmHw s_hw{};
+    return &s_hw;
+}
+
 using PwmLevelHook = void (*)(unsigned int slice, unsigned int chan, uint16_t level);
 
 inline PwmLevelHook& pwmLevelHook()
@@ -52,11 +69,14 @@ inline void resetPwm()
     pwmLevelHook() = nullptr;
     auto* slices   = fakePwmSlices();
     for (unsigned int i = 0u; i < kFakePwmSliceCount; ++i) {
-        slices[i] = FakePwmSlice{};
+        slices[i]                 = FakePwmSlice{};
+        fakePwmHw()->slice[i].csr = 0u;
     }
 }
 
 }  // namespace lhal_fake_pico
+
+#define pwm_hw (lhal_fake_pico::fakePwmHw())
 
 inline unsigned int pwm_gpio_to_slice_num(unsigned int gpio)
 {

@@ -24,8 +24,13 @@ namespace lhal::v2::variants::frameworks::picosdk::display {
 /// - Each PWM slice is shared by two GPIO pins (`(gpio >> 1) & 7` on RP2040;
 ///   plus slices 8..11 on RP2350B). If user code uses the sibling pin on the
 ///   same slice, both channels share the slice frequency (`div` and `wrap`).
+///   `begin()` also puts the slice in free-running, trailing-edge mode.
 ///   `end()` only drives this pin off and clears its own channel; it does not
-///   disable the slice so the sibling channel keeps running.
+///   disable the slice so the sibling channel keeps running. A pin 16 numbers
+///   away can share the same channel: do not use both for PWM.
+/// - A running slice takes a new level at the end of its period. `begin()` on
+///   such a slice can show the channel's previous level for up to one period
+///   (50 us at 20 kHz).
 /// - The divider and wrap are calculated once in `begin()` from
 ///   `clock_get_hz(clk_sys)`. Changing `clk_sys` afterwards scales the output
 ///   frequency proportionally without automatic recalculation.
@@ -84,6 +89,8 @@ public:
 
         const uint16_t off_cc = active_high ? 0u : static_cast<uint16_t>(wrap + 1u);
         pwm_set_chan_level(slice, chan, off_cc);
+        // An earlier user may have left this channel inverted. Keep the sibling's setting.
+        ::hw_clear_bits(&pwm_hw->slice[slice].csr, chan == 0u ? PWM_CH0_CSR_A_INV_BITS : PWM_CH0_CSR_B_INV_BITS);
         pwm_set_enabled(slice, true);
         gpio_set_function(gpio_num, GPIO_FUNC_PWM);
 
