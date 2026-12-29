@@ -10,6 +10,7 @@ on:
       - 'src/**'
       - 'impl/**'
       - 'examples/v2/Test/build_test/**'
+      - 'examples/v2/PicoSdk/**'
       - 'test/pico_sdk_build/**'
       - 'CMakeLists.txt'
       - '.github/workflows/PicoSdkBuild.yml'
@@ -39,6 +40,7 @@ jobs:
         board:
           - pico
           - pico2
+          - pimoroni_picosystem
     steps:
       - uses: actions/checkout@v6
 
@@ -65,7 +67,7 @@ jobs:
         run: |
           git clone --depth 1 --branch "${PICO_SDK_VERSION}" https://github.com/raspberrypi/pico-sdk.git "${RUNNER_TEMP}/pico-sdk"
 
-      - name: Configure and build BuildTest (${{ matrix.board }})
+      - name: Configure and build targets (${{ matrix.board }})
         env:
           PICO_SDK_PATH: ${{ runner.temp }}/pico-sdk
         run: |

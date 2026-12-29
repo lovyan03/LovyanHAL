@@ -48,6 +48,7 @@ namespace lhal_fake_pico {
 struct FakeSpiState {
     bool initialized          = false;
     uint32_t baudrate         = 0;
+    uint32_t baud_at_first_tx = 0;
     uint32_t set_baud_calls   = 0;
     uint32_t set_format_calls = 0;
     spi_cpol_t cpol           = SPI_CPOL_0;
@@ -59,15 +60,31 @@ struct FakeSpiState {
     bool auto_finish_busy     = true;
     uint32_t busy_polls       = 0;
     int visible_clk_pin       = -1;  // when set, wire_bytes counts what this pin shows
+    int dc_pin                = -1;  // when set, tx_dc_log records (byte, dc_level)
     size_t wire_bytes         = 0;
     uint32_t tail_polls       = 0;  // polls until the clock tail after a read ends
+    struct SpiByte {
+        uint8_t value = 0u;
+        bool dc       = false;
+    };
+    using SpiTxHook   = void (*)(uint8_t value, bool dc);
+    SpiTxHook tx_hook = nullptr;
     std::vector<uint8_t> tx_log;
+    std::vector<SpiByte> tx_dc_log;
     std::deque<uint8_t> rx_wire;
     std::deque<uint8_t> rx_fifo;
 
     void pushTxByte(uint8_t b, bool leave_in_rx_fifo)
     {
+        if (tx_log.empty()) baud_at_first_tx = baudrate;
         tx_log.push_back(b);
+        if (dc_pin >= 0 && static_cast<unsigned int>(dc_pin) < NUM_BANK0_GPIOS) {
+            const bool dc = fakeGpioPins()[dc_pin].out_level;
+            tx_dc_log.push_back({b, dc});
+            if (tx_hook != nullptr) {
+                tx_hook(b, dc);
+            }
+        }
         if (visible_clk_pin >= 0 && fakeGpioPins()[visible_clk_pin].func == GPIO_FUNC_SPI) ++wire_bytes;
         uint8_t rx = 0xA5u;
         if (!rx_wire.empty()) {

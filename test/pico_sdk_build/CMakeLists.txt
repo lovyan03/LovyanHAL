@@ -30,3 +30,25 @@ target_link_libraries(lovyanhal_build_test PRIVATE
     lovyan_hal
     pico_stdlib
 )
+
+if(PICO_BOARD STREQUAL "pico2")
+    add_executable(lovyanhal_board_demo_rp2350_touch_lcd_2
+        "${LOVYANHAL_ROOT}/examples/v2/PicoSdk/BoardDemo/main.cpp"
+    )
+    target_compile_definitions(lovyanhal_board_demo_rp2350_touch_lcd_2 PRIVATE LHAL_BOARD_RP2350_TOUCH_LCD_2=1)
+    target_compile_options(lovyanhal_board_demo_rp2350_touch_lcd_2 PRIVATE -Wall -Wextra)
+    target_link_libraries(lovyanhal_board_demo_rp2350_touch_lcd_2 PRIVATE
+        lovyan_hal
+        pico_stdlib
+    )
+elseif(PICO_BOARD STREQUAL "pimoroni_picosystem")
+    add_executable(lovyanhal_board_demo_picosystem
+        "${LOVYANHAL_ROOT}/examples/v2/PicoSdk/BoardDemo/main.cpp"
+    )
+    target_compile_definitions(lovyanhal_board_demo_picosystem PRIVATE LHAL_BOARD_PICOSYSTEM=1)
+    target_compile_options(lovyanhal_board_demo_picosystem PRIVATE -Wall -Wextra)
+    target_link_libraries(lovyanhal_board_demo_picosystem PRIVATE
+        lovyan_hal
+        pico_stdlib
+    )
+endif()

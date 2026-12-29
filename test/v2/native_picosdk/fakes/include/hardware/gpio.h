@@ -28,6 +28,7 @@ struct FakeGpioPin {
     uint32_t dir_calls      = 0;
     bool saw_high_glitch    = false;
     bool saw_low_while_out  = false;
+    bool fast_slew          = false;
     bool input_enabled      = false;
     bool oe_forced          = false;  // GPIO_OVERRIDE_HIGH on the output enable
 };
@@ -38,9 +39,18 @@ inline FakeGpioPin* fakeGpioPins()
     return s_pins;
 }
 
+using PinEventHook = void (*)(unsigned int gpio, bool is_put, bool value, bool dir_out);
+
+inline PinEventHook& gpioEventHook()
+{
+    static PinEventHook s_hook = nullptr;
+    return s_hook;
+}
+
 inline void resetGpio()
 {
-    auto* pins = fakeGpioPins();
+    gpioEventHook() = nullptr;
+    auto* pins      = fakeGpioPins();
     for (unsigned int i = 0; i < NUM_BANK0_GPIOS; ++i) {
         pins[i] = FakeGpioPin{};
     }
@@ -70,6 +80,18 @@ inline bool gpio_get_out_level(unsigned int gpio)
     return gpio < NUM_BANK0_GPIOS && lhal_fake_pico::fakeGpioPins()[gpio].out_level;
 }
 
+enum gpio_slew_rate { GPIO_SLEW_RATE_SLOW = 0, GPIO_SLEW_RATE_FAST = 1 };
+enum gpio_drive_strength { GPIO_DRIVE_STRENGTH_4MA = 1, GPIO_DRIVE_STRENGTH_8MA = 2 };
+
+inline void gpio_set_slew_rate(unsigned int gpio, gpio_slew_rate slew)
+{
+    if (gpio < NUM_BANK0_GPIOS) lhal_fake_pico::fakeGpioPins()[gpio].fast_slew = slew == GPIO_SLEW_RATE_FAST;
+}
+
+inline void gpio_set_drive_strength(unsigned int, gpio_drive_strength)
+{
+}
+
 inline void gpio_deinit(unsigned int gpio)
 {
     gpio_set_function(gpio, GPIO_FUNC_NULL);
@@ -84,6 +106,9 @@ inline void gpio_set_dir(unsigned int gpio, bool out)
     }
     p.dir_out = out;
     ++p.dir_calls;
+    if (auto* hook = lhal_fake_pico::gpioEventHook()) {
+        hook(gpio, false, p.out_level, p.dir_out);
+    }
 }
 
 inline void gpio_put(unsigned int gpio, bool value)
@@ -95,6 +120,9 @@ inline void gpio_put(unsigned int gpio, bool value)
     }
     p.out_level = value;
     ++p.put_calls;
+    if (auto* hook = lhal_fake_pico::gpioEventHook()) {
+        hook(gpio, true, p.out_level, p.dir_out);
+    }
 }
 
 // Mirrors real hardware/gpio.h: gpio_get reads the pad input state, not the
