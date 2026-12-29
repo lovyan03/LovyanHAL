@@ -79,7 +79,9 @@
 // include layout (<freertos/FreeRTOS.h>) because the Task implementation
 // uses Espressif extensions (xTaskCreatePinnedToCore). When a portable
 // FreeRTOS backend is added, widen this to also match <FreeRTOS.h>.
-#if __has_include(<freertos/FreeRTOS.h>)
+// The header alone does not identify ESP-IDF: arduino-pico ships one at the
+// same path that is an #error unless the sketch opts in to FreeRTOS.
+#if (!defined(ARDUINO) || defined(ESP_PLATFORM)) && __has_include(<freertos/FreeRTOS.h>)
 #define LHAL_FRAMEWORK_HAS_FREERTOS 1
 #else
 #define LHAL_FRAMEWORK_HAS_FREERTOS 0
