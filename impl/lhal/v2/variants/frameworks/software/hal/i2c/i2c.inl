@@ -1252,6 +1252,10 @@ result_t<void> Bus_software::init(const IBusConfig& config)
         }
         return mode;
     };
+    // Preload open-drain latches high before switching directions to avoid a
+    // spurious low glitch (START/STOP) on an idle bus.
+    _pin_scl.writeHigh();
+    _pin_sda.writeHigh();
     auto mode = configureLine(_pin_scl);
     if (!mode.has_value()) {
         (void)teardown();
@@ -1262,11 +1266,32 @@ result_t<void> Bus_software::init(const IBusConfig& config)
         (void)teardown();
         return mode;
     }
-    _pin_scl.writeLow();
-    _pin_sda.writeLow();
-    _pin_scl.writeHigh();
     lhal::v2::runtime::delayUs(5);
-    _pin_sda.writeHigh();
+    // If a slave was cut off mid-read and holds SDA low while SCL is free,
+    // clock it until it releases SDA (up to 9 clocks) and end with START+STOP.
+    // Leave already-released lines idle without emitting an extra clock or STOP.
+    if (!_pin_sda.read() && _pin_scl.read()) {
+        constexpr uint32_t kHalfPeriodUs = 5;  // 100 kHz
+        constexpr int kMaxClocks         = 9;  // Eight data bits plus ACK.
+        bool scl_dropped                 = false;
+        for (int i = 0; i < kMaxClocks && !_pin_sda.read(); ++i) {
+            _pin_scl.writeLow();
+            lhal::v2::runtime::delayUs(kHalfPeriodUs);
+            _pin_scl.writeHigh();
+            lhal::v2::runtime::delayUs(kHalfPeriodUs);
+            if (!_pin_scl.read()) {
+                scl_dropped = true;
+                break;  // Clock held low externally: stop without START+STOP.
+            }
+        }
+        if (!scl_dropped && _pin_sda.read() && _pin_scl.read()) {
+            // The high bit may be data; START+STOP with SCL high ends the read.
+            _pin_sda.writeLow();
+            lhal::v2::runtime::delayUs(kHalfPeriodUs);
+            _pin_sda.writeHigh();
+            lhal::v2::runtime::delayUs(kHalfPeriodUs);
+        }
+    }
     auto initialized = markInitializationSucceeded(false);
     if (!initialized.has_value()) {
         (void)teardown();

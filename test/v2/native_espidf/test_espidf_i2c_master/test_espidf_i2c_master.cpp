@@ -561,6 +561,111 @@ i2c::BusConfig wiring(int scl, int sda)
     return cfg;
 }
 
+TEST(EspidfI2cMaster, InitClocksTargetOffHeldSda)
+{
+    i2cMaster = {};
+    HeldSda held{4};
+    i2c::Bus_espidf bus;
+    auto initialized = bus.init(wiring(1, 2));
+    ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+    EXPECT_EQ(HeldSda::clocks(), 4u);
+    const auto& t = lhal_hostharness::gpioLevelTrace;
+    ASSERT_FALSE(t.overflowed);
+    ASSERT_GE(t.count, 3u);
+    EXPECT_EQ(t.writes[t.count - 3], (lhal_hostharness::GpioLevelWrite{1, 1, false}));
+    EXPECT_EQ(t.writes[t.count - 2], (lhal_hostharness::GpioLevelWrite{2, 0, false}));
+    EXPECT_EQ(t.writes[t.count - 1], (lhal_hostharness::GpioLevelWrite{2, 1, false}));
+    EXPECT_TRUE(bus.close().has_value());
+}
+
+TEST(EspidfI2cMaster, InitLeavesReleasedLinesAlone)
+{
+    i2cMaster                      = {};
+    lhal_hostharness::i2cLineLevel = 1;
+    lhal_hostharness::gpioLevelTrace.arm();
+    i2c::Bus_espidf bus;
+    auto initialized = bus.init(wiring(1, 2));
+    ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+    EXPECT_EQ(lhal_hostharness::gpioLevelTrace.count, 0u);
+    lhal_hostharness::gpioLevelTrace.disarm();
+    EXPECT_TRUE(bus.close().has_value());
+}
+
+TEST(EspidfI2cMaster, InitSkipsClockingWhenSclHeldLow)
+{
+    i2cMaster                      = {};
+    lhal_hostharness::i2cLineLevel = 0;
+    lhal_hostharness::gpioLevelTrace.arm();
+    i2c::Bus_espidf bus;
+    auto initialized = bus.init(wiring(1, 2));
+    ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+    EXPECT_EQ(lhal_hostharness::gpioLevelTrace.count, 0u);
+    lhal_hostharness::gpioLevelTrace.disarm();
+    lhal_hostharness::i2cLineLevel = 1;
+    EXPECT_TRUE(bus.close().has_value());
+}
+
+TEST(EspidfI2cMaster, InitRejectsExpanderAndInputOnlyPinsBeforeGpioTouch)
+{
+    i2cMaster                           = {};
+    size_t dir_calls                    = 0;
+    lhal_hostharness::gpioDirectionHook = [](int, gpio_mode_t) {};
+    static size_t* s_dir_calls          = nullptr;
+    s_dir_calls                         = &dir_calls;
+    lhal_hostharness::gpioDirectionHook = [](int, gpio_mode_t) { ++(*s_dir_calls); };
+    lhal_hostharness::gpioLevelTrace.arm();
+
+    {
+        i2c::Bus_espidf bus;
+        auto expander = bus.init(wiring(1, lhal::v2::types::makeGpioNumber(1, 0)));
+        ASSERT_FALSE(expander.has_value());
+        EXPECT_EQ(expander.error(), error::error_t::INVALID_ARGUMENT);
+    }
+    {
+        lhal_hostharness::gpioInputOnlyMask = 1ULL << 34;
+        i2c::Bus_espidf bus;
+        auto input_only = bus.init(wiring(1, 34));
+        ASSERT_FALSE(input_only.has_value());
+        EXPECT_EQ(input_only.error(), error::error_t::INVALID_ARGUMENT);
+        lhal_hostharness::gpioInputOnlyMask = 0;
+    }
+
+    EXPECT_EQ(dir_calls, 0u);
+    EXPECT_EQ(lhal_hostharness::gpioLevelTrace.count, 0u);
+    lhal_hostharness::gpioDirectionHook = nullptr;
+    lhal_hostharness::gpioLevelTrace.disarm();
+}
+
+TEST(EspidfI2cMaster, InitSkipsStopWhenSclDropsBeforeLoop)
+{
+    i2cMaster                     = {};
+    static size_t scl_reads       = 0;
+    static size_t sda_reads       = 0;
+    scl_reads                     = 0;
+    sda_reads                     = 0;
+    lhal_hostharness::i2cLineHook = [](int pin) {
+        if (pin == 1) {
+            const size_t n = scl_reads++;
+            return n == 0 ? 1 : 0;  // SCL High on initial sample, then Low before loop.
+        }
+        const size_t n = sda_reads++;
+        return n == 0 ? 0 : 1;  // SDA Low on initial sample, then High before loop.
+    };
+    lhal_hostharness::gpioLevelTrace.arm();
+    i2c::Bus_espidf bus;
+    auto initialized = bus.init(wiring(1, 2));
+    ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+    lhal_hostharness::i2cLineHook = nullptr;
+    const auto& t                 = lhal_hostharness::gpioLevelTrace;
+    size_t sda_low_writes         = 0;
+    for (size_t i = 0; i < t.count; ++i) {
+        if (t.writes[i].pin == 2 && t.writes[i].level == 0) ++sda_low_writes;
+    }
+    EXPECT_EQ(sda_low_writes, 0u);
+    lhal_hostharness::gpioLevelTrace.disarm();
+    EXPECT_TRUE(bus.close().has_value());
+}
+
 #if !defined(LHAL_TEST_ESPIDF_I2C_MASTER_TWO_HP)
 // ---- Borrowed master-bus handle ---------------------------------------------
 // The host's portable I2C provider is not the ESP-IDF one; the borrowed
@@ -791,6 +896,18 @@ TEST(EspidfI2cNative, BackendWithoutALocalDomainIsUnsupported)
     EXPECT_EQ(errorOf(acquired), error::error_t::UNSUPPORTED);
     EXPECT_EQ(remote_like.calls, 0u);
 }
+
+TEST(EspidfI2cNative, BorrowedAttachLeavesHeldSdaAlone)
+{
+    i2cMaster = {};
+    ::i2c_master_bus_t sdk_bus;
+    HeldSda held{4};
+    i2c::Bus_espidf by_handle;
+    ASSERT_EQ(errorOf(by_handle.adoptBorrowedNative(&sdk_bus, wiring(1, 2))), error::error_t::OK);
+    EXPECT_EQ(HeldSda::clocks(), 0u);
+    EXPECT_EQ(lhal_hostharness::gpioLevelTrace.count, 0u);
+    EXPECT_TRUE(by_handle.close().has_value());
+}
 #endif
 #endif
 }  // namespace
@@ -932,5 +1049,87 @@ TEST(EspidfI2cMaster, Gen4FaultVerifiesLinesAndRecoversOnNextAccess)
     auto ok = h.transfer();
     EXPECT_TRUE(ok.has_value()) << error::toString(lhal_test_support::resultOperation(ok));
     EXPECT_EQ(h.accessor.context().runtime.ending, bus::EndState::Released);
+}
+
+TEST(EspidfI2cMaster, Gen4InitClocksTargetOffHeldSdaAndSkipsIdleOrLowScl)
+{
+    i2cMaster                      = {};
+    lhal_hostharness::i2cLineLevel = 1;
+    lhal_hostharness::gpioLevelTrace.arm();
+    i2c::BusConfig cfg;
+    cfg.pin_scl = static_cast<lhal::v2::types::gpio_number_t>(1);
+    cfg.pin_sda = static_cast<lhal::v2::types::gpio_number_t>(2);
+    {
+        i2c::Bus_espidf idle_bus;
+        ASSERT_TRUE(idle_bus.init(cfg).has_value());
+        EXPECT_EQ(lhal_hostharness::gpioLevelTrace.count, 0u);
+        ASSERT_TRUE(idle_bus.close().has_value());
+    }
+    {
+        lhal_hostharness::i2cLineLevel = 0;
+        i2c::Bus_espidf low_scl_bus;
+        ASSERT_TRUE(low_scl_bus.init(cfg).has_value());
+        EXPECT_EQ(lhal_hostharness::gpioLevelTrace.count, 0u);
+        ASSERT_TRUE(low_scl_bus.close().has_value());
+    }
+    {
+        lhal_hostharness::i2cLineLevel = 1;
+        lhal_hostharness::i2cLineHook  = [](int pin) {
+            if (pin != 2) return 1;
+            size_t clocks = 0;
+            uint32_t scl  = 1;
+            const auto& t = lhal_hostharness::gpioLevelTrace;
+            for (size_t i = 0; i < t.count; ++i) {
+                if (t.writes[i].pin != 1) continue;
+                if (scl == 0 && t.writes[i].level == 1) ++clocks;
+                scl = t.writes[i].level;
+            }
+            return clocks < 3u ? 0 : 1;
+        };
+        i2c::Bus_espidf held_bus;
+        ASSERT_TRUE(held_bus.init(cfg).has_value());
+        lhal_hostharness::i2cLineHook = nullptr;
+        const auto& t                 = lhal_hostharness::gpioLevelTrace;
+        size_t clocks                 = 0;
+        uint32_t scl                  = 1;
+        for (size_t i = 0; i < t.count; ++i) {
+            if (t.writes[i].pin != 1) continue;
+            if (scl == 0 && t.writes[i].level == 1) ++clocks;
+            scl = t.writes[i].level;
+        }
+        EXPECT_EQ(clocks, 3u);
+        ASSERT_GE(t.count, 3u);
+        EXPECT_EQ(t.writes[t.count - 3], (lhal_hostharness::GpioLevelWrite{1, 1, false}));
+        EXPECT_EQ(t.writes[t.count - 2], (lhal_hostharness::GpioLevelWrite{2, 0, false}));
+        EXPECT_EQ(t.writes[t.count - 1], (lhal_hostharness::GpioLevelWrite{2, 1, false}));
+        ASSERT_TRUE(held_bus.close().has_value());
+    }
+    {
+        size_t dir_calls                    = 0;
+        static size_t* s_dir_calls          = nullptr;
+        s_dir_calls                         = &dir_calls;
+        lhal_hostharness::gpioDirectionHook = [](int, gpio_mode_t) { ++(*s_dir_calls); };
+        const size_t base_writes            = lhal_hostharness::gpioLevelTrace.count;
+        i2c::BusConfig exp_cfg;
+        exp_cfg.pin_scl = static_cast<lhal::v2::types::gpio_number_t>(1);
+        exp_cfg.pin_sda = lhal::v2::types::makeGpioNumber(1, 0);
+        i2c::Bus_espidf exp_bus;
+        auto exp_res = exp_bus.init(exp_cfg);
+        ASSERT_FALSE(exp_res.has_value());
+        EXPECT_EQ(exp_res.error(), error::error_t::INVALID_ARGUMENT);
+        lhal_hostharness::gpioInputOnlyMask = 1ULL << 34;
+        i2c::BusConfig in_cfg;
+        in_cfg.pin_scl = static_cast<lhal::v2::types::gpio_number_t>(1);
+        in_cfg.pin_sda = static_cast<lhal::v2::types::gpio_number_t>(34);
+        i2c::Bus_espidf in_bus;
+        auto in_res = in_bus.init(in_cfg);
+        ASSERT_FALSE(in_res.has_value());
+        EXPECT_EQ(in_res.error(), error::error_t::INVALID_ARGUMENT);
+        lhal_hostharness::gpioInputOnlyMask = 0;
+        lhal_hostharness::gpioDirectionHook = nullptr;
+        EXPECT_EQ(dir_calls, 0u);
+        EXPECT_EQ(lhal_hostharness::gpioLevelTrace.count, base_writes);
+    }
+    lhal_hostharness::gpioLevelTrace.disarm();
 }
 #endif

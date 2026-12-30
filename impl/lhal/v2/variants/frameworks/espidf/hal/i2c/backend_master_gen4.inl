@@ -10,6 +10,7 @@
 #include "lhal/v2/variants/frameworks/espidf/detail/esp_err_map.hpp"
 #include "lhal/v2/variants/frameworks/espidf/hal/i2c/detail/port_ledger.hpp"
 #include "lhal/v2/variants/frameworks/espidf/hal/i2c/master_stall_limit.hpp"
+#include "backend_master_sda_release.inl"
 #include <soc/i2c_reg.h>
 #if __has_include(<soc/soc.h>)
 #include <soc/soc.h>
@@ -95,7 +96,8 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
             return lhal::v2::make_unexpected(init_allowed.error());
         }
     }
-    if (config.pin_scl < 0 || config.pin_sda < 0) {
+    if (!::lhal::v2::variants::frameworks::espidf::hal::i2c::detail::isValidOutputMcuPin(config.pin_scl) ||
+        !::lhal::v2::variants::frameworks::espidf::hal::i2c::detail::isValidOutputMcuPin(config.pin_sda)) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     // Tear down the previous driver while `_port` still names the OLD port;
@@ -124,18 +126,31 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
     conf.master.clk_speed = 100000;
     conf.clk_flags        = 0;
 
-    auto status = ::i2c_param_config(_port, &conf);
-    auto mapped = impl_espidf_gen4::mapEspErr(status);
-    if (error::isError(mapped)) {
-        ::lhal::v2::variants::frameworks::espidf::detail::logDriverSetupFailure("i2c_param_config", status, mapped);
-        detail_espidf_i2c_slave::releasePort(static_cast<int8_t>(_port));
-        _port_claimed = false;
-        return lhal::v2::make_unexpected(mapped);
+    ::esp_err_t status    = ESP_OK;
+    error::error_t mapped = error::error_t::OK;
+    const char* failed_fn = nullptr;
+    {
+        ::lhal::v2::variants::frameworks::espidf::hal::i2c::detail::ScopedSdaReleaseGuard sda_guard;
+        sda_guard.release(_config.pin_scl, _config.pin_sda);
+        status = ::i2c_param_config(_port, &conf);
+        mapped = impl_espidf_gen4::mapEspErr(status);
+        if (error::isError(mapped)) {
+            failed_fn = "i2c_param_config";
+        } else {
+            status = ::i2c_driver_install(_port, I2C_MODE_MASTER, 0, 0, 0);
+            mapped = impl_espidf_gen4::mapEspErr(status);
+            if (error::isError(mapped)) {
+                // Known legacy IDF limitation: public API provides no undo for
+                // i2c_hw_enable() or non-symmetric input routes installed by
+                // i2c_param_config(); sda_guard still restores the pin mux.
+                failed_fn = "i2c_driver_install";
+            } else {
+                sda_guard.dismiss();
+            }
+        }
     }
-    status = ::i2c_driver_install(_port, I2C_MODE_MASTER, 0, 0, 0);
-    mapped = impl_espidf_gen4::mapEspErr(status);
-    if (error::isError(mapped)) {
-        ::lhal::v2::variants::frameworks::espidf::detail::logDriverSetupFailure("i2c_driver_install", status, mapped);
+    if (failed_fn != nullptr) {
+        ::lhal::v2::variants::frameworks::espidf::detail::logDriverSetupFailure(failed_fn, status, mapped);
         detail_espidf_i2c_slave::releasePort(static_cast<int8_t>(_port));
         _port_claimed = false;
         return lhal::v2::make_unexpected(mapped);
