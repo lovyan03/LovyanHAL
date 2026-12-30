@@ -68,10 +68,10 @@ public:
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_       = {};
+        brightness_      = {};
         backlight_token_ = 0u;
         backlight_level_ = 0u;
         touch_handle_    = {};
@@ -173,7 +173,7 @@ private:
         return LHAL_IF_V2_OK;
     }
 
-    static constexpr display::BacklightOps kBacklightOps = {
+    static constexpr display::BrightnessOps kBrightnessOps = {
         &CoreP4X::opSetBacklightLevel,
         &CoreP4X::opGetBacklightLevel,
     };
@@ -237,7 +237,7 @@ private:
         panel_kind_      = PanelKind::St7102;
         backlight_token_ = display::detail::nextToken();
         backlight_level_ = 0u;
-        backlight_       = display::BacklightHandle{this, &kBacklightOps, backlight_token_};
+        brightness_      = display::BrightnessHandle{this, &kBrightnessOps, backlight_token_};
         return res;
     }
 
@@ -404,13 +404,13 @@ private:
                          &variants::frameworks::espidf::display::espPpaFallbackCacheSync);
 
         EspLcdDisplayConfig disp_cfg(dpi_panel_, kScreenW, kScreenH, lhal_if_v2_pixel_format_rgb565_le());
-        disp_cfg.setDirectFb(framebuffer_).setBlitter(blitter_->handle());
+        disp_cfg.setDirectFb(framebuffer_).setBlitter(blitter_->handle()).setBrightness(brightness_);
         const lhal_if_v2_status_t dst = display_device_.begin(disp_cfg);
         if (dst != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "EspLcdDisplay::begin err=%d", static_cast<int>(dst));
             return false;
         }
-        const auto bl_rc = backlight_.setLevel(kDefaultBacklightLevel);
+        const auto bl_rc = brightness_.setLevel(kDefaultBacklightLevel);
         if (bl_rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "backlight setLevel err=%d", static_cast<int>(bl_rc));
         }

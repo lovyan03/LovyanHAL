@@ -142,10 +142,10 @@ public:
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_ = {};
+        brightness_ = {};
         backlight_dev_.end();
         touch_handle_ = {};
         touch_gt911_.end();
@@ -274,7 +274,7 @@ private:
             std::snprintf(last_error_, sizeof(last_error_), "backlight.begin err=%d", static_cast<int>(bl_st));
             return make_unexpected(static_cast<error::error_t>(bl_st));
         }
-        backlight_ = backlight_dev_.handle();
+        brightness_ = backlight_dev_.handle();
 
         auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(
             hal.I2C, i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl), i2c_owned_);
@@ -525,14 +525,14 @@ private:
                          &variants::frameworks::espidf::display::espPpaFallbackCacheSync);
 
         EspLcdDisplayConfig disp_cfg(dpi_panel_, kScreenW, kScreenH, lhal_if_v2_pixel_format_rgb565_le());
-        disp_cfg.setDirectFb(framebuffer_).setBlitter(blitter_->handle());
+        disp_cfg.setDirectFb(framebuffer_).setBlitter(blitter_->handle()).setBrightness(brightness_);
         const lhal_if_v2_status_t dst = display_device_.begin(disp_cfg);
         if (dst != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "EspLcdDisplay::begin err=%d", static_cast<int>(dst));
             releaseDisplayResources();
             return false;
         }
-        const auto bl_rc = backlight_.setLevel(kDefaultBacklightLevel);
+        const auto bl_rc = brightness_.setLevel(kDefaultBacklightLevel);
         if (bl_rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "backlight setLevel err=%d", static_cast<int>(bl_rc));
         }

@@ -398,7 +398,7 @@ TEST(SpiPanelResources, GpioBacklightHandleLifecycle)
     v2::Hal hal{domain};
     ASSERT_TRUE(hal.begin().has_value());
 
-    v2::display::BacklightHandle empty;
+    v2::display::BrightnessHandle empty;
     uint16_t lvl = 123u;
     EXPECT_FALSE(empty.valid());
     EXPECT_EQ(empty.setLevel(100u), LHAL_IF_V2_CLOSED);
@@ -449,7 +449,7 @@ TEST(SpiPanelResources, AttachAndSinglePurposeApisAndBacklightDelegation)
         .setGpio(&domain.gpio())
         .setBgrOrder(true)
         .setInvertColor(true)
-        .setBacklight(bl.handle());
+        .setBrightness(bl.handle());
 
     PortableSpiDisplay disp;
     EXPECT_EQ(disp.softwareReset(), LHAL_IF_V2_CLOSED);
@@ -663,9 +663,9 @@ TEST(SpiPanelResources, ActiveLowBacklightAndMutualExclusionAndClosedMapping)
     ASSERT_TRUE(made.has_value());
     const v2::spi::BusHandle bus{made.value()};
 
-    // Reject specifying both pin_bl and BacklightHandle.
+    // Reject specifying both pin_bl and BrightnessHandle.
     SpiPanelConfig both_cfg = SpiPanelConfig::withDcPin(15, 320u, 240u);
-    both_cfg.setPinCs(5).setPinBl(kBl).setBacklight(h);
+    both_cfg.setPinCs(5).setPinBl(kBl).setBrightness(h);
     PortableSpiDisplay disp;
     EXPECT_EQ(disp.attach(bus, both_cfg), LHAL_IF_V2_INVALID_ARGUMENT);
     EXPECT_EQ(disp.begin(bus, both_cfg), LHAL_IF_V2_INVALID_ARGUMENT);
@@ -681,9 +681,9 @@ TEST(SpiPanelResources, ActiveLowBacklightAndMutualExclusionAndClosedMapping)
     disp.end();
     EXPECT_TRUE(level(domain.gpio(), kBl));  // off after end()
 
-    // Ended BacklightHandle maps CLOSED -> IO_ERROR through EXT_POWER::set_brightness().
+    // Ended BrightnessHandle maps CLOSED -> IO_ERROR through EXT_POWER::set_brightness().
     SpiPanelConfig ext_bl_cfg = SpiPanelConfig::withDcPin(15, 320u, 240u);
-    ext_bl_cfg.setPinCs(5).setBacklight(h);
+    ext_bl_cfg.setPinCs(5).setBrightness(h);
     ASSERT_EQ(disp.attach(bus, ext_bl_cfg), LHAL_IF_V2_OK);
     bl.end();
     auto* power = disp.handle().extPower();
@@ -890,8 +890,8 @@ TEST(Co5300AndAlignedFb, FramingAlignmentAndBacklight)
     EXPECT_EQ(panel.handle().fillRect({1u, 0u, 4u, 4u}, 0xFFFFu), LHAL_IF_V2_INVALID_ARGUMENT);
     EXPECT_EQ(panel.handle().fillRect({0u, 0u, 3u, 4u}, 0xFFFFu), LHAL_IF_V2_INVALID_ARGUMENT);
 
-    // BacklightHandle emits 0x51 with scaled byte.
-    auto bl = panel.backlightHandle();
+    // BrightnessHandle emits 0x51 with scaled byte.
+    auto bl = panel.brightnessHandle();
     ASSERT_TRUE(bl.valid());
     wire->recs.clear();
     ASSERT_EQ(bl.setLevel(41120u), LHAL_IF_V2_OK);  // ~0xA0

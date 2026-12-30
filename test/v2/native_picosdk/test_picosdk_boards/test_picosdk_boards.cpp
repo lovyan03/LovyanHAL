@@ -391,7 +391,7 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2InitOrderPinsTouchAndEnd)
     EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Ready);
     EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::Ready);
     EXPECT_EQ(board.displayCount(), 1u);
-    EXPECT_EQ(board.backlightCount(), 1u);
+    EXPECT_EQ(board.brightnessCount(), 1u);
     EXPECT_EQ(board.touchCount(), 1u);
     EXPECT_EQ(claimedDmaChannelCount(), 1u);
 
@@ -553,7 +553,7 @@ TEST(PicoSdkBoards, PicoSystemInitOrderPinsButtonsAndEnd)
     EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Ready);
     EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::NotStarted);
     EXPECT_EQ(board.displayCount(), 1u);
-    EXPECT_EQ(board.backlightCount(), 1u);
+    EXPECT_EQ(board.brightnessCount(), 1u);
     EXPECT_EQ(claimedDmaChannelCount(), 1u);
 
     // Pin assignments verified on fake GPIO against SDK header literals.

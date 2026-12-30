@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 //
-// Lightweight, platform-independent backlight abstraction independent of the
-// display instance so boards and display drivers can keep the backlight off
-// across power-up, reset, and initial framebuffer clear.
+// Backlight switched by a GPIO, independent of the display instance so boards and
+// display drivers can keep it off across power-up, reset, and initial framebuffer clear.
 #ifndef LHAL_V2_HAL_DISPLAY_BACKLIGHT_HPP_
 #define LHAL_V2_HAL_DISPLAY_BACKLIGHT_HPP_
 
+#include "brightness.hpp"
 #include "detail.hpp"
 #include "../../../../lhal_if/v2/common.h"
 #include "../gpio/group.hpp"
@@ -14,64 +14,6 @@
 #include <cstdint>
 
 namespace lhal::v2::display {
-
-/// Function table for a backlight provider bound to a `BacklightHandle`.
-/// Any non-zero `token` may be used to invalidate handles after provider `end()`.
-/// Providers must outlive all calls made through issued handles.
-struct BacklightOps {
-    lhal_if_v2_status_t (*set_level)(void* ctx, uint64_t token, uint16_t level) noexcept      = nullptr;
-    lhal_if_v2_status_t (*get_level)(void* ctx, uint64_t token, uint16_t* out_level) noexcept = nullptr;
-};
-
-/// Non-owning value handle representing one backlight output (`0..65535`).
-class BacklightHandle {
-public:
-    constexpr BacklightHandle() noexcept = default;
-    constexpr BacklightHandle(void* ctx_, const BacklightOps* ops_, uint64_t token_) noexcept
-        : ctx(ctx_), ops(ops_), token(token_)
-    {
-    }
-
-    constexpr bool valid() const noexcept
-    {
-        return ctx != nullptr && ops != nullptr && ops->set_level != nullptr && token != 0u;
-    }
-
-    constexpr explicit operator bool() const noexcept
-    {
-        return valid();
-    }
-
-    lhal_if_v2_status_t setLevel(uint16_t level) const noexcept
-    {
-        if (!valid()) {
-            return LHAL_IF_V2_CLOSED;
-        }
-        return ops->set_level(ctx, token, level);
-    }
-
-    /// Convenience wrapper over `setLevel()`. Does not remember the previous
-    /// brightness; pass the value saved from `getLevel()` as `on_level` to restore it.
-    lhal_if_v2_status_t setEnabled(bool on, uint16_t on_level = 65535u) const noexcept
-    {
-        return setLevel(on ? on_level : 0u);
-    }
-
-    lhal_if_v2_status_t getLevel(uint16_t& out) const noexcept
-    {
-        if (!valid()) {
-            return LHAL_IF_V2_CLOSED;
-        }
-        if (ops->get_level == nullptr) {
-            return LHAL_IF_V2_UNSUPPORTED;
-        }
-        return ops->get_level(ctx, token, &out);
-    }
-
-    void* ctx               = nullptr;
-    const BacklightOps* ops = nullptr;
-    uint64_t token          = 0u;
-};
 
 /// Simple digital GPIO backlight (non-zero level enables output).
 /// The `GPIOGroup` passed to `begin()` must outlive this `GpioBacklight`.
@@ -134,12 +76,12 @@ public:
         }
     }
 
-    BacklightHandle handle() noexcept
+    BrightnessHandle handle() noexcept
     {
         if (_token == 0u) {
-            return BacklightHandle{};
+            return BrightnessHandle{};
         }
-        return BacklightHandle{this, &kOps, _token};
+        return BrightnessHandle{this, &kOps, _token};
     }
 
 private:
@@ -168,7 +110,7 @@ private:
         return LHAL_IF_V2_OK;
     }
 
-    static constexpr BacklightOps kOps = {
+    static constexpr BrightnessOps kOps = {
         &GpioBacklight::opSetLevel,
         &GpioBacklight::opGetLevel,
     };

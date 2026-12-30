@@ -78,11 +78,11 @@ struct alignas(32) Fake : BoardDevices {
                 return d;
             }();
             display_ = lhal_if_v2_display_handle_t{this, &displayOps, 2};
-            static const lhal::v2::display::BacklightOps blOps{
+            static const lhal::v2::display::BrightnessOps blOps{
                 [](void*, uint64_t, uint16_t) noexcept -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; },
                 nullptr,
             };
-            backlight_   = lhal::v2::display::BacklightHandle{this, &blOps, 3};
+            brightness_  = lhal::v2::display::BrightnessHandle{this, &blOps, 3};
             board_id_    = 2u;
             pmic_kind_   = PmicKind::Axp192;
             panel_kind_  = PanelKind::Ili9342E;
@@ -241,12 +241,12 @@ TEST_F(Detection, DisplayOnlyBoardHasInvalidTouchForDisplay)
     EXPECT_EQ(board.boardId(), 2u);
     EXPECT_EQ(board.pmicKind(), PmicKind::Axp192);
     EXPECT_EQ(board.panelKind(), PanelKind::Ili9342E);
-    EXPECT_EQ(board.backlightCount(), 1u);
-    EXPECT_TRUE(board.backlight(0).valid());
-    EXPECT_FALSE(board.backlight(1).valid());
-    EXPECT_TRUE(board.backlightForDisplay(0).valid());
-    EXPECT_FALSE(board.backlightForDisplay(1).valid());
-    EXPECT_EQ(board.backlight(0).setLevel(1000u), LHAL_IF_V2_OK);
+    EXPECT_EQ(board.brightnessCount(), 1u);
+    EXPECT_TRUE(board.brightness(0).valid());
+    EXPECT_FALSE(board.brightness(1).valid());
+    EXPECT_TRUE(board.brightnessForDisplay(0).valid());
+    EXPECT_FALSE(board.brightnessForDisplay(1).valid());
+    EXPECT_EQ(board.brightness(0).setLevel(1000u), LHAL_IF_V2_OK);
     EXPECT_TRUE(board.display(0).valid());
     EXPECT_FALSE(board.touch(0).valid());
     EXPECT_FALSE(board.touchForDisplay(0).valid());

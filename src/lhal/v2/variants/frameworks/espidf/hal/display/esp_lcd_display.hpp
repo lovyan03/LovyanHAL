@@ -9,6 +9,7 @@
 #ifndef LHAL_V2_VARIANTS_FRAMEWORKS_ESPIDF_HAL_DISPLAY_ESP_LCD_DISPLAY_HPP_
 #define LHAL_V2_VARIANTS_FRAMEWORKS_ESPIDF_HAL_DISPLAY_ESP_LCD_DISPLAY_HPP_
 
+#include "../../../../../hal/display/brightness.hpp"
 #include "../../../../../hal/display/detail.hpp"
 #include "../../../../../../../lhal_if/v2/image/blitter.hpp"
 #include "../../../../../../../lhal_if/v2/image/display_source.h"
@@ -96,6 +97,10 @@ struct EspLcdDisplayConfig {
     /// value of `on_color_trans_done`; call `portYIELD_FROM_ISR()` directly inside
     /// your callback when `xSemaphoreGiveFromISR` wakes a task to avoid 1-tick stalls.
     lhal_if_v2_status_t (*wait_done_cb)(void* user_ctx, uint32_t timeout_us) = nullptr;
+
+    /// Optional brightness output behind EXT_POWER::set_brightness(). It takes precedence over
+    /// `set_brightness_cb`, and `begin()` and `end()` leave its level alone.
+    lhal::v2::display::BrightnessHandle brightness{};
 
     /// Optional brightness control callback (0..65535 normalized level).
     lhal_if_v2_status_t (*set_brightness_cb)(void* user_ctx, uint16_t level) = nullptr;
@@ -312,6 +317,17 @@ struct EspLcdDisplayConfig {
     constexpr EspLcdDisplayConfig setWaitDoneCb(lhal_if_v2_status_t (*cb)(void*, uint32_t)) && noexcept
     {
         wait_done_cb = cb;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setBrightness(lhal::v2::display::BrightnessHandle v) & noexcept
+    {
+        brightness = v;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setBrightness(lhal::v2::display::BrightnessHandle v) && noexcept
+    {
+        brightness = v;
         return *this;
     }
 
@@ -1412,6 +1428,11 @@ private:
         auto* self = static_cast<EspLcdDisplay*>(ctx);
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
+        }
+        if (self->_cfg.brightness.valid()) {
+            const lhal_if_v2_status_t st = self->_cfg.brightness.setLevel(level);
+            // Do not report provider closure as display-handle closure.
+            return st == LHAL_IF_V2_CLOSED ? LHAL_IF_V2_IO_ERROR : st;
         }
         if (self->_cfg.set_brightness_cb == nullptr) {
             return LHAL_IF_V2_UNSUPPORTED;

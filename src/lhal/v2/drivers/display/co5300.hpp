@@ -9,7 +9,7 @@
 #ifndef LHAL_V2_DRIVERS_DISPLAY_CO5300_HPP_
 #define LHAL_V2_DRIVERS_DISPLAY_CO5300_HPP_
 
-#include "../../hal/display/backlight.hpp"
+#include "../../hal/display/brightness.hpp"
 #include "../../hal/display/detail.hpp"
 #include "../../hal/display/fill_pixels.hpp"
 #include "../../../../lhal_if/v2/image/display.hpp"
@@ -294,10 +294,10 @@ public:
     }
 
     /// Shares `_dev` with display transfers; call from the same task as drawing.
-    v2::display::BacklightHandle backlightHandle() noexcept
+    v2::display::BrightnessHandle brightnessHandle() noexcept
     {
-        if (_bl_token == 0u) return v2::display::BacklightHandle{};
-        return v2::display::BacklightHandle{this, &kBacklightOps, _bl_token};
+        if (_bl_token == 0u) return v2::display::BrightnessHandle{};
+        return v2::display::BrightnessHandle{this, &kBrightnessOps, _bl_token};
     }
 
     [[nodiscard]] lhal_if_v2_status_t begin(spi::BusHandle bus, const Co5300Config& cfg,
@@ -620,7 +620,7 @@ private:
         opGetInfo, opWriteRect, nullptr, opFillRect, opFlush, opQueryExt, nullptr, nullptr,
     };
 
-    static constexpr v2::display::BacklightOps kBacklightOps = {
+    static constexpr v2::display::BrightnessOps kBrightnessOps = {
         blSetLevel,
         blGetLevel,
     };

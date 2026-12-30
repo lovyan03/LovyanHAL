@@ -353,14 +353,14 @@ public:
     /// match `begin()`: 120 ms after `softwareReset()`, 120 ms after
     /// `setSleep(false)`, and 20 ms after `setDisplayEnabled(true)`.
     /// Call `applyConfig()` after a reset to re-sync MADCTL with `_transform`.
-    /// `cfg.backlight` and `cfg.pin_bl >= 0` are mutually exclusive.
+    /// `cfg.brightness` and `cfg.pin_bl >= 0` are mutually exclusive.
     /// Returns 0 (LHAL_IF_V2_OK) on success or a negative status on failure.
     [[nodiscard]] lhal_if_v2_status_t attach(spi::BusHandle bus, const SpiPanelConfig& cfg) noexcept
     {
         const bool valid_dc = (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc >= 0) || (cfg.dc_mode == spi::DcMode::Bit);
         if (!bus.valid() || !valid_dc || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u ||
             cfg.native_format->pixels_per_unit == 0u || cfg.native_format->bytes_per_unit == 0u ||
-            (cfg.backlight.valid() && cfg.pin_bl >= 0)) {
+            (cfg.brightness.valid() && cfg.pin_bl >= 0)) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         const uint8_t bpp = cfg.native_format->bits_per_pixel;
@@ -1721,8 +1721,8 @@ private:
         if (const lhal_if_v2_status_t sticky = self->stickyAccessError(); sticky != LHAL_IF_V2_OK) {
             return sticky;
         }
-        if (self->_cfg.backlight.valid()) {
-            const lhal_if_v2_status_t st = self->_cfg.backlight.setLevel(level);
+        if (self->_cfg.brightness.valid()) {
+            const lhal_if_v2_status_t st = self->_cfg.brightness.setLevel(level);
             if (st == LHAL_IF_V2_OK) {
                 return st;
             }

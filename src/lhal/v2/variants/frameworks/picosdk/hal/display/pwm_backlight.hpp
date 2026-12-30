@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Standalone Pico SDK hardware PWM backlight provider implementing
-// `display::BacklightHandle` (RP2040 / RP2350).
+// `display::BrightnessHandle` (RP2040 / RP2350).
 #ifndef LHAL_V2_VARIANTS_FRAMEWORKS_PICOSDK_HAL_DISPLAY_PWM_BACKLIGHT_HPP_
 #define LHAL_V2_VARIANTS_FRAMEWORKS_PICOSDK_HAL_DISPLAY_PWM_BACKLIGHT_HPP_
 
@@ -36,7 +36,7 @@ namespace lhal::v2::variants::frameworks::picosdk::display {
 ///   frequency proportionally without automatic recalculation.
 /// - Call `begin()`, `end()`, and handle operations from the owning core only.
 /// - The `GPIOGroup` passed to `begin()` must outlive this object, and this
-///   object must outlive all calls through issued `BacklightHandle` values.
+///   object must outlive all calls through issued `BrightnessHandle` values.
 class PwmBacklight {
 public:
     constexpr PwmBacklight()                     = default;
@@ -123,12 +123,12 @@ public:
         }
     }
 
-    lhal::v2::display::BacklightHandle handle() noexcept
+    lhal::v2::display::BrightnessHandle handle() noexcept
     {
         if (_token == 0u) {
-            return lhal::v2::display::BacklightHandle{};
+            return lhal::v2::display::BrightnessHandle{};
         }
-        return lhal::v2::display::BacklightHandle{this, &kOps, _token};
+        return lhal::v2::display::BrightnessHandle{this, &kOps, _token};
     }
 
 private:
@@ -219,7 +219,7 @@ private:
         return LHAL_IF_V2_OK;
     }
 
-    static constexpr lhal::v2::display::BacklightOps kOps = {
+    static constexpr lhal::v2::display::BrightnessOps kOps = {
         &PwmBacklight::opSetLevel,
         &PwmBacklight::opGetLevel,
     };

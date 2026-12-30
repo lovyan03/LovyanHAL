@@ -75,17 +75,17 @@ public:
     {
         return devices_ ? devices_->display(i) : lhal_if::v2::DisplayHandle{};
     }
-    size_t backlightCount() const noexcept
+    size_t brightnessCount() const noexcept
     {
-        return devices_ ? devices_->backlightCount() : 0;
+        return devices_ ? devices_->brightnessCount() : 0;
     }
-    auto backlight(size_t i) const noexcept
+    auto brightness(size_t i) const noexcept
     {
-        return devices_ ? devices_->backlight(i) : display::BacklightHandle{};
+        return devices_ ? devices_->brightness(i) : display::BrightnessHandle{};
     }
-    auto backlightForDisplay(size_t i) const noexcept
+    auto brightnessForDisplay(size_t i) const noexcept
     {
-        return devices_ ? devices_->backlightForDisplay(i) : display::BacklightHandle{};
+        return devices_ ? devices_->brightnessForDisplay(i) : display::BrightnessHandle{};
     }
     size_t touchCount() const noexcept
     {

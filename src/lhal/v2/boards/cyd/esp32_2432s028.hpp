@@ -145,7 +145,7 @@ public:
             std::snprintf(last_error_, sizeof(last_error_), "backlight.begin err=%d", static_cast<int>(bl_st));
             return make_unexpected(static_cast<error::error_t>(bl_st));
         }
-        backlight_ = backlight_dev_.handle();
+        brightness_ = backlight_dev_.handle();
 
         panel_state_ = initDisplay(hal) ? SlotState::Ready : SlotState::Failed;
         if (panel_state_ == SlotState::Ready) {
@@ -157,10 +157,10 @@ public:
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_ = {};
+        brightness_ = {};
         backlight_dev_.end();
         touch_handle_ = {};
         touch_.end();
@@ -283,7 +283,7 @@ private:
         pcfg.native_format        = lhal_if_v2_pixel_format_rgb565_be();
         pcfg.temp_alloc_max_bytes = 0u;
         pcfg.window_cache         = display::WindowCache::PerAxis;
-        pcfg.backlight            = backlight_;
+        pcfg.brightness           = brightness_;
 
         auto rc = display_device_.attach(lcd_spi_bus_, pcfg);
         if (rc != LHAL_IF_V2_OK) {
@@ -339,7 +339,7 @@ private:
             return false;
         }
         runtime::delayMs(20u);
-        (void)backlight_.setLevel(65535u);
+        (void)brightness_.setLevel(65535u);
         return true;
     }
 

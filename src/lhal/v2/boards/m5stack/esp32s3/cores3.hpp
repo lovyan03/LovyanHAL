@@ -57,10 +57,10 @@ public:
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_       = {};
+        brightness_      = {};
         backlight_token_ = 0u;
         backlight_level_ = 0u;
         touch_handle_    = {};
@@ -139,7 +139,7 @@ private:
         return LHAL_IF_V2_OK;
     }
 
-    static constexpr display::BacklightOps kBacklightOps = {
+    static constexpr display::BrightnessOps kBrightnessOps = {
         &CoreS3::opSetBacklightLevel,
         &CoreS3::opGetBacklightLevel,
     };
@@ -240,7 +240,7 @@ private:
         pmic_kind_       = PmicKind::Axp2101;
         backlight_token_ = display::detail::nextToken();
         backlight_level_ = 0u;
-        backlight_       = display::BacklightHandle{this, &kBacklightOps, backlight_token_};
+        brightness_      = display::BrightnessHandle{this, &kBrightnessOps, backlight_token_};
         return {};
     }
 
@@ -343,7 +343,7 @@ private:
 
     bool initDisplay()
     {
-        (void)backlight_.setEnabled(false);
+        (void)brightness_.setEnabled(false);
 
         auto cfg                 = display::SpiPanelConfig::withDcPin(35, kScreenW, kScreenH);
         cfg.pin_cs               = 3;
@@ -354,7 +354,7 @@ private:
         cfg.native_format        = lhal_if_v2_pixel_format_rgb565_be();
         cfg.temp_alloc_max_bytes = 0u;
         cfg.window_cache         = display::WindowCache::PerAxis;
-        cfg.backlight            = backlight_;
+        cfg.brightness           = brightness_;
 
         auto rc = display_device_.attach(spi_bus_, cfg);
         if (rc != LHAL_IF_V2_OK) {
@@ -406,7 +406,7 @@ private:
             return false;
         }
         runtime::delayMs(20u);
-        const auto bl_rc = backlight_.setLevel(kDefaultBacklightLevel);
+        const auto bl_rc = brightness_.setLevel(kDefaultBacklightLevel);
         if (bl_rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "backlight setLevel err=%d", static_cast<int>(bl_rc));
         }

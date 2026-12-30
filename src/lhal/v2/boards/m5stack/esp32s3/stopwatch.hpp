@@ -204,17 +204,17 @@ public:
         initTouch(hal);
         panel_state_ = initDisplay(hal) ? SlotState::Ready : SlotState::Failed;
         if (panel_state_ == SlotState::Ready) {
-            backlight_ = panel_.backlightHandle();
+            brightness_ = panel_.brightnessHandle();
         }
         return {};
     }
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_    = {};
+        brightness_   = {};
         touch_handle_ = {};
         display_      = {};
         aligned_fb_.end();

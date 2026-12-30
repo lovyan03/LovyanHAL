@@ -204,10 +204,10 @@ public:
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_ = {};
+        brightness_ = {};
         backlight_dev_.end();
         display_ = {};
         display_device_.end();
@@ -266,7 +266,7 @@ private:
             std::snprintf(last_error_, sizeof(last_error_), "backlight.begin err=%d", static_cast<int>(bl_st));
             return make_unexpected(static_cast<error::error_t>(bl_st));
         }
-        backlight_ = backlight_dev_.handle();
+        brightness_ = backlight_dev_.handle();
 
         // Deselect shared SD card CS and LCD CS before toggling panel reset.
         for (types::gpio_number_t p : {kPinSdCs, kPinCs}) {
@@ -338,7 +338,7 @@ private:
 
     bool initDisplay()
     {
-        (void)backlight_.setEnabled(false);
+        (void)brightness_.setEnabled(false);
 
         auto cfg                 = display::SpiPanelConfig::withDcPin(kPinDc, kScreenW, kScreenH);
         cfg.pin_cs               = kPinCs;
@@ -349,7 +349,7 @@ private:
         cfg.native_format        = lhal_if_v2_pixel_format_rgb565_be();
         cfg.temp_alloc_max_bytes = 0u;
         cfg.window_cache         = display::WindowCache::PerAxis;
-        cfg.backlight            = backlight_;
+        cfg.brightness           = brightness_;
 
         auto rc = display_device_.attach(spi_bus_, cfg);
         if (rc != LHAL_IF_V2_OK) {
@@ -401,7 +401,7 @@ private:
             return false;
         }
         runtime::delayMs(20u);
-        const auto bl_rc = backlight_.setLevel(kDefaultBacklightLevel);
+        const auto bl_rc = brightness_.setLevel(kDefaultBacklightLevel);
         if (bl_rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "backlight setLevel err=%d", static_cast<int>(bl_rc));
         }
