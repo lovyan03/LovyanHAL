@@ -25,6 +25,7 @@
 #if __has_include(<sdkconfig.h>)
 #include <sdkconfig.h>
 #endif
+#include "backend_master_sda_release.inl"
 
 #include <climits>
 #include <cstdint>
@@ -239,47 +240,6 @@ inline int8_t resolvePortOf(::i2c_master_bus_handle_t handle)
 #endif
     return -1;
 }
-
-/// Clock a target that was cut off in the middle of a read until it lets go of SDA, then end its
-/// transaction. Call it while no controller owns the pins.
-///
-/// The clocks of i2c_master_bus_reset() are not enough. They are lost while something still holds
-/// SCL low, and on an ESP32-S3 an AXP2101 sometimes kept SDA low even after a run with SCL free.
-/// Clocked here, it let go within eight clocks every time.
-inline void releaseSdaByClock(::gpio_num_t scl, ::gpio_num_t sda)
-{
-    // An LP port leaves the digital input of its pins off, which would read as low.
-    // gpio_input_enable() is not public before ESP-IDF 5.4.
-    (void)::gpio_set_direction(scl, GPIO_MODE_INPUT);
-    (void)::gpio_set_direction(sda, GPIO_MODE_INPUT);
-    // With SCL held low nothing can be clocked; the next recovery tries again.
-    if (::gpio_get_level(sda) != 0 || ::gpio_get_level(scl) == 0) return;
-
-    constexpr uint32_t kHalfPeriodUs = 5;  // 100 kHz
-    constexpr int kMaxClocks         = 9;  // Eight data bits and the ACK, which stays high here.
-    for (const auto pin : {scl, sda}) {
-        (void)::gpio_set_level(pin, 1);
-        ::gpio_config_t cfg = {};
-        cfg.pin_bit_mask    = 1ULL << static_cast<unsigned>(pin);
-        cfg.mode            = GPIO_MODE_INPUT_OUTPUT_OD;
-        cfg.pull_up_en      = GPIO_PULLUP_ENABLE;
-        (void)::gpio_config(&cfg);
-    }
-    runtime::delayUs(kHalfPeriodUs);
-    for (int i = 0; i < kMaxClocks && ::gpio_get_level(sda) == 0; ++i) {
-        (void)::gpio_set_level(scl, 0);
-        runtime::delayUs(kHalfPeriodUs);
-        (void)::gpio_set_level(scl, 1);
-        runtime::delayUs(kHalfPeriodUs);
-        if (::gpio_get_level(scl) == 0) return;  // Somebody holds it low now: no clock, no STOP.
-    }
-    if (::gpio_get_level(sda) == 0) return;
-    // The high bit may be data. START and STOP with SCL kept high end the read in any case.
-    (void)::gpio_set_level(sda, 0);
-    runtime::delayUs(kHalfPeriodUs);
-    (void)::gpio_set_level(sda, 1);
-    runtime::delayUs(kHalfPeriodUs);
-}
 }  // namespace impl_espidf_gen5
 }  // namespace
 
@@ -362,7 +322,8 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
             return lhal::v2::make_unexpected(init_allowed.error());
         }
     }
-    if (config.pin_scl < 0 || config.pin_sda < 0) {
+    if (!impl_espidf_gen5::detail::isValidOutputMcuPin(config.pin_scl) ||
+        !impl_espidf_gen5::detail::isValidOutputMcuPin(config.pin_sda)) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     if (controller < 0) return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -422,12 +383,26 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
     // chip confirms LP_I2C works with this flag set as-is.
     bus_config.flags.enable_internal_pullup = 1;
 
-    // Covers a rebuild inside a recovery and one that a failed rebuild left for the next access.
-    if (recovering && _bus_handle == nullptr) {
-        impl_espidf_gen5::releaseSdaByClock(bus_config.scl_io_num, bus_config.sda_io_num);
-    }
+    // Covers a first open of an HP port, a rebuild inside a recovery, and a deferred rebuild.
+    // LP ports stay recovery-only until LP pad handoff / reset residue is measured.
+#if LHAL_ESPIDF_I2C_LP_POOL
+    const bool is_lp = isLowPowerControllerForI2C(controller);
+#else
+    const bool is_lp = false;
+#endif
+    const bool try_release            = (_bus_handle == nullptr) && (recovering || !is_lp);
     ::i2c_master_bus_handle_t created = nullptr;
-    auto err                          = ::i2c_new_master_bus(&bus_config, &created);
+    ::esp_err_t err                   = ESP_OK;
+    {
+        impl_espidf_gen5::detail::ScopedSdaReleaseGuard sda_guard;
+        if (try_release) {
+            sda_guard.release(config.pin_scl, config.pin_sda);
+        }
+        err = ::i2c_new_master_bus(&bus_config, &created);
+        if (err == ESP_OK) {
+            sda_guard.dismiss();
+        }
+    }
     if (err != ESP_OK) {
         if (reuse_port) {
             // The SDK cannot configure two handles for this port. Restore its

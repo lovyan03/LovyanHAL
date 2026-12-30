@@ -42,6 +42,7 @@
 #endif
 #if defined(ESP_PLATFORM) && __has_include(<driver/gpio.h>)
 #include <driver/gpio.h>
+#include "../../../espidf/hal/i2c/backend_master_sda_release.inl"
 #endif
 #if defined(ESP_PLATFORM) && __has_include(<esp_private/esp_clk.h>)
 #include <esp_private/esp_clk.h>
@@ -333,7 +334,33 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
     }
     bool began = false;
 
-#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266)
+#if defined(ESP_PLATFORM) && __has_include(<driver/gpio.h>)
+    if (config.pin_sda >= 0 && config.pin_scl >= 0) {
+        if (!::lhal::v2::variants::frameworks::espidf::hal::i2c::detail::isValidOutputMcuPin(config.pin_scl) ||
+            !::lhal::v2::variants::frameworks::espidf::hal::i2c::detail::isValidOutputMcuPin(config.pin_sda)) {
+            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        ::lhal::v2::variants::frameworks::espidf::hal::i2c::detail::ScopedSdaReleaseGuard sda_guard;
+        // Default to safe side (assume started) when esp32-hal-i2c.h is absent.
+        bool already_started = true;
+#if defined(ARDUINO_ARCH_ESP32) && __has_include(<esp32-hal-i2c.h>)
+        already_started = impl_arduino::WireState::controllerStarted(*wire);
+#endif
+        if (!already_started) {
+            sda_guard.release(config.pin_scl, config.pin_sda);
+        }
+        began = ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin(
+            [&] { return wire->begin(static_cast<int>(config.pin_sda), static_cast<int>(config.pin_scl)); });
+        if (began) {
+            sda_guard.dismiss();
+        } else {
+            impl_arduino::wireEnd(*wire);
+            return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+        }
+    } else {
+        began = ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin([&] { return wire->begin(); });
+    }
+#elif defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266)
     // TwoWire::begin(sda, scl) is an Espressif extension (arduino-esp32 and
     // the ESP8266 core both have the int-pin overload); no other supported
     // Arduino core (see _checker.hpp) has a matching overload —
@@ -460,7 +487,26 @@ result_t<void> Bus_arduino::recoverWireAfterFault(error::error_t fault)
 
     impl_arduino::wireEnd(*_wire);
     bool began = false;
-#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266)
+#if defined(ESP_PLATFORM) && __has_include(<driver/gpio.h>)
+    if (_config.pin_sda >= 0 && _config.pin_scl >= 0) {
+        ::lhal::v2::variants::frameworks::espidf::hal::i2c::detail::ScopedSdaReleaseGuard sda_guard;
+        // Default to safe side (assume started) when esp32-hal-i2c.h is absent.
+        bool already_started = true;
+#if defined(ARDUINO_ARCH_ESP32) && __has_include(<esp32-hal-i2c.h>)
+        already_started = impl_arduino::WireState::controllerStarted(*_wire);
+#endif
+        if (!already_started) {
+            sda_guard.release(_config.pin_scl, _config.pin_sda);
+        }
+        began = ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin(
+            [&] { return _wire->begin(static_cast<int>(_config.pin_sda), static_cast<int>(_config.pin_scl)); });
+        if (began) {
+            sda_guard.dismiss();
+        }
+    } else {
+        began = ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin([&] { return _wire->begin(); });
+    }
+#elif defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266)
     if (_config.pin_sda >= 0 && _config.pin_scl >= 0) {
         began = ::lhal::v2::variants::frameworks::arduino::detail::invokeBegin(
             [&] { return _wire->begin(static_cast<int>(_config.pin_sda), static_cast<int>(_config.pin_scl)); });

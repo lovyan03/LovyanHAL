@@ -49,31 +49,30 @@
 
 namespace {
 
-#define ASSERT_SERVICE_OK(expression)                                                            \
-    do {                                                                                         \
-        const auto result_ = (expression);                                                       \
-        ASSERT_TRUE(lhal_test_support::resultCompleted(result_))                                \
+#define ASSERT_SERVICE_OK(expression)                                                        \
+    do {                                                                                     \
+        const auto result_ = (expression);                                                   \
+        ASSERT_TRUE(lhal_test_support::resultCompleted(result_))                             \
             << "err=" << lhal::v2::error::toString(lhal_test_support::resultError(result_)); \
     } while (false)
 
-#define EXPECT_SERVICE_OK(expression)                                                            \
-    do {                                                                                         \
-        const auto result_ = (expression);                                                       \
-        EXPECT_TRUE(lhal_test_support::resultCompleted(result_))                                \
+#define EXPECT_SERVICE_OK(expression)                                                        \
+    do {                                                                                     \
+        const auto result_ = (expression);                                                   \
+        EXPECT_TRUE(lhal_test_support::resultCompleted(result_))                             \
             << "err=" << lhal::v2::error::toString(lhal_test_support::resultError(result_)); \
     } while (false)
 
-#define EXPECT_SERVICE_RUN(expression, expected_progress)                                            \
-    do {                                                                                             \
-        const auto result_ = (expression);                                                           \
+#define EXPECT_SERVICE_RUN(expression, expected_progress)                                         \
+    do {                                                                                          \
+        const auto result_ = (expression);                                                        \
         ASSERT_TRUE(result_.has_value()) << "err=" << lhal::v2::error::toString(result_.error()); \
-        EXPECT_EQ(result_.value(), (expected_progress));                                             \
+        EXPECT_EQ(result_.value(), (expected_progress));                                          \
     } while (false)
 
 // Field-assignment helper: the positional pin ctor is gone (SCL/SDA
 // share one integer type, so swapped arguments would compile).
-lhal::v2::i2c::BusConfig makeSoftwareBusConfig(lhal::v2::types::gpio_number_t scl,
-                                                  lhal::v2::types::gpio_number_t sda)
+lhal::v2::i2c::BusConfig makeSoftwareBusConfig(lhal::v2::types::gpio_number_t scl, lhal::v2::types::gpio_number_t sda)
 {
     lhal::v2::i2c::BusConfig cfg;
     cfg.pin_scl = scl;
@@ -82,9 +81,8 @@ lhal::v2::i2c::BusConfig makeSoftwareBusConfig(lhal::v2::types::gpio_number_t sc
 }
 
 lhal::v2::result_t<lhal::v2::bus::TransferTotals> transferThroughAccessor(
-    lhal::v2::i2c::IBus& bus, const lhal::v2::i2c::MasterAccessConfig& config,
-    const lhal::v2::i2c::TransferDesc& desc, lhal::v2::data::Source* src, size_t tx_len,
-    lhal::v2::data::Sink* dst, size_t rx_len)
+    lhal::v2::i2c::IBus& bus, const lhal::v2::i2c::MasterAccessConfig& config, const lhal::v2::i2c::TransferDesc& desc,
+    lhal::v2::data::Source* src, size_t tx_len, lhal::v2::data::Sink* dst, size_t rx_len)
 {
     lhal::v2::i2c::MasterAccessor accessor{bus, config};
     auto begun = accessor.beginAccess();
@@ -134,7 +132,7 @@ public:
     struct Event {
         lhal::v2::types::gpio_number_t gpio_num;
         EventKind kind;
-        bool value;                            // Carried by Write / Read events.
+        bool value;                         // Carried by Write / Read events.
         lhal::v2::types::gpio_mode_t mode;  // Carried by SetMode events.
     };
 
@@ -161,8 +159,7 @@ protected:
     }
     lhal::v2::result_t<void> _setPinModeEncoded(uint32_t encoded_num, lhal::v2::types::gpio_mode_t mode) override
     {
-        _events.push_back(
-            {static_cast<lhal::v2::types::gpio_number_t>(encoded_num), EventKind::SetMode, false, mode});
+        _events.push_back({static_cast<lhal::v2::types::gpio_number_t>(encoded_num), EventKind::SetMode, false, mode});
         return {};
     }
     lhal::v2::types::gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
@@ -717,9 +714,9 @@ TEST(SoftwareI2CMasterReadByte, SamplesBitsMsbFirstAndSendsAck)
     ReadByteService reader;
     reader.begin(lines, timing, true, 1000);
 
-    const bool bits[]                          = {true, false, true, false, false, true, false, true};
+    const bool bits[]                       = {true, false, true, false, false, true, false, true};
     lhal::v2::service::ServiceResult result = lhal::v2::service::ServiceResult::Idle;
-    size_t sampled_bits                        = 0;
+    size_t sampled_bits                     = 0;
     for (size_t i = 0; i < 64 && result != lhal::v2::service::ServiceResult::Done; ++i) {
         if (reader.state() == ReadByteService::State::SampleBit && sampled_bits < sizeof(bits)) {
             lines.sda_read_high = bits[sampled_bits++];
@@ -896,6 +893,256 @@ TEST(SoftwareI2CMasterTransaction, RunsAddressAndBufferSequences)
     EXPECT_EQ(transaction.transferred(), sizeof(rx));
     EXPECT_EQ(rx[0], 0xFF);
     EXPECT_EQ(rx[1], 0xFF);
+}
+
+TEST(SoftwareIBus, InitClocksTargetOffHeldSda)
+{
+    struct SharedBusState {
+        size_t clocks_needed = 4;
+        size_t scl_clocks    = 0;
+        bool scl_level       = true;
+        std::vector<std::pair<bool, bool>> writes;  // (is_scl, value)
+    } state;
+
+    class HeldSdaLinePort : public lhal::v2::gpio::IPort {
+    public:
+        HeldSdaLinePort(SharedBusState& st, bool is_scl) : _st(st), _is_scl(is_scl)
+        {
+        }
+
+    protected:
+        void _writePinEncoded(uint32_t, bool v) override
+        {
+            if (_is_scl) {
+                if (!_st.scl_level && v) ++_st.scl_clocks;
+                _st.scl_level = v;
+            }
+            _st.writes.emplace_back(_is_scl, v);
+        }
+        bool _readPinEncoded(uint32_t) override
+        {
+            if (_is_scl) return _st.scl_level;
+            return _st.scl_clocks >= _st.clocks_needed;
+        }
+        lhal::v2::result_t<void> _setPinModeEncoded(uint32_t, lhal::v2::types::gpio_mode_t) override
+        {
+            return {};
+        }
+        lhal::v2::types::gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
+        {
+            return static_cast<lhal::v2::types::gpio_local_pin_t>(encoded_num);
+        }
+        uint32_t _fromLocalPin(lhal::v2::types::gpio_local_pin_t pin_index) const override
+        {
+            return static_cast<uint32_t>(pin_index);
+        }
+
+    private:
+        SharedBusState& _st;
+        bool _is_scl;
+    };
+
+    class HeldSdaGPIO : public lhal::v2::gpio::IGPIO {
+    public:
+        HeldSdaGPIO(lhal::v2::gpio::IPort& scl, lhal::v2::gpio::IPort& sda) : _scl(scl), _sda(sda)
+        {
+        }
+        lhal::v2::gpio::IPort* portForPin(lhal::v2::types::gpio_local_pin_t pin_index) const override
+        {
+            return (pin_index == 0) ? &_scl : &_sda;
+        }
+        lhal::v2::gpio::IPort* getPort(uint8_t port_index) const override
+        {
+            return (port_index == 0) ? &_scl : &_sda;
+        }
+        uint16_t getPinCount() const override
+        {
+            return 2;
+        }
+        uint8_t getPortCount() const override
+        {
+            return 2;
+        }
+
+    private:
+        lhal::v2::gpio::IPort& _scl;
+        lhal::v2::gpio::IPort& _sda;
+    };
+
+    HeldSdaLinePort scl_port{state, true};
+    HeldSdaLinePort sda_port{state, false};
+    HeldSdaGPIO gpio{scl_port, sda_port};
+    struct ScopedSlot {
+        bool added = false;
+        explicit ScopedSlot(lhal::v2::gpio::IGPIO* g) : added(lhal::v2::Lovyan_Hal.Gpio.addGPIO(g, 1).has_value())
+        {
+        }
+        ~ScopedSlot()
+        {
+            if (added) (void)lhal::v2::Lovyan_Hal.Gpio.removeGPIO(1);
+        }
+    } slot{&gpio};
+    ASSERT_TRUE(slot.added);
+
+    lhal::v2::i2c::Bus_software bus;
+    const auto scl = lhal::v2::types::makeGpioNumber(1, 0);
+    const auto sda = lhal::v2::types::makeGpioNumber(1, 1);
+    auto r         = bus.init(makeSoftwareBusConfig(scl, sda));
+    ASSERT_TRUE(r.has_value()) << lhal::v2::error::toString(r.error());
+    EXPECT_EQ(state.scl_clocks, 4u);
+    ASSERT_GE(state.writes.size(), 3u);
+    EXPECT_EQ(state.writes[state.writes.size() - 3], (std::pair<bool, bool>{true, true}));
+    EXPECT_EQ(state.writes[state.writes.size() - 2], (std::pair<bool, bool>{false, false}));
+    EXPECT_EQ(state.writes[state.writes.size() - 1], (std::pair<bool, bool>{false, true}));
+}
+
+TEST(SoftwareIBus, InitStopsWithoutStopWhenSclDropsMidRelease)
+{
+    struct SequenceState {
+        size_t scl_reads = 0;
+        size_t sda_reads = 0;
+        std::vector<std::pair<bool, bool>> writes;  // (is_scl, value)
+    } state;
+
+    class SequencePort : public lhal::v2::gpio::IPort {
+    public:
+        SequencePort(SequenceState& st, bool is_scl) : _st(st), _is_scl(is_scl)
+        {
+        }
+
+    protected:
+        void _writePinEncoded(uint32_t, bool v) override
+        {
+            _st.writes.emplace_back(_is_scl, v);
+        }
+        bool _readPinEncoded(uint32_t) override
+        {
+            if (_is_scl) {
+                static constexpr bool kSclSeq[] = {true, false, true};
+                const size_t idx                = _st.scl_reads++;
+                return idx < 3u ? kSclSeq[idx] : true;
+            }
+            static constexpr bool kSdaSeq[] = {false, false, true};
+            const size_t idx                = _st.sda_reads++;
+            return idx < 3u ? kSdaSeq[idx] : true;
+        }
+        lhal::v2::result_t<void> _setPinModeEncoded(uint32_t, lhal::v2::types::gpio_mode_t) override
+        {
+            return {};
+        }
+        lhal::v2::types::gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
+        {
+            return static_cast<lhal::v2::types::gpio_local_pin_t>(encoded_num);
+        }
+        uint32_t _fromLocalPin(lhal::v2::types::gpio_local_pin_t pin_index) const override
+        {
+            return static_cast<uint32_t>(pin_index);
+        }
+
+    private:
+        SequenceState& _st;
+        bool _is_scl;
+    };
+
+    class SequenceGPIO : public lhal::v2::gpio::IGPIO {
+    public:
+        SequenceGPIO(lhal::v2::gpio::IPort& scl, lhal::v2::gpio::IPort& sda) : _scl(scl), _sda(sda)
+        {
+        }
+        lhal::v2::gpio::IPort* portForPin(lhal::v2::types::gpio_local_pin_t pin_index) const override
+        {
+            return (pin_index == 0) ? &_scl : &_sda;
+        }
+        lhal::v2::gpio::IPort* getPort(uint8_t port_index) const override
+        {
+            return (port_index == 0) ? &_scl : &_sda;
+        }
+        uint16_t getPinCount() const override
+        {
+            return 2;
+        }
+        uint8_t getPortCount() const override
+        {
+            return 2;
+        }
+
+    private:
+        lhal::v2::gpio::IPort& _scl;
+        lhal::v2::gpio::IPort& _sda;
+    };
+
+    SequencePort scl_port{state, true};
+    SequencePort sda_port{state, false};
+    SequenceGPIO gpio{scl_port, sda_port};
+    struct ScopedSlot {
+        bool added = false;
+        explicit ScopedSlot(lhal::v2::gpio::IGPIO* g) : added(lhal::v2::Lovyan_Hal.Gpio.addGPIO(g, 1).has_value())
+        {
+        }
+        ~ScopedSlot()
+        {
+            if (added) (void)lhal::v2::Lovyan_Hal.Gpio.removeGPIO(1);
+        }
+    } slot{&gpio};
+    ASSERT_TRUE(slot.added);
+
+    lhal::v2::i2c::Bus_software bus;
+    const auto scl = lhal::v2::types::makeGpioNumber(1, 0);
+    const auto sda = lhal::v2::types::makeGpioNumber(1, 1);
+    auto r         = bus.init(makeSoftwareBusConfig(scl, sda));
+    ASSERT_TRUE(r.has_value()) << lhal::v2::error::toString(r.error());
+
+    size_t sda_low_writes = 0;
+    for (const auto& [is_scl, value] : state.writes) {
+        if (!is_scl && !value) ++sda_low_writes;
+    }
+    EXPECT_EQ(sda_low_writes, 0u);
+}
+
+TEST(SoftwareIBus, InitLeavesHealthyLinesAlone)
+{
+    RecordingPort scl_port;
+    RecordingPort sda_port;
+    ScopedRecordingGPIO rec{scl_port, sda_port};
+
+    lhal::v2::i2c::Bus_software bus;
+    auto init_result = bus.init(makeSoftwareBusConfig(rec.scl(), rec.sda()));
+    ASSERT_TRUE(init_result.has_value()) << lhal::v2::error::toString(init_result.error());
+
+    size_t scl_low_writes = 0;
+    for (const auto& ev : scl_port.events()) {
+        if (ev.kind == RecordingPort::EventKind::Write && !ev.value) ++scl_low_writes;
+    }
+    size_t sda_low_writes = 0;
+    for (const auto& ev : sda_port.events()) {
+        if (ev.kind == RecordingPort::EventKind::Write && !ev.value) ++sda_low_writes;
+    }
+    EXPECT_EQ(scl_low_writes, 0u);
+    EXPECT_EQ(sda_low_writes, 0u);
+}
+
+TEST(SoftwareIBus, InitSkipsClockingWhenSclHeldLow)
+{
+    RecordingPort scl_port;
+    RecordingPort sda_port;
+    scl_port.setReadValue(false);
+    sda_port.setReadValue(false);
+    ScopedRecordingGPIO rec{scl_port, sda_port};
+
+    lhal::v2::i2c::Bus_software bus;
+    auto init_result = bus.init(makeSoftwareBusConfig(rec.scl(), rec.sda()));
+    ASSERT_TRUE(init_result.has_value()) << lhal::v2::error::toString(init_result.error());
+
+    size_t scl_low_writes = 0;
+    for (const auto& ev : scl_port.events()) {
+        if (ev.kind == RecordingPort::EventKind::Write && !ev.value) ++scl_low_writes;
+    }
+    size_t sda_low_writes = 0;
+    for (const auto& ev : sda_port.events()) {
+        if (ev.kind == RecordingPort::EventKind::Write && !ev.value) ++sda_low_writes;
+    }
+    EXPECT_EQ(scl_low_writes, 0u);
+    EXPECT_EQ(sda_low_writes, 0u);
 }
 
 TEST(SoftwareIBus, TransferRecordsPinEventsViaPrefix)
@@ -1161,9 +1408,8 @@ TEST(SoftwareIBus, ConsecutiveAccessorTransfersReturnIndividualTotals)
     const uint8_t second[] = {0x30};
 
     ASSERT_TRUE(accessor.beginAccess().has_value());
-    auto first_totals =
-        accessor.transfer(lhal::v2::i2c::TransferDesc{}, lhal::v2::data::ConstDataSpan{first, sizeof(first)},
-                          lhal::v2::data::DataSpan{});
+    auto first_totals = accessor.transfer(
+        lhal::v2::i2c::TransferDesc{}, lhal::v2::data::ConstDataSpan{first, sizeof(first)}, lhal::v2::data::DataSpan{});
     ASSERT_TRUE(lhal_test_support::resultCompleted(first_totals));
     EXPECT_EQ(lhal_test_support::resultValuePointer(first_totals)->tx, sizeof(first));
     auto second_totals =
@@ -2747,8 +2993,8 @@ public:
     }
     lhal::v2::result_t<void> transferBackend(
         lhal::v2::bus::OperationContext<lhal::v2::i2c::MasterAccessConfig>& context,
-        const lhal::v2::i2c::TransferDesc& desc, lhal::v2::data::Source* tx, size_t tx_len,
-        lhal::v2::data::Sink* rx, size_t rx_len) override
+        const lhal::v2::i2c::TransferDesc& desc, lhal::v2::data::Source* tx, size_t tx_len, lhal::v2::data::Sink* rx,
+        size_t rx_len) override
     {
         auto result = [&]() -> lhal::v2::result_t<void> {
             auto* owner     = &lhal::v2::bus::OperationSlot::contextOwner(context);
@@ -2817,7 +3063,7 @@ public:
         return _lock_owner;
     }
     lhal::v2::result_t<void> testAcquire(lhal::v2::bus::IAccessor& owner,
-                                            uint32_t timeout_ms = lhal::v2::types::TIMEOUT_FOREVER)
+                                         uint32_t timeout_ms = lhal::v2::types::TIMEOUT_FOREVER)
     {
         return acquireAccessLock(owner, timeout_ms);
     }
@@ -3074,8 +3320,8 @@ TEST(AccessorCoreTransfer, RequiresOpenAccess)
     lhal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     EXPECT_EQ(bus.lockOwner(), nullptr);
-    auto r = accessor.transfer(lhal::v2::i2c::TransferDesc{}, lhal::v2::data::ConstDataSpan{},
-                               lhal::v2::data::DataSpan{});
+    auto r =
+        accessor.transfer(lhal::v2::i2c::TransferDesc{}, lhal::v2::data::ConstDataSpan{}, lhal::v2::data::DataSpan{});
     EXPECT_FALSE(lhal_test_support::resultCompleted(r));
     EXPECT_EQ(lhal_test_support::resultOperation(r), lhal::v2::error::error_t::INVALID_STATE);
     EXPECT_EQ(bus.transfer_count, 0u);
@@ -3596,8 +3842,7 @@ TEST(AccessorRaw, RawAndSpanOverloadsAreEquivalentForWriteRegister)
     {
         auto acc_cfg = makeAcc(0x10);
         lhal::v2::i2c::MasterAccessor accessor{bus_span, acc_cfg};
-        ASSERT_TRUE(
-            accessor.writeRegister(REG, lhal::v2::data::ConstDataSpan{payload, sizeof(payload)}).has_value());
+        ASSERT_TRUE(accessor.writeRegister(REG, lhal::v2::data::ConstDataSpan{payload, sizeof(payload)}).has_value());
     }
 
     EXPECT_EQ(bus_raw.last_desc.prefix_len, bus_span.last_desc.prefix_len);
@@ -3880,9 +4125,8 @@ TEST(I2cBusFacade, DelegatesAccessorTransferToBackend)
     lhal::v2::i2c::MasterAccessor dev{facade, acc_cfg};
     const uint8_t tx_bytes[] = {0x12, 0x34};
     ASSERT_TRUE(dev.beginAccess().has_value());
-    auto transfer =
-        dev.transfer(lhal::v2::i2c::TransferDesc{uint8_t{0xAB}},
-                     lhal::v2::data::ConstDataSpan{tx_bytes, sizeof(tx_bytes)}, lhal::v2::data::DataSpan{});
+    auto transfer = dev.transfer(lhal::v2::i2c::TransferDesc{uint8_t{0xAB}},
+                                 lhal::v2::data::ConstDataSpan{tx_bytes, sizeof(tx_bytes)}, lhal::v2::data::DataSpan{});
     ASSERT_TRUE(lhal_test_support::resultCompleted(transfer));
     EXPECT_EQ(lhal_test_support::resultValuePointer(transfer)->tx, sizeof(tx_bytes));
     EXPECT_EQ(lhal_test_support::resultValuePointer(transfer)->rx, 0u);
