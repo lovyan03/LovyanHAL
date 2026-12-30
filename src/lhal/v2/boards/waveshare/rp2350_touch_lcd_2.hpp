@@ -14,9 +14,9 @@
 #include <lhal/v2/hal/hal_core.hpp>
 #include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
-#include <lhal/v2/hal/display/panels/st7789.hpp>
+#include <lhal/v2/hal/display/setup_table.hpp>
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
-#include <lhal/v2/hal/input/touch_cst816s.hpp>
+#include <lhal/v2/drivers/touch/cst820.hpp>
 #include <lhal/v2/hal/runtime/runtime.hpp>
 #include <lhal/v2/variants/frameworks/picosdk/hal/display/pwm_backlight.hpp>
 
@@ -25,6 +25,26 @@
 #include <cstdio>
 
 namespace lhal::v2::boards::waveshare {
+
+/// Setup command table for the Waveshare RP2350-Touch-LCD-2 (240x320 ST7789T3).
+/// Register values derived from Waveshare's LCD_2in.c demo (vendor command-set
+/// unlock, power/gamma configuration, and lock followed by a 120 ms delay).
+/// Callers issue hardware reset, SLPOUT (0x11), the panel config (COLMOD,
+/// MADCTL, INVON), and DISPON (0x29) explicitly around this table.
+/// Format: `[param_len | (0x80 for 120 ms delay), cmd, params...]`, terminated by `0xFF`.
+inline constexpr uint8_t kRp2350TouchLcd2SetupCmds[] = {
+    1u,    0xF0u, 0xC3u,  // Command set control unlock
+    1u,    0xF0u, 0x96u, 1u,    0xB4u, 0x01u, 1u,    0xB7u, 0xC6u, 2u,    0xC0u, 0x80u, 0x45u, 1u,
+    0xC1u, 0x13u, 1u,    0xC2u, 0xA7u, 1u,    0xC5u, 0x0Au, 8u,    0xE8u, 0x40u, 0x8Au, 0x00u, 0x00u,
+    0x29u, 0x19u, 0xA5u, 0x33u, 14u,   0xE0u, 0xD0u, 0x08u, 0x0Fu, 0x06u, 0x06u, 0x33u, 0x30u, 0x33u,
+    0x47u, 0x17u, 0x13u, 0x13u, 0x2Bu, 0x31u, 14u,   0xE1u, 0xD0u, 0x0Au, 0x11u, 0x0Bu, 0x09u, 0x07u,
+    0x2Fu, 0x33u, 0x47u, 0x38u, 0x15u, 0x16u, 0x2Cu, 0x32u, 1u,    0xF0u, 0x3Cu,  // Command set control lock
+    0x81u, 0xF0u, 0x69u,                                                          // Lock + 120 ms settle delay
+    0xFFu,
+};
+// 0xE4: scan direction. 0xC0 is allowed: with two parameters behind the 0xF0 unlock,
+// it is not the one-parameter LCMCTRL of the ST7789V.
+static_assert(display::leavesPanelConfigAlone(kRp2350TouchLcd2SetupCmds, 0xE4));
 
 /// Waveshare RP2350-Touch-LCD-2 (RP2350A, 240x320 ST7789T3, CST816D touch).
 /// Requests 62.5 MHz SPI; actual clock depends on clk_peri (37.5 MHz at the
@@ -145,7 +165,7 @@ private:
     i2c::BusHandle i2c_bus_{};
     variants::frameworks::picosdk::display::PwmBacklight backlight_dev_{};
     display::PortableSpiDisplay display_device_{};
-    input::Cst816sTouch touch_{};
+    drivers::touch::Cst820Touch touch_{};
 
     bool initDisplay(Hal& hal)
     {
@@ -202,7 +222,7 @@ private:
                                     : LHAL_IF_V2_UNSUPPORTED;
         }
         if (rc == LHAL_IF_V2_OK) {
-            rc = display_device_.sendCommands(display::panels::st7789::kWaveshareRp2350TouchLcd2SetupCmds);
+            rc = display_device_.sendCommands(kRp2350TouchLcd2SetupCmds);
         }
         if (rc == LHAL_IF_V2_OK) {
             rc = display_device_.applyConfig();
@@ -265,7 +285,7 @@ private:
             return false;
         }
 
-        input::Cst816sConfig cfg{};
+        drivers::touch::Cst820Config cfg{};
         cfg.i2c_addr         = kAddrTouch;
         cfg.freq_hz          = kTouchFreqHz;
         cfg.lock_wait_us     = 50000u;
@@ -277,7 +297,7 @@ private:
         cfg.pulse_reset      = nullptr;  // Shared RST already pulsed by initDisplay().
         const auto rc        = touch_.begin(i2c_bus_, cfg);
         if (rc != LHAL_IF_V2_OK) {
-            std::snprintf(last_error_, sizeof(last_error_), "Cst816sTouch.begin err=%d", static_cast<int>(rc));
+            std::snprintf(last_error_, sizeof(last_error_), "Cst820Touch.begin err=%d", static_cast<int>(rc));
             if (i2c_owned_) {
                 (void)hal.I2C.close(i2c_bus_);
                 i2c_owned_ = false;

@@ -4,7 +4,7 @@
 #include "../i2c_util.hpp"
 
 #include <lhal/v2/hal/display/display.hpp>
-#include <lhal/v2/hal/display/panels/ili9342.hpp>
+#include <lhal/v2/drivers/display/ili9342e.hpp>
 #include <lhal/v2/hal/runtime/runtime.hpp>
 #include <lhal/v2/variants/frameworks/espidf/hal/display/esp_ledc_backlight.hpp>
 
@@ -158,7 +158,7 @@ public:
                                 .setupWithPinDc(kPinDc)
                                 .setPinCs(kPinCs)
                                 .setDataPath(spi::DataPath::HalfDuplexSharedMosi)
-                                .setFreq(display::panels::ili9342::kDefaultProbeFreqHz)
+                                .setFreq(drivers::display::kIli9342eProbeFreqHz)
                                 .setReadDummyCycles(1u);
         uint8_t id04[1]{};
         result_t<size_t> id_res = make_unexpected(error::error_t::IO_ERROR);
@@ -313,15 +313,12 @@ private:
         } else {
             spi_bus_ = spi.value();
             prepareSharedSdSpi(hal, spi_bus_, kPinSdCs, kPinCs);
-            auto variant = display::panels::ili9342::probeVariant(spi_bus_, kPinCs, kPinDc);
-            if (!variant.has_value()) {
-                std::snprintf(last_error_, sizeof(last_error_), "ILI9342 probe err=%d",
-                              static_cast<int>(variant.error()));
+            auto is_e = drivers::display::probeIli9342e(spi_bus_, kPinCs, kPinDc);
+            if (!is_e.has_value()) {
+                std::snprintf(last_error_, sizeof(last_error_), "ILI9342 probe err=%d", static_cast<int>(is_e.error()));
                 panel_probe_failed_ = true;
             } else {
-                panel_kind_ = (variant.value() == display::panels::ili9342::Variant::Ili9342E)
-                                  ? PanelKind::Ili9342E
-                                  : PanelKind::Ili9342Default;
+                panel_kind_ = is_e.value() ? PanelKind::Ili9342E : PanelKind::Ili9342Default;
             }
         }
 
@@ -361,7 +358,7 @@ private:
         }
         // Hardware reset already completed in preparePowerAndIdentify(); skip SWRESET.
         if (panel_kind_ == PanelKind::Ili9342E) {
-            rc = display_device_.sendCommands(display::panels::ili9342::kIli9342ESetupCmds);
+            rc = display_device_.sendCommands(drivers::display::kIli9342eSetupCmds);
             if (rc != LHAL_IF_V2_OK) {
                 std::snprintf(last_error_, sizeof(last_error_), "ILI9342E setup err=%d", static_cast<int>(rc));
                 display_device_.end();

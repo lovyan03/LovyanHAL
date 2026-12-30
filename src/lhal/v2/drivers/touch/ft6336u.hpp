@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: MIT
-#ifndef LHAL_V2_HAL_INPUT_TOUCH_FT5X06_HPP_
-#define LHAL_V2_HAL_INPUT_TOUCH_FT5X06_HPP_
-#include "touch.hpp"
+//
+// Supported: FT6336U (run on hardware).
+#ifndef LHAL_V2_DRIVERS_TOUCH_FT6336U_HPP_
+#define LHAL_V2_DRIVERS_TOUCH_FT6336U_HPP_
+#include "../../hal/input/touch.hpp"
 #include "../../../../lhal_if/v2/bus/i2c.hpp"
 #include <string.h>
 
-namespace lhal::v2::input {
-// FT5x06 / FT6336. GPIO callbacks own pulse timing and INT polarity.
+namespace lhal::v2::drivers::touch {
+// FocalTech FT6336U self-capacitive touch controller (two points). GPIO callbacks own pulse timing and INT polarity.
 // The bus and gpio_ctx must outlive the open panel.
-struct Ft5x06Config {
+struct Ft6336uConfig {
     uint16_t i2c_addr     = 0x38u;
     uint32_t freq_hz      = 400000u;
     uint32_t lock_wait_us = UINT32_MAX;
     int32_t min_x = 0, max_x = 319, min_y = 0, max_y = 319;
     uint16_t max_points = 2u;
-    TouchAxisConfig axis{};
+    input::TouchAxisConfig axis{};
     uint8_t stable_read_retries             = 2u;  // Zero selects a single read.
     bool (*read_int_active)(void*) noexcept = nullptr;
     void (*pulse_reset)(void*) noexcept     = nullptr;
@@ -22,11 +24,11 @@ struct Ft5x06Config {
     void* gpio_ctx                          = nullptr;
 };
 
-class Ft5x06Touch final : public TouchDevice<Ft5x06Touch, 5> {
+class Ft6336uTouch final : public input::TouchDevice<Ft6336uTouch, 2> {
 public:
-    lhal_if_v2_status_t begin(lhal_if::v2::I2cHandle bus, const Ft5x06Config& cfg = {}) noexcept
+    lhal_if_v2_status_t begin(lhal_if::v2::I2cHandle bus, const Ft6336uConfig& cfg = {}) noexcept
     {
-        if (!bus.valid() || !cfg.max_points || cfg.max_points > 5 || cfg.min_x > cfg.max_x || cfg.min_y > cfg.max_y ||
+        if (!bus.valid() || !cfg.max_points || cfg.max_points > 2 || cfg.min_x > cfg.max_x || cfg.min_y > cfg.max_y ||
             cfg.i2c_addr > 0x7f)
             return LHAL_IF_V2_INVALID_ARGUMENT;
         // Invalid arguments preserve the live panel. Hardware setup invalidates it.
@@ -59,7 +61,7 @@ public:
         // An inactive line may still have a final release pending.
         if (_observed && !_last_had_active && _cfg.read_int_active && !_cfg.read_int_active(_cfg.gpio_ctx))
             return LHAL_IF_V2_WOULD_BLOCK;
-        uint8_t buffers[2][31];
+        uint8_t buffers[2][13];
         const size_t length = 1u + 6u * _cfg.max_points;
         uint8_t* data       = buffers[0];
         for (unsigned attempt = 0;; ++attempt) {
@@ -106,7 +108,7 @@ private:
     }
     static lhal_if_v2_status_t setSleep(void* ctx, uint64_t token, uint8_t sleep) noexcept
     {
-        auto* self = static_cast<Ft5x06Touch*>(ctx);
+        auto* self = static_cast<Ft6336uTouch*>(ctx);
         if (!self || !self->accepts(token)) return LHAL_IF_V2_CLOSED;
         // A repeated wake must not publish a release over a live contact.
         const bool target = (sleep != 0);
@@ -122,10 +124,10 @@ private:
         return status;
     }
     lhal_if::v2::I2cDevice _device{};
-    Ft5x06Config _cfg{};
+    Ft6336uConfig _cfg{};
     bool _observed        = false;
     bool _last_had_active = false;
     bool _sleeping        = false;
 };
-}  // namespace lhal::v2::input
+}  // namespace lhal::v2::drivers::touch
 #endif

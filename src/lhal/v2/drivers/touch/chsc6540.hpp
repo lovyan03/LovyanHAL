@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
-#ifndef LHAL_V2_HAL_INPUT_TOUCH_CHSC6540_HPP_
-#define LHAL_V2_HAL_INPUT_TOUCH_CHSC6540_HPP_
-#include "touch.hpp"
+//
+// Supported: CHSC6540 (host tests only).
+#ifndef LHAL_V2_DRIVERS_TOUCH_CHSC6540_HPP_
+#define LHAL_V2_DRIVERS_TOUCH_CHSC6540_HPP_
+#include "../../hal/input/touch.hpp"
 #include "../../../../lhal_if/v2/bus/i2c.hpp"
 
 #include <cstring>
 
-namespace lhal::v2::input {
+namespace lhal::v2::drivers::touch {
 
 // CHSC6540 capacitive touch controller (e.g. M5Tough at 0x2E).
 // GPIO callbacks own reset pulse timing and INT polarity (active-low).
@@ -17,8 +19,8 @@ struct Chsc6540Config {
     uint32_t lock_wait_us = UINT32_MAX;
     int32_t min_x = 0, max_x = 319, min_y = 0, max_y = 239;
     uint16_t max_points = 2u;
-    TouchAxisConfig axis{};
-    // Unlike Ft5x06Touch (which returns BUSY on retry exhaustion), exhausting retries
+    input::TouchAxisConfig axis{};
+    // Unlike Ft6336uTouch (which returns BUSY on retry exhaustion), exhausting retries
     // with valid moving points returns the latest sample so flicks are not dropped.
     uint8_t stable_read_retries             = 4u;  // Zero selects a single read.
     bool (*read_int_active)(void*) noexcept = nullptr;
@@ -26,7 +28,7 @@ struct Chsc6540Config {
     void* gpio_ctx                          = nullptr;
 };
 
-class Chsc6540Touch final : public TouchDevice<Chsc6540Touch, 2> {
+class Chsc6540Touch final : public input::TouchDevice<Chsc6540Touch, 2> {
 public:
     lhal_if_v2_status_t begin(lhal_if::v2::I2cHandle bus, const Chsc6540Config& cfg = {}) noexcept
     {
@@ -130,6 +132,6 @@ private:
     bool _last_had_active = false;
 };
 
-}  // namespace lhal::v2::input
+}  // namespace lhal::v2::drivers::touch
 
-#endif  // LHAL_V2_HAL_INPUT_TOUCH_CHSC6540_HPP_
+#endif  // LHAL_V2_DRIVERS_TOUCH_CHSC6540_HPP_

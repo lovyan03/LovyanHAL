@@ -1,30 +1,32 @@
 // SPDX-License-Identifier: MIT
-#ifndef LHAL_V2_HAL_INPUT_TOUCH_CST816S_HPP_
-#define LHAL_V2_HAL_INPUT_TOUCH_CST816S_HPP_
-#include "touch.hpp"
+//
+// Supported: CST820 (run on hardware), CST816D (built only), CST816S (not tried).
+#ifndef LHAL_V2_DRIVERS_TOUCH_CST820_HPP_
+#define LHAL_V2_DRIVERS_TOUCH_CST820_HPP_
+#include "../../hal/input/touch.hpp"
 #include "../../../../lhal_if/v2/bus/i2c.hpp"
 
-namespace lhal::v2::input {
+namespace lhal::v2::drivers::touch {
 
 // Hynitron CST816S / CST820 single-point capacitive touch controller (e.g.
 // M5StopWatch at 0x15). Many modules enter sleep while idle and NACK I2C until
 // touched; `allow_sleep_nack` defers init and treats idle NACKs as no contact.
 // INT only pulses for 2 ms on a change, so contact is always read over I2C.
 // The bus and gpio_ctx must outlive the open panel.
-struct Cst816sConfig {
+struct Cst820Config {
     uint16_t i2c_addr     = 0x15u;
     uint32_t freq_hz      = 400000u;
     uint32_t lock_wait_us = UINT32_MAX;
     int32_t min_x = 0, max_x = 239, min_y = 0, max_y = 239;
     bool allow_sleep_nack = true;
-    TouchAxisConfig axis{};
+    input::TouchAxisConfig axis{};
     void (*pulse_reset)(void*) noexcept = nullptr;
     void* gpio_ctx                      = nullptr;
 };
 
-class Cst816sTouch final : public TouchDevice<Cst816sTouch, 1> {
+class Cst820Touch final : public input::TouchDevice<Cst820Touch, 1> {
 public:
-    lhal_if_v2_status_t begin(lhal_if::v2::I2cHandle bus, const Cst816sConfig& cfg = {}) noexcept
+    lhal_if_v2_status_t begin(lhal_if::v2::I2cHandle bus, const Cst820Config& cfg = {}) noexcept
     {
         if (!bus.valid() || cfg.min_x > cfg.max_x || cfg.min_y > cfg.max_y || cfg.i2c_addr > 0x7Fu) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
@@ -139,12 +141,12 @@ private:
 
     lhal_if::v2::I2cDevice _device{};
     bool _asleep = false;
-    Cst816sConfig _cfg{};
+    Cst820Config _cfg{};
     bool _hw_inited       = false;
     bool _observed        = false;
     bool _last_had_active = false;
 };
 
-}  // namespace lhal::v2::input
+}  // namespace lhal::v2::drivers::touch
 
-#endif  // LHAL_V2_HAL_INPUT_TOUCH_CST816S_HPP_
+#endif  // LHAL_V2_DRIVERS_TOUCH_CST820_HPP_

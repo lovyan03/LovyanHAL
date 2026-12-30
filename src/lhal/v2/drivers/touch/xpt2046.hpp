@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: MIT
 //
+// Supported: XPT2046 (host tests only).
+//
 // Chip- and board-independent resistive touch driver for XPT2046 over SPI.
 // Single-point, pressure-gated (Z1/Z2), 3-sample median (discarding the first
 // conversion), with post-sample press re-check and integer edge calibration.
-#ifndef LHAL_V2_HAL_INPUT_TOUCH_XPT2046_HPP_
-#define LHAL_V2_HAL_INPUT_TOUCH_XPT2046_HPP_
+#ifndef LHAL_V2_DRIVERS_TOUCH_XPT2046_HPP_
+#define LHAL_V2_DRIVERS_TOUCH_XPT2046_HPP_
 
-#include "touch.hpp"
-#include "../data.hpp"
-#include "../spi/spi.hpp"
-#include "../types.hpp"
+#include "../../hal/input/touch.hpp"
+#include "../../hal/data.hpp"
+#include "../../hal/spi/spi.hpp"
+#include "../../hal/types.hpp"
 
 #include <algorithm>
 #include <cstdint>
 
-namespace lhal::v2::input {
+namespace lhal::v2::drivers::touch {
 
 /// Configuration for `Xpt2046Touch`.
 /// `raw_left`/`raw_right` and `raw_top`/`raw_bottom` may be in ascending or
@@ -37,7 +39,7 @@ struct Xpt2046Config {
     void* gpio_ctx                          = nullptr;
 };
 
-class Xpt2046Touch final : public TouchDevice<Xpt2046Touch, 1> {
+class Xpt2046Touch final : public input::TouchDevice<Xpt2046Touch, 1> {
 public:
     static constexpr uint32_t kMaxFreqHz = 2500000u;
     // Control bytes: Start=1, 12-bit, differential, power down with PENIRQ enabled.
@@ -255,6 +257,6 @@ private:
     bool _last_had_active = false;
 };
 
-}  // namespace lhal::v2::input
+}  // namespace lhal::v2::drivers::touch
 
-#endif  // LHAL_V2_HAL_INPUT_TOUCH_XPT2046_HPP_
+#endif  // LHAL_V2_DRIVERS_TOUCH_XPT2046_HPP_

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
-#ifndef LHAL_V2_HAL_INPUT_TOUCH_CST3530_HPP_
-#define LHAL_V2_HAL_INPUT_TOUCH_CST3530_HPP_
-#include "touch.hpp"
+//
+// Supported: CST3530 (run on hardware).
+#ifndef LHAL_V2_DRIVERS_TOUCH_CST3530_HPP_
+#define LHAL_V2_DRIVERS_TOUCH_CST3530_HPP_
+#include "../../hal/input/touch.hpp"
 #include "../../../../lhal_if/v2/bus/i2c.hpp"
-#include "../runtime/runtime.hpp"
+#include "../../hal/runtime/runtime.hpp"
 
-namespace lhal::v2::input {
+namespace lhal::v2::drivers::touch {
 // The bus and gpio_ctx must outlive the open panel. INT signals a pending report.
 struct Cst3530Config {
     uint16_t i2c_addr     = 0x58u;
@@ -13,14 +15,14 @@ struct Cst3530Config {
     uint32_t lock_wait_us = UINT32_MAX;
     int32_t min_x = 0, max_x = 479, min_y = 0, max_y = 479;
     uint16_t max_points = 5u;
-    TouchAxisConfig axis{};
+    input::TouchAxisConfig axis{};
     void (*delay_ms)(void*, uint32_t) noexcept = nullptr;
     bool (*read_int_active)(void*) noexcept    = nullptr;
     void (*pulse_reset)(void*) noexcept        = nullptr;
     void* gpio_ctx                             = nullptr;
 };
 
-class Cst3530Touch final : public TouchDevice<Cst3530Touch, 5> {
+class Cst3530Touch final : public input::TouchDevice<Cst3530Touch, 5> {
 public:
     lhal_if_v2_status_t begin(lhal_if::v2::I2cHandle bus, const Cst3530Config& cfg = {}) noexcept
     {
@@ -118,5 +120,5 @@ private:
     Cst3530Config _cfg{};
     bool _resync_needed = false;
 };
-}  // namespace lhal::v2::input
+}  // namespace lhal::v2::drivers::touch
 #endif

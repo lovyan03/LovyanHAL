@@ -14,9 +14,9 @@
 #include <lhal/v2/boards/board.hpp>
 #include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
-#include <lhal/v2/hal/display/panels/st7789.hpp>
+#include <lhal/v2/drivers/display/st7789.hpp>
 #include <lhal/v2/hal/hal_core.hpp>
-#include <lhal/v2/hal/input/touch_xpt2046.hpp>
+#include <lhal/v2/drivers/touch/xpt2046.hpp>
 #include <lhal/v2/hal/runtime/runtime.hpp>
 
 #include <cstdio>
@@ -113,12 +113,12 @@ public:
         return detected_panel_;
     }
 
-    input::Xpt2046Touch& rawTouch() noexcept
+    drivers::touch::Xpt2046Touch& rawTouch() noexcept
     {
         return touch_;
     }
 
-    const input::Xpt2046Touch& rawTouch() const noexcept
+    const drivers::touch::Xpt2046Touch& rawTouch() const noexcept
     {
         return touch_;
     }
@@ -238,7 +238,7 @@ private:
         uint8_t raw[4]{};
         spi::MasterAccessor dev{bus, probe_cfg};
         const auto res = dev.readCommandData(0x04u, data::DataSpan{raw, sizeof(raw)});
-        if (res.has_value() && res.value() == sizeof(raw) && display::panels::st7789::isSt7789Rddid(raw)) {
+        if (res.has_value() && res.value() == sizeof(raw) && drivers::display::isSt7789Rddid(raw)) {
             return Panel::St7789;
         }
         return Panel::Ili9341;
@@ -257,7 +257,7 @@ private:
     gpio::Pin touch_irq_{};
     display::GpioBacklight backlight_dev_{};
     display::PortableSpiDisplay display_device_{};
-    input::Xpt2046Touch touch_{};
+    drivers::touch::Xpt2046Touch touch_{};
 
     bool initDisplay(Hal& hal)
     {
@@ -361,7 +361,7 @@ private:
             touch_irq_ok_ = touch_irq_.setMode(types::gpio_mode_t::Input).has_value();
         }
 
-        input::Xpt2046Config tcfg{};
+        drivers::touch::Xpt2046Config tcfg{};
         tcfg.pin_cs          = kPinTouchCs;
         tcfg.freq_hz         = kTouchFreqHz;
         tcfg.width           = kScreenW;

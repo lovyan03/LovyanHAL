@@ -1,23 +1,24 @@
 // SPDX-License-Identifier: MIT
 //
+// Supported: CO5300 (run on hardware).
+//
 // Portable CO5300 QSPI AMOLED display provider implementing the fixed
 // lhal_if/v2/image/display.h C-ABI contract over `lhal::v2::spi::MasterAccessor`
 // (1-line 0x02 command framing, 1-1-4 0x32 QSPI pixel framing, in-band 0x51
 // brightness control, and internal DMA staging buffer).
-#ifndef LHAL_V2_HAL_DISPLAY_PANELS_CO5300_HPP_
-#define LHAL_V2_HAL_DISPLAY_PANELS_CO5300_HPP_
+#ifndef LHAL_V2_DRIVERS_DISPLAY_CO5300_HPP_
+#define LHAL_V2_DRIVERS_DISPLAY_CO5300_HPP_
 
-#include "../backlight.hpp"
-#include "../detail.hpp"
-#include "../fill_pixels.hpp"
-#include "../../../../../lhal_if/v2/image/display.hpp"
-#include "../../data.hpp"
-#include "../../gpio/group.hpp"
-#include "../../memory/allocator.hpp"
-#include "../../runtime/runtime.hpp"
-#include "../../spi/spi.hpp"
-#include "../../types.hpp"
-#include "setup_table.hpp"
+#include "../../hal/display/backlight.hpp"
+#include "../../hal/display/detail.hpp"
+#include "../../hal/display/fill_pixels.hpp"
+#include "../../../../lhal_if/v2/image/display.hpp"
+#include "../../hal/data.hpp"
+#include "../../hal/gpio/group.hpp"
+#include "../../hal/memory/allocator.hpp"
+#include "../../hal/runtime/runtime.hpp"
+#include "../../hal/spi/spi.hpp"
+#include "../../hal/types.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -25,17 +26,7 @@
 #include <memory>
 #include <optional>
 
-namespace lhal::v2::display::panels::co5300 {
-
-/// Controller-specific setup command table for M5StopWatch CO5300 in
-/// `[param_len | (0x80 for 120 ms delay), cmd, params...]` format, terminated
-/// by `0xFF`. Standard DCS commands (SLPOUT, COLMOD, MADCTL, INVOFF, DISPON,
-/// brightness 0x51) are intentionally omitted so callers control lifecycle
-/// timing explicitly.
-inline constexpr uint8_t kCo5300StopWatchSetupCmds[] = {
-    1u, 0xC4u, 0x80u, 1u, 0x35u, 0x80u, 2u, 0x44u, 0x01u, 0xD2u, 1u, 0x53u, 0x20u, 0xFFu,
-};
-static_assert(leavesPanelConfigAlone(kCo5300StopWatchSetupCmds));
+namespace lhal::v2::drivers::display {
 
 struct Co5300Config {
     types::gpio_number_t pin_cs             = -1;
@@ -182,7 +173,7 @@ public:
         _resources_lifetime = std::move(lifetime);
 
         if (cfg.pin_rst >= 0 && gg != nullptr) {
-            auto pin = display::detail::panelOutput(*gg, cfg.pin_rst, true);
+            auto pin = v2::display::detail::panelOutput(*gg, cfg.pin_rst, true);
             if (!pin.has_value()) {
                 end();
                 return static_cast<lhal_if_v2_status_t>(pin.error());
@@ -214,8 +205,8 @@ public:
         _bus = bus;
         _dev.emplace(bus, access_cfg);
         _brightness = 0u;
-        _token      = display::detail::nextToken();
-        _bl_token   = display::detail::nextToken();
+        _token      = v2::display::detail::nextToken();
+        _bl_token   = v2::display::detail::nextToken();
         return LHAL_IF_V2_OK;
     }
 
@@ -303,14 +294,14 @@ public:
     }
 
     /// Shares `_dev` with display transfers; call from the same task as drawing.
-    BacklightHandle backlightHandle() noexcept
+    v2::display::BacklightHandle backlightHandle() noexcept
     {
-        if (_bl_token == 0u) return BacklightHandle{};
-        return BacklightHandle{this, &kBacklightOps, _bl_token};
+        if (_bl_token == 0u) return v2::display::BacklightHandle{};
+        return v2::display::BacklightHandle{this, &kBacklightOps, _bl_token};
     }
 
-    [[nodiscard]] lhal_if_v2_status_t begin(spi::BusHandle bus, const Co5300Config& cfg = {},
-                                            const uint8_t* setup_cmds = kCo5300StopWatchSetupCmds) noexcept
+    [[nodiscard]] lhal_if_v2_status_t begin(spi::BusHandle bus, const Co5300Config& cfg,
+                                            const uint8_t* setup_cmds) noexcept
     {
         lhal_if_v2_status_t st = attach(bus, cfg);
         if (st != LHAL_IF_V2_OK) return st;
@@ -510,7 +501,7 @@ private:
         const uint32_t req_end = static_cast<uint32_t>(src->x) + src->width;
         if (req_end > 65535u) return LHAL_IF_V2_INVALID_ARGUMENT;
         const uint32_t min_stride = lhal_if_v2_pixel_row_bytes(src->format, static_cast<uint16_t>(req_end));
-        if (display::detail::absStride(src->stride_bytes) < min_stride) return LHAL_IF_V2_INVALID_ARGUMENT;
+        if (v2::display::detail::absStride(src->stride_bytes) < min_stride) return LHAL_IF_V2_INVALID_ARGUMENT;
 
         const size_t row_bytes = static_cast<size_t>(src->width) * self->_pixel_bytes;
         const auto* base       = static_cast<const uint8_t*>(src->data);
@@ -555,17 +546,17 @@ private:
             static_cast<uint8_t>((raw_color >> 24) & 0xFFu),
         };
         bool prepared = false;
-        return self->streamWindow(rect->x, rect->y, rect->w, rect->h,
-                                  [&](uint8_t* dst, size_t cap, size_t sent, size_t total) -> size_t {
-                                      const size_t rem   = total - sent;
-                                      const size_t chunk = (rem < cap) ? rem : cap;
-                                      if (!prepared) {
-                                          const size_t px_count = chunk / self->_pixel_bytes;
-                                          display::detail::fillPixels(dst, color_bytes, self->_pixel_bytes, px_count);
-                                          prepared = true;
-                                      }
-                                      return chunk;
-                                  });
+        return self->streamWindow(
+            rect->x, rect->y, rect->w, rect->h, [&](uint8_t* dst, size_t cap, size_t sent, size_t total) -> size_t {
+                const size_t rem   = total - sent;
+                const size_t chunk = (rem < cap) ? rem : cap;
+                if (!prepared) {
+                    const size_t px_count = chunk / self->_pixel_bytes;
+                    v2::display::detail::fillPixels(dst, color_bytes, self->_pixel_bytes, px_count);
+                    prepared = true;
+                }
+                return chunk;
+            });
     }
 
     static lhal_if_v2_status_t opFlush(void* ctx, uint64_t token, const lhal_if_v2_image_rect_t* rect,
@@ -629,7 +620,7 @@ private:
         opGetInfo, opWriteRect, nullptr, opFillRect, opFlush, opQueryExt, nullptr, nullptr,
     };
 
-    static constexpr BacklightOps kBacklightOps = {
+    static constexpr v2::display::BacklightOps kBacklightOps = {
         blSetLevel,
         blGetLevel,
     };
@@ -649,6 +640,6 @@ private:
     std::shared_ptr<void> _resources_lifetime{};
 };
 
-}  // namespace lhal::v2::display::panels::co5300
+}  // namespace lhal::v2::drivers::display
 
-#endif  // LHAL_V2_HAL_DISPLAY_PANELS_CO5300_HPP_
+#endif  // LHAL_V2_DRIVERS_DISPLAY_CO5300_HPP_

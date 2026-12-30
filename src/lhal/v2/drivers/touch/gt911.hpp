@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MIT
 //
+// Supported: GT911 (run on hardware).
+//
 // Goodix GT911 capacitive multi-touch controller driver (up to 5 points) over I2C.
-#ifndef LHAL_V2_HAL_INPUT_TOUCH_GT911_HPP_
-#define LHAL_V2_HAL_INPUT_TOUCH_GT911_HPP_
+#ifndef LHAL_V2_DRIVERS_TOUCH_GT911_HPP_
+#define LHAL_V2_DRIVERS_TOUCH_GT911_HPP_
 
-#include "touch.hpp"
+#include "../../hal/input/touch.hpp"
 #include "../../../../lhal_if/v2/bus/i2c.hpp"
 
 #include <cstdint>
 
-namespace lhal::v2::input {
+namespace lhal::v2::drivers::touch {
 
 struct Gt911Config {
     uint16_t i2c_addr     = 0x14u;  // 0x14 (INT high on reset release) or 0x5D
@@ -17,10 +19,10 @@ struct Gt911Config {
     uint32_t lock_wait_us = UINT32_MAX;
     int32_t min_x = 0, max_x = 719, min_y = 0, max_y = 1279;
     uint16_t max_points = 5u;
-    TouchAxisConfig axis{};
+    input::TouchAxisConfig axis{};
 };
 
-class Gt911Touch final : public TouchDevice<Gt911Touch, 5> {
+class Gt911Touch final : public input::TouchDevice<Gt911Touch, 5> {
 public:
     static constexpr uint16_t kDefaultAddr1 = 0x14u;
     static constexpr uint16_t kDefaultAddr2 = 0x5Du;
@@ -119,6 +121,6 @@ private:
     Gt911Config _cfg{};
 };
 
-}  // namespace lhal::v2::input
+}  // namespace lhal::v2::drivers::touch
 
-#endif  // LHAL_V2_HAL_INPUT_TOUCH_GT911_HPP_
+#endif  // LHAL_V2_DRIVERS_TOUCH_GT911_HPP_

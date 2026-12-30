@@ -5,7 +5,7 @@
 
 #include <lhal/v2/hal/display/display.hpp>
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
-#include <lhal/v2/hal/input/touch_cst3530.hpp>
+#include <lhal/v2/drivers/touch/cst3530.hpp>
 #include <lhal/v2/variants/frameworks/espidf/hal/display/esp_lcd_display.hpp>
 #include <lhal/v2/variants/frameworks/espidf/hal/display/esp_ppa_blitter.hpp>
 #include <esp_cache.h>
@@ -116,7 +116,7 @@ private:
     static constexpr int kScreenH                    = 480;
     static constexpr uint16_t kDefaultBacklightLevel = 23130u;  // ~90 / 255
     i2c::BusHandle i2c_bus_{};
-    input::Cst3530Touch touch_{};
+    drivers::touch::Cst3530Touch touch_{};
     gpio::Pin touch_int_{};
     bool touch_int_ok_                  = false;
     esp_ldo_channel_handle_t phy_power_ = nullptr;
@@ -253,7 +253,7 @@ private:
             touch_int_    = int_pin.value();
             touch_int_ok_ = touch_int_.setMode(types::gpio_mode_t::Input).has_value();
         }
-        input::Cst3530Config cfg{};
+        drivers::touch::Cst3530Config cfg{};
         cfg.i2c_addr        = 0x58u;
         cfg.freq_hz         = 400000u;
         cfg.lock_wait_us    = 50000u;

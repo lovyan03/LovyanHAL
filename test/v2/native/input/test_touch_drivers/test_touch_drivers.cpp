@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include <gtest/gtest.h>
-#include <lhal/v2/hal/input/touch_chsc6540.hpp>
-#include <lhal/v2/hal/input/touch_cst3530.hpp>
-#include <lhal/v2/hal/input/touch_cst816s.hpp>
-#include <lhal/v2/hal/input/touch_cst9217.hpp>
-#include <lhal/v2/hal/input/touch_ft5x06.hpp>
+#include <lhal/v2/drivers/touch/chsc6540.hpp>
+#include <lhal/v2/drivers/touch/cst3530.hpp>
+#include <lhal/v2/drivers/touch/cst820.hpp>
+#include <lhal/v2/drivers/touch/cst9217.hpp>
+#include <lhal/v2/drivers/touch/ft6336u.hpp>
 #include "support/gtest_watchdog.hpp"
 #include <deque>
 #include <vector>
 #include <cstring>
 
 namespace {
+using namespace lhal::v2::drivers::touch;
 using namespace lhal::v2::input;
 using Bytes = std::vector<uint8_t>;
 struct Step {
@@ -22,10 +23,10 @@ struct Step {
 class Drivers : public testing::Test {
 protected:
     std::deque<Step> steps;
-    Ft5x06Touch ft;
+    Ft6336uTouch ft;
     Chsc6540Touch chsc;
     Cst3530Touch cst;
-    Ft5x06Config fc;
+    Ft6336uConfig fc;
     Chsc6540Config chcfg;
     Cst3530Config cc;
     bool active        = true;
@@ -144,7 +145,7 @@ protected:
 TEST_F(Drivers, BeginFailures)
 {
     EXPECT_EQ(ft.begin({}, fc), LHAL_IF_V2_INVALID_ARGUMENT);
-    fc.max_points = 6;
+    fc.max_points = 3;
     EXPECT_EQ(ft.begin(bus(), fc), LHAL_IF_V2_INVALID_ARGUMENT);
     cc.min_y = 480;
     EXPECT_EQ(cst.begin(bus(), cc), LHAL_IF_V2_INVALID_ARGUMENT);
@@ -439,7 +440,7 @@ TEST_F(Drivers, InvalidBeginPreservesHandles)
 
 TEST_F(Drivers, TwoFtPanels)
 {
-    Ft5x06Touch second;
+    Ft6336uTouch second;
     fc.stable_read_retries = 0;
     ftInit();
     ASSERT_EQ(ft.begin(bus(), fc), LHAL_IF_V2_OK);
@@ -675,10 +676,10 @@ TEST_F(Drivers, Chsc6540SinglePointWithoutIntCallback)
     chsc.end();
 }
 
-TEST_F(Drivers, Cst816sSleepNackAndContactDecode)
+TEST_F(Drivers, Cst820SleepNackAndContactDecode)
 {
-    Cst816sTouch cst8;
-    Cst816sConfig cfg{};
+    Cst820Touch cst8;
+    Cst820Config cfg{};
     cfg.lock_wait_us     = 0u;
     cfg.max_x            = 233;
     cfg.max_y            = 233;
@@ -720,10 +721,10 @@ TEST_F(Drivers, Cst816sSleepNackAndContactDecode)
     cst8.end();
 }
 
-TEST_F(Drivers, Cst816sSleepBehindABusError)
+TEST_F(Drivers, Cst820SleepBehindABusError)
 {
-    Cst816sTouch cst8;
-    Cst816sConfig cfg{};
+    Cst820Touch cst8;
+    Cst820Config cfg{};
     cfg.lock_wait_us = 0u;
 
     // ESP-IDF reports a missing ACK as a bus error; the empty write tells the two apart.

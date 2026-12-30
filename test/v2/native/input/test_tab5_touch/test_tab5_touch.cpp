@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <gtest/gtest.h>
 
-#include <lhal/v2/hal/display/panels/ili9881c.hpp>
-#include <lhal/v2/hal/display/panels/st7121.hpp>
-#include <lhal/v2/hal/display/panels/st7123.hpp>
-#include <lhal/v2/hal/input/touch_gt911.hpp>
-#include <lhal/v2/hal/input/touch_st7123.hpp>
+#include <lhal/v2/boards/m5stack/esp32p4/tab5_panels.hpp>
+#include <lhal/v2/drivers/touch/gt911.hpp>
+#include <lhal/v2/drivers/touch/st7123.hpp>
 
 #include <cstdint>
 #include <cstring>
@@ -14,6 +12,8 @@
 
 namespace {
 
+using namespace lhal::v2::boards::m5stack;
+using namespace lhal::v2::drivers::touch;
 using namespace lhal::v2::input;
 using Bytes = std::vector<uint8_t>;
 

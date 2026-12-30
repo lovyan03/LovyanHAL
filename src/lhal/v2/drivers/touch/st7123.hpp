@@ -1,42 +1,18 @@
 // SPDX-License-Identifier: MIT
 //
+// Supported: ST7123, ST7121 (run on hardware).
+//
 // Sitronix ST7123 / ST7121 integrated capacitive touch controller driver over I2C
 // (up to 10 points, big-endian 16-bit register addressing).
-#ifndef LHAL_V2_HAL_INPUT_TOUCH_ST7123_HPP_
-#define LHAL_V2_HAL_INPUT_TOUCH_ST7123_HPP_
+#ifndef LHAL_V2_DRIVERS_TOUCH_ST7123_HPP_
+#define LHAL_V2_DRIVERS_TOUCH_ST7123_HPP_
 
-#include "touch.hpp"
+#include "../../hal/input/touch.hpp"
 #include "../../../../lhal_if/v2/bus/i2c.hpp"
 
 #include <cstdint>
 
-namespace lhal::v2::input {
-
-/// Tab5 panel classification from touch probe results (pure helper for unit testing).
-enum class Tab5PanelKind : uint8_t {
-    Unknown  = 0u,
-    Ili9881c = 1u,
-    St7123   = 2u,
-    St7121   = 3u,
-};
-
-/// Classify Tab5 display panel from touch probe results without guessing:
-/// - ST touch FW version 1 -> ST7121
-/// - ST touch FW version 3 -> ST7123
-/// - No ST response + GT911 ACK -> ILI9881C
-/// - Anything else -> Unknown (do not initialize display)
-inline constexpr Tab5PanelKind classifyTab5Panel(bool st_fw_ok, uint8_t st_fw_version, bool gt911_ack) noexcept
-{
-    if (st_fw_ok) {
-        if (st_fw_version == 1u) return Tab5PanelKind::St7121;
-        if (st_fw_version == 3u) return Tab5PanelKind::St7123;
-        return Tab5PanelKind::Unknown;
-    }
-    if (gt911_ack) {
-        return Tab5PanelKind::Ili9881c;
-    }
-    return Tab5PanelKind::Unknown;
-}
+namespace lhal::v2::drivers::touch {
 
 struct St7123Config {
     uint16_t i2c_addr     = 0x55u;
@@ -44,10 +20,10 @@ struct St7123Config {
     uint32_t lock_wait_us = UINT32_MAX;
     int32_t min_x = 0, max_x = 719, min_y = 0, max_y = 1279;
     uint16_t max_points = 5u;
-    TouchAxisConfig axis{};
+    input::TouchAxisConfig axis{};
 };
 
-class St7123Touch final : public TouchDevice<St7123Touch, 10> {
+class St7123Touch final : public input::TouchDevice<St7123Touch, 10> {
 public:
     static constexpr uint16_t kDefaultAddr       = 0x55u;
     static constexpr uint16_t kRegFwVersion      = 0x0000u;
@@ -153,6 +129,6 @@ private:
     bool _last_had_active = false;
 };
 
-}  // namespace lhal::v2::input
+}  // namespace lhal::v2::drivers::touch
 
-#endif  // LHAL_V2_HAL_INPUT_TOUCH_ST7123_HPP_
+#endif  // LHAL_V2_DRIVERS_TOUCH_ST7123_HPP_

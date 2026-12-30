@@ -9,8 +9,8 @@
 // its allocator's temp-release count.
 #include <LovyanHAL_v2.hpp>
 #include <lhal/v2/hal/display/aligned_framebuffer.hpp>
-#include <lhal/v2/hal/display/panels/co5300.hpp>
-#include <lhal/v2/hal/display/panels/ili9342.hpp>
+#include <lhal/v2/drivers/display/co5300.hpp>
+#include <lhal/v2/drivers/display/ili9342e.hpp>
 #include <gtest/gtest.h>
 #include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
@@ -463,7 +463,7 @@ TEST(SpiPanelResources, AttachAndSinglePurposeApisAndBacklightDelegation)
     ASSERT_EQ(disp.hardwareReset(0u, 0u), LHAL_IF_V2_OK);
     ASSERT_EQ(disp.softwareReset(), LHAL_IF_V2_OK);
     EXPECT_EQ(disp.sendCommands(nullptr), LHAL_IF_V2_INVALID_ARGUMENT);
-    ASSERT_EQ(disp.sendCommands(v2::display::panels::ili9342::kIli9342ESetupCmds), LHAL_IF_V2_OK);
+    ASSERT_EQ(disp.sendCommands(v2::drivers::display::kIli9342eSetupCmds), LHAL_IF_V2_OK);
     ASSERT_EQ(disp.setSleep(false), LHAL_IF_V2_OK);
     ASSERT_EQ(disp.applyConfig(), LHAL_IF_V2_OK);
     ASSERT_EQ(disp.setDisplayEnabled(true), LHAL_IF_V2_OK);
@@ -494,7 +494,7 @@ TEST(SpiPanelResources, AttachAndSinglePurposeApisAndBacklightDelegation)
 
 TEST(SpiPanelResources, Ili9342SetupTableOmitsStandardDcsCommands)
 {
-    const uint8_t* p = v2::display::panels::ili9342::kIli9342ESetupCmds;
+    const uint8_t* p = v2::drivers::display::kIli9342eSetupCmds;
     size_t count     = 0u;
     while (*p != 0xFFu) {
         const uint8_t plen = static_cast<uint8_t>(*p & 0x7Fu);
@@ -516,7 +516,7 @@ TEST(SpiPanelResources, Ili9342SetupTableOmitsStandardDcsCommands)
 
 TEST(SpiPanelResources, SetupTableCheckRejectsPanelConfigCommands)
 {
-    using v2::display::panels::leavesPanelConfigAlone;
+    using v2::display::leavesPanelConfigAlone;
     static constexpr uint8_t ok[]        = {1u, 0xB1u, 0x36u, 0x82u, 0xC1u, 0x3Au, 0x21u, 0u, 0x38u, 0xFFu};
     static constexpr uint8_t madctl[]    = {0u, 0x38u, 1u, 0x36u, 0x00u, 0xFFu};
     static constexpr uint8_t colmod[]    = {1u, 0x3Au, 0x55u, 0xFFu};
@@ -535,7 +535,7 @@ TEST(SpiPanelResources, SetupTableCheckRejectsPanelConfigCommands)
     static_assert(!leavesPanelConfigAlone(too_short));
 }
 
-TEST(SpiPanelResources, Ili9342ProbeVariantChecksKeyWithoutSendingC8)
+TEST(SpiPanelResources, Ili9342eProbeChecksKeyWithoutSendingC8)
 {
     v2::ResourceDomain domain;
     v2::Hal hal{domain};
@@ -563,27 +563,26 @@ TEST(SpiPanelResources, Ili9342ProbeVariantChecksKeyWithoutSendingC8)
         EXPECT_EQ(wire->records.back().tx[0], 0x00u);
     };
 
-    using v2::display::panels::ili9342::probeVariant;
-    using v2::display::panels::ili9342::Variant;
+    using v2::drivers::display::probeIli9342e;
 
-    EXPECT_FALSE(probeVariant(v2::spi::BusHandle{}, 5, 15).has_value());
+    EXPECT_FALSE(probeIli9342e(v2::spi::BusHandle{}, 5, 15).has_value());
 
     // Exact E match.
     wire->records.clear();
     wire->dd_resp = 0x01u;
     wire->cb_resp = 0x1Cu;
-    auto r        = probeVariant(bus, 5, 15);
+    auto r        = probeIli9342e(bus, 5, 15);
     ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(r.value(), Variant::Ili9342E);
+    EXPECT_TRUE(r.value());
     checkNoC8AndRestoredD9();
 
     // Partial mismatch.
     wire->records.clear();
     wire->dd_resp = 0x01u;
     wire->cb_resp = 0xFFu;
-    r             = probeVariant(bus, 5, 15);
+    r             = probeIli9342e(bus, 5, 15);
     ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(r.value(), Variant::Unknown);
+    EXPECT_FALSE(r.value());
     checkNoC8AndRestoredD9();
 
     // Idle 0x00 and 0xFF.
@@ -591,9 +590,9 @@ TEST(SpiPanelResources, Ili9342ProbeVariantChecksKeyWithoutSendingC8)
         wire->records.clear();
         wire->dd_resp = idle;
         wire->cb_resp = idle;
-        r             = probeVariant(bus, 5, 15);
+        r             = probeIli9342e(bus, 5, 15);
         ASSERT_TRUE(r.has_value());
-        EXPECT_EQ(r.value(), Variant::Unknown);
+        EXPECT_FALSE(r.value());
         checkNoC8AndRestoredD9();
     }
 
@@ -602,9 +601,9 @@ TEST(SpiPanelResources, Ili9342ProbeVariantChecksKeyWithoutSendingC8)
     wire->dd_resp    = 0x01u;
     wire->cb_resp    = 0x1Cu;
     wire->read_limit = 0u;
-    r                = probeVariant(bus, 5, 15);
+    r                = probeIli9342e(bus, 5, 15);
     ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(r.value(), Variant::Unknown);
+    EXPECT_FALSE(r.value());
     checkNoC8AndRestoredD9();
 
     // HAL I/O error on read returns error and still restores D9=0x00.
@@ -613,7 +612,7 @@ TEST(SpiPanelResources, Ili9342ProbeVariantChecksKeyWithoutSendingC8)
     wire->op_count   = 0;
     wire->fail_on_op = 5;
     wire->io_error   = v2::error::error_t::IO_ERROR;
-    r                = probeVariant(bus, 5, 15);
+    r                = probeIli9342e(bus, 5, 15);
     EXPECT_FALSE(r.has_value());
     wire->io_error = v2::error::error_t::OK;
     checkNoC8AndRestoredD9();
@@ -626,7 +625,7 @@ TEST(SpiPanelResources, Ili9342ProbeVariantChecksKeyWithoutSendingC8)
     wire->op_count   = 0;
     wire->fail_on_op = 8;
     wire->io_error   = v2::error::error_t::IO_ERROR;
-    r                = probeVariant(bus, 5, 15);
+    r                = probeIli9342e(bus, 5, 15);
     EXPECT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), v2::error::error_t::IO_ERROR);
     wire->io_error   = v2::error::error_t::OK;
@@ -873,13 +872,13 @@ TEST(Co5300AndAlignedFb, FramingAlignmentAndBacklight)
     v2::spi::BusHandle bus{token.value()};
 
     using v2::display::AlignedFramebufferDisplay;
-    using v2::display::panels::co5300::Co5300Config;
-    using v2::display::panels::co5300::Co5300QspiDisplay;
+    using v2::drivers::display::Co5300Config;
+    using v2::drivers::display::Co5300QspiDisplay;
 
     Co5300QspiDisplay panel;
     Co5300Config cfg{};
     cfg.setPinCs(39).setSize(16u, 16u).setOffset(6u, 0u).withAllocator(&domain.memory());
-    ASSERT_EQ(panel.begin(bus, cfg), LHAL_IF_V2_OK);
+    ASSERT_EQ(panel.begin(bus, cfg, nullptr), LHAL_IF_V2_OK);
 
     lhal_if_v2_display_info_t pinfo{};
     ASSERT_EQ(panel.handle().getInfo(pinfo), LHAL_IF_V2_OK);
