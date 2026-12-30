@@ -4,10 +4,10 @@
 #include "../i2c_util.hpp"
 
 #include <lhal/v2/hal/display/display.hpp>
-#include <lhal/v2/hal/display/panels/ili9342.hpp>
+#include <lhal/v2/drivers/display/ili9342e.hpp>
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
-#include <lhal/v2/hal/input/touch_chsc6540.hpp>
-#include <lhal/v2/hal/input/touch_ft5x06.hpp>
+#include <lhal/v2/drivers/touch/chsc6540.hpp>
+#include <lhal/v2/drivers/touch/ft6336u.hpp>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -59,10 +59,10 @@ public:
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_       = {};
+        brightness_      = {};
         backlight_token_ = 0u;
         backlight_level_ = 0u;
         touch_handle_    = {};
@@ -100,8 +100,8 @@ private:
     static constexpr int kScreenH                    = 240;
     static constexpr uint16_t kDefaultBacklightLevel = 51400u;  // ~200 / 255
     i2c::BusHandle i2c_bus_{};
-    input::Ft5x06Touch touch_{};
-    input::Chsc6540Touch tough_touch_{};
+    drivers::touch::Ft6336uTouch touch_{};
+    drivers::touch::Chsc6540Touch tough_touch_{};
     gpio::Pin touch_int_{};
     bool touch_int_ok_ = false;
     spi::BusHandle spi_bus_{};
@@ -166,7 +166,7 @@ private:
         return LHAL_IF_V2_OK;
     }
 
-    static constexpr display::BacklightOps kBacklightOps = {
+    static constexpr display::BrightnessOps kBrightnessOps = {
         &Core2::opSetBacklightLevel,
         &Core2::opGetBacklightLevel,
     };
@@ -264,15 +264,12 @@ private:
         } else {
             spi_bus_ = spi.value();
             prepareSharedSdSpi(hal, spi_bus_, 4, 5);
-            auto variant = display::panels::ili9342::probeVariant(spi_bus_, 5, 15);
-            if (!variant.has_value()) {
-                std::snprintf(last_error_, sizeof(last_error_), "ILI9342 probe err=%d",
-                              static_cast<int>(variant.error()));
+            auto is_e = drivers::display::probeIli9342e(spi_bus_, 5, 15);
+            if (!is_e.has_value()) {
+                std::snprintf(last_error_, sizeof(last_error_), "ILI9342 probe err=%d", static_cast<int>(is_e.error()));
                 panel_probe_failed_ = true;
             } else {
-                panel_kind_ = (variant.value() == display::panels::ili9342::Variant::Ili9342E)
-                                  ? PanelKind::Ili9342E
-                                  : PanelKind::Ili9342Default;
+                panel_kind_ = is_e.value() ? PanelKind::Ili9342E : PanelKind::Ili9342Default;
             }
         }
 
@@ -316,7 +313,7 @@ private:
 
         backlight_token_ = display::detail::nextToken();
         backlight_level_ = 0u;
-        backlight_       = display::BacklightHandle{this, &kBacklightOps, backlight_token_};
+        brightness_      = display::BrightnessHandle{this, &kBrightnessOps, backlight_token_};
         return {};
     }
 
@@ -343,7 +340,7 @@ private:
             touch_int_    = int_pin.value();
             touch_int_ok_ = touch_int_.setMode(types::gpio_mode_t::Input).has_value();
         }
-        input::Chsc6540Config cfg{};
+        drivers::touch::Chsc6540Config cfg{};
         cfg.i2c_addr        = 0x2Eu;
         cfg.freq_hz         = 400000u;
         cfg.lock_wait_us    = 50000u;
@@ -370,21 +367,20 @@ private:
             touch_int_    = int_pin.value();
             touch_int_ok_ = touch_int_.setMode(types::gpio_mode_t::Input).has_value();
         }
-        input::Ft5x06Config cfg{};
-        cfg.i2c_addr            = 0x38u;
-        cfg.freq_hz             = 400000u;
-        cfg.lock_wait_us        = 50000u;
-        cfg.min_x               = 0;
-        cfg.max_x               = kScreenW - 1;
-        cfg.min_y               = 0;
-        cfg.max_y               = kScreenH - 1;
-        cfg.max_points          = 2u;
-        cfg.stable_read_retries = 1u;
-        cfg.read_int_active     = touch_int_ok_ ? &readTouchIntActive : nullptr;
-        cfg.gpio_ctx            = this;
-        const auto rc           = touch_.begin(i2c_bus_, cfg);
+        drivers::touch::Ft6336uConfig cfg{};
+        cfg.i2c_addr        = 0x38u;
+        cfg.freq_hz         = 400000u;
+        cfg.lock_wait_us    = 50000u;
+        cfg.min_x           = 0;
+        cfg.max_x           = kScreenW - 1;
+        cfg.min_y           = 0;
+        cfg.max_y           = kScreenH - 1;
+        cfg.max_points      = 2u;
+        cfg.read_int_active = touch_int_ok_ ? &readTouchIntActive : nullptr;
+        cfg.gpio_ctx        = this;
+        const auto rc       = touch_.begin(i2c_bus_, cfg);
         if (rc != LHAL_IF_V2_OK) {
-            std::snprintf(last_error_, sizeof(last_error_), "Ft5x06Touch.begin err=%d", static_cast<int>(rc));
+            std::snprintf(last_error_, sizeof(last_error_), "Ft6336uTouch.begin err=%d", static_cast<int>(rc));
             return false;
         }
         touch_handle_ = touch_.handle();
@@ -393,7 +389,7 @@ private:
 
     bool initDisplay()
     {
-        (void)backlight_.setEnabled(false);
+        (void)brightness_.setEnabled(false);
 
         auto cfg                 = display::SpiPanelConfig::withDcPin(15, kScreenW, kScreenH);
         cfg.pin_cs               = 5;
@@ -404,7 +400,7 @@ private:
         cfg.native_format        = lhal_if_v2_pixel_format_rgb565_be();
         cfg.temp_alloc_max_bytes = 0u;
         cfg.window_cache         = display::WindowCache::PerAxis;
-        cfg.backlight            = backlight_;
+        cfg.brightness           = brightness_;
 
         auto rc = display_device_.attach(spi_bus_, cfg);
         if (rc != LHAL_IF_V2_OK) {
@@ -413,7 +409,7 @@ private:
         }
         // Hardware reset already completed in preparePowerAndIdentify(); skip SWRESET.
         if (panel_kind_ == PanelKind::Ili9342E) {
-            rc = display_device_.sendCommands(display::panels::ili9342::kIli9342ESetupCmds);
+            rc = display_device_.sendCommands(drivers::display::kIli9342eSetupCmds);
             if (rc != LHAL_IF_V2_OK) {
                 std::snprintf(last_error_, sizeof(last_error_), "ILI9342E setup err=%d", static_cast<int>(rc));
                 display_device_.end();
@@ -456,7 +452,7 @@ private:
             return false;
         }
         runtime::delayMs(20u);
-        const auto bl_rc = backlight_.setLevel(kDefaultBacklightLevel);
+        const auto bl_rc = brightness_.setLevel(kDefaultBacklightLevel);
         if (bl_rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "backlight setLevel err=%d", static_cast<int>(bl_rc));
         }

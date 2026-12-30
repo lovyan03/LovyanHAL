@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include <lhal/v2/hal/display/backlight.hpp>
+#include <lhal/v2/hal/display/brightness.hpp>
 #include <lhal_if/v2/image/display.hpp>
 #include <lhal_if/v2/input/touch.hpp>
 #include <cstddef>
@@ -71,17 +71,17 @@ public:
     {
         return i == 0 ? display_ : lhal_if::v2::DisplayHandle{};
     }
-    size_t backlightCount() const noexcept
+    size_t brightnessCount() const noexcept
     {
-        return backlight_.valid() ? 1 : 0;
+        return brightness_.valid() ? 1 : 0;
     }
-    display::BacklightHandle backlight(size_t i) const noexcept
+    display::BrightnessHandle brightness(size_t i) const noexcept
     {
-        return i == 0 ? backlight_ : display::BacklightHandle{};
+        return i == 0 ? brightness_ : display::BrightnessHandle{};
     }
-    display::BacklightHandle backlightForDisplay(size_t i) const noexcept
+    display::BrightnessHandle brightnessForDisplay(size_t i) const noexcept
     {
-        return (i == 0 && display_.valid()) ? backlight_ : display::BacklightHandle{};
+        return (i == 0 && display_.valid()) ? brightness_ : display::BrightnessHandle{};
     }
     size_t touchCount() const noexcept
     {
@@ -116,7 +116,7 @@ protected:
     PmicKind pmic_kind_   = PmicKind::Unknown;
     PanelKind panel_kind_ = PanelKind::Unknown;
     lhal_if::v2::DisplayHandle display_{};
-    display::BacklightHandle backlight_{};
+    display::BrightnessHandle brightness_{};
     lhal_if::v2::TouchHandle touch_handle_{};
     SlotState panel_state_ = SlotState::NotStarted;
     SlotState touch_state_ = SlotState::NotStarted;

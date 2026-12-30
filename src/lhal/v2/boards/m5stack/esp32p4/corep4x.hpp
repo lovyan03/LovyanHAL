@@ -5,7 +5,7 @@
 
 #include <lhal/v2/hal/display/display.hpp>
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
-#include <lhal/v2/hal/input/touch_cst3530.hpp>
+#include <lhal/v2/drivers/touch/cst3530.hpp>
 #include <lhal/v2/variants/frameworks/espidf/hal/display/esp_lcd_display.hpp>
 #include <lhal/v2/variants/frameworks/espidf/hal/display/esp_ppa_blitter.hpp>
 #include <esp_cache.h>
@@ -68,10 +68,10 @@ public:
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_       = {};
+        brightness_      = {};
         backlight_token_ = 0u;
         backlight_level_ = 0u;
         touch_handle_    = {};
@@ -116,7 +116,7 @@ private:
     static constexpr int kScreenH                    = 480;
     static constexpr uint16_t kDefaultBacklightLevel = 23130u;  // ~90 / 255
     i2c::BusHandle i2c_bus_{};
-    input::Cst3530Touch touch_{};
+    drivers::touch::Cst3530Touch touch_{};
     gpio::Pin touch_int_{};
     bool touch_int_ok_                  = false;
     esp_ldo_channel_handle_t phy_power_ = nullptr;
@@ -173,7 +173,7 @@ private:
         return LHAL_IF_V2_OK;
     }
 
-    static constexpr display::BacklightOps kBacklightOps = {
+    static constexpr display::BrightnessOps kBrightnessOps = {
         &CoreP4X::opSetBacklightLevel,
         &CoreP4X::opGetBacklightLevel,
     };
@@ -237,7 +237,7 @@ private:
         panel_kind_      = PanelKind::St7102;
         backlight_token_ = display::detail::nextToken();
         backlight_level_ = 0u;
-        backlight_       = display::BacklightHandle{this, &kBacklightOps, backlight_token_};
+        brightness_      = display::BrightnessHandle{this, &kBrightnessOps, backlight_token_};
         return res;
     }
 
@@ -253,7 +253,7 @@ private:
             touch_int_    = int_pin.value();
             touch_int_ok_ = touch_int_.setMode(types::gpio_mode_t::Input).has_value();
         }
-        input::Cst3530Config cfg{};
+        drivers::touch::Cst3530Config cfg{};
         cfg.i2c_addr        = 0x58u;
         cfg.freq_hz         = 400000u;
         cfg.lock_wait_us    = 50000u;
@@ -404,13 +404,13 @@ private:
                          &variants::frameworks::espidf::display::espPpaFallbackCacheSync);
 
         EspLcdDisplayConfig disp_cfg(dpi_panel_, kScreenW, kScreenH, lhal_if_v2_pixel_format_rgb565_le());
-        disp_cfg.setDirectFb(framebuffer_).setBlitter(blitter_->handle());
+        disp_cfg.setDirectFb(framebuffer_).setBlitter(blitter_->handle()).setBrightness(brightness_);
         const lhal_if_v2_status_t dst = display_device_.begin(disp_cfg);
         if (dst != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "EspLcdDisplay::begin err=%d", static_cast<int>(dst));
             return false;
         }
-        const auto bl_rc = backlight_.setLevel(kDefaultBacklightLevel);
+        const auto bl_rc = brightness_.setLevel(kDefaultBacklightLevel);
         if (bl_rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "backlight setLevel err=%d", static_cast<int>(bl_rc));
         }

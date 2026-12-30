@@ -114,10 +114,12 @@ inline int gpio_get_level(gpio_num_t)
 
 #if !defined(LHAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) && !defined(LHAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
 namespace lhal_hostharness {
-inline int i2cLineLevel = 1;
-}
-inline int gpio_get_level(gpio_num_t)
+inline int i2cLineLevel        = 1;
+inline int (*i2cLineHook)(int) = nullptr;  ///< Overrides i2cLineLevel per pin.
+}  // namespace lhal_hostharness
+inline int gpio_get_level(gpio_num_t pin)
 {
+    if (lhal_hostharness::i2cLineHook != nullptr) return lhal_hostharness::i2cLineHook(static_cast<int>(pin));
     return lhal_hostharness::i2cLineLevel;
 }
 #endif

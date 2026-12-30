@@ -2,6 +2,7 @@
 #include "support/transfer_result_assert.hpp"
 #include <algorithm>
 #include <gtest/gtest.h>
+#include <memory>
 #include "support/bus_handle_peek.hpp"
 #include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
@@ -414,6 +415,121 @@ TEST(EspidfI2cMaster, ExhaustedRecoveryWithLowLinesIsStuck)
     EXPECT_EQ(h.accessor.context().runtime.ending_error, error::error_t::TIMEOUT_ERROR);
     // No probe on a line that is held low: it would only wait for its timeout.
     EXPECT_EQ(std::count(i2cMaster.calls.begin(), i2cMaster.calls.end(), "probe"), 0);
+}
+
+// A target in the middle of a read keeps SDA low until it has seen `clocks_needed` clocks.
+struct HeldSda {
+    static inline size_t clocks_needed  = 0;
+    static inline size_t scl_held_after = SIZE_MAX;  // Clocks after which something holds SCL low.
+    static size_t clocks()                           // Rising edges of SCL.
+    {
+        const auto& t = lhal_hostharness::gpioLevelTrace;
+        size_t n      = 0;
+        uint32_t scl  = 1;
+        for (size_t i = 0; i < t.count; ++i) {
+            if (t.writes[i].pin != 1) continue;
+            if (scl == 0 && t.writes[i].level == 1) ++n;
+            scl = t.writes[i].level;
+        }
+        return n;
+    }
+    explicit HeldSda(size_t needed)
+    {
+        clocks_needed  = needed;
+        scl_held_after = SIZE_MAX;
+        lhal_hostharness::gpioLevelTrace.arm();
+        lhal_hostharness::i2cLineHook = [](int pin) {
+            return (pin == 2 ? clocks() < clocks_needed : clocks() >= scl_held_after) ? 0 : 1;
+        };
+    }
+    ~HeldSda()
+    {
+        lhal_hostharness::i2cLineHook = nullptr;
+        lhal_hostharness::gpioLevelTrace.disarm();
+    }
+};
+
+TEST(EspidfI2cMaster, RebuildClocksATargetOffSda)
+{
+    Harness h;
+    std::unique_ptr<HeldSda> held;
+    i2cMaster.wire_error = ESP_ERR_TIMEOUT;
+    i2cMaster.wire_hook  = [&] {
+        if (held == nullptr) held = std::make_unique<HeldSda>(4);
+    };
+    auto result = h.transfer(true);
+    EXPECT_EQ(lhal_test_support::resultOperation(result), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(h.accessor.context().runtime.ending, bus::EndState::Released);
+    EXPECT_EQ(HeldSda::clocks(), 4u);
+    // The last two writes are START and STOP: SDA moves while SCL stays high.
+    const auto& t = lhal_hostharness::gpioLevelTrace;
+    ASSERT_FALSE(t.overflowed);
+    ASSERT_GE(t.count, 3u);
+    EXPECT_EQ(t.writes[t.count - 3], (lhal_hostharness::GpioLevelWrite{1, 1, false}));
+    EXPECT_EQ(t.writes[t.count - 2], (lhal_hostharness::GpioLevelWrite{2, 0, false}));
+    EXPECT_EQ(t.writes[t.count - 1], (lhal_hostharness::GpioLevelWrite{2, 1, false}));
+}
+
+TEST(EspidfI2cMaster, SdaThatStaysLowIsStuckAfterNineClocks)
+{
+    Harness h;
+    std::unique_ptr<HeldSda> held;
+    i2cMaster.wire_error = ESP_ERR_TIMEOUT;
+    i2cMaster.wire_hook  = [&] {
+        if (held == nullptr) held = std::make_unique<HeldSda>(1000);
+    };
+    (void)h.transfer(true);
+    EXPECT_EQ(h.accessor.context().runtime.ending, bus::EndState::Stuck);
+    EXPECT_EQ(HeldSda::clocks(), 9u);
+}
+
+TEST(EspidfI2cMaster, ClockingStopsWithoutAStopWhenSclIsHeldLow)
+{
+    Harness h;
+    std::unique_ptr<HeldSda> held;
+    i2cMaster.wire_error = ESP_ERR_TIMEOUT;
+    i2cMaster.wire_hook  = [&] {
+        if (held != nullptr) return;
+        held                    = std::make_unique<HeldSda>(3);
+        HeldSda::scl_held_after = 3;
+    };
+    (void)h.transfer(true);
+    EXPECT_EQ(h.accessor.context().runtime.ending, bus::EndState::Stuck);
+    EXPECT_EQ(HeldSda::clocks(), 3u);
+    const auto& t = lhal_hostharness::gpioLevelTrace;
+    ASSERT_GE(t.count, 1u);
+    EXPECT_EQ(t.writes[t.count - 1], (lhal_hostharness::GpioLevelWrite{1, 1, false}));
+}
+
+TEST(EspidfI2cMaster, DeferredRebuildAlsoClocksATargetOffSda)
+{
+    Harness h;
+    i2cMaster.wire_error    = ESP_ERR_TIMEOUT;
+    i2cMaster.new_bus_error = ESP_ERR_NO_MEM;
+    // Both lines are low now, so nothing can be clocked, and the rebuild fails.
+    i2cMaster.wire_hook = [] { lhal_hostharness::i2cLineLevel = 0; };
+    (void)h.transfer(true);
+    EXPECT_EQ(h.accessor.context().runtime.ending, bus::EndState::Stuck);
+
+    // SCL came back, but the target still waits for clocks.
+    i2cMaster.wire_hook     = {};
+    i2cMaster.new_bus_error = ESP_OK;
+    i2cMaster.calls.clear();
+    HeldSda held{4};
+    EXPECT_TRUE(h.transfer().has_value());
+    EXPECT_EQ(HeldSda::clocks(), 4u);
+    EXPECT_EQ(i2cMaster.calls, (std::vector<std::string>{"probe", "write"}));
+}
+
+TEST(EspidfI2cMaster, RebuildLeavesReleasedLinesAlone)
+{
+    Harness h;
+    lhal_hostharness::gpioLevelTrace.arm();
+    i2cMaster.wire_error = ESP_ERR_TIMEOUT;
+    (void)h.transfer(true);
+    EXPECT_EQ(h.accessor.context().runtime.ending, bus::EndState::Released);
+    EXPECT_EQ(lhal_hostharness::gpioLevelTrace.count, 0u);
+    lhal_hostharness::gpioLevelTrace.disarm();
 }
 
 TEST(EspidfI2cMaster, RecoveryEndsWithOneEmptyProbeThatNeedsNoAck)

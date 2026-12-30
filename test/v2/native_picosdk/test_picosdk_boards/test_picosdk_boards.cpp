@@ -69,7 +69,7 @@ size_t expectCmdTable(const std::vector<SpiCmdRecord>& cmds, size_t start_idx, c
 }
 
 // Minimal bit-banged I2C slave simulator for CST816D (addr 0x15) on GPIO 12/13.
-struct FakeCst816Slave {
+struct FakeCst816dSlave {
     unsigned int sda_pin = 12u;
     unsigned int scl_pin = 13u;
     uint8_t addr         = 0x15u;
@@ -299,7 +299,7 @@ struct Timeline {
     uint32_t clear_bytes    = 0u;
     uint32_t bl_on_seq      = 0u;
     bool in_ramwr           = false;
-    FakeCst816Slave i2c_slave{};
+    FakeCst816dSlave i2c_slave{};
 
     void reset(unsigned int rst, unsigned int bl, bool enable_i2c_slave)
     {
@@ -391,7 +391,7 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2InitOrderPinsTouchAndEnd)
     EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Ready);
     EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::Ready);
     EXPECT_EQ(board.displayCount(), 1u);
-    EXPECT_EQ(board.backlightCount(), 1u);
+    EXPECT_EQ(board.brightnessCount(), 1u);
     EXPECT_EQ(board.touchCount(), 1u);
     EXPECT_EQ(claimedDmaChannelCount(), 1u);
 
@@ -438,8 +438,7 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2InitOrderPinsTouchAndEnd)
     EXPECT_EQ(cmds[1].cmd, 0x36u);  // MADCTL: MX | BGR = 0x48
     ASSERT_EQ(cmds[1].data.size(), 1u);
     EXPECT_EQ(cmds[1].data[0], 0x48u);
-    const size_t after_table =
-        expectCmdTable(cmds, 2u, lhal::v2::display::panels::st7789::kWaveshareRp2350TouchLcd2SetupCmds);
+    const size_t after_table = expectCmdTable(cmds, 2u, lhal::v2::boards::waveshare::kRp2350TouchLcd2SetupCmds);
     ASSERT_GE(cmds.size(), after_table + 7u);
     EXPECT_EQ(cmds[after_table + 0u].cmd, 0x3Au);  // COLMOD 0x55
     EXPECT_EQ(cmds[after_table + 1u].cmd, 0x36u);  // MADCTL 0x48
@@ -554,7 +553,7 @@ TEST(PicoSdkBoards, PicoSystemInitOrderPinsButtonsAndEnd)
     EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Ready);
     EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::NotStarted);
     EXPECT_EQ(board.displayCount(), 1u);
-    EXPECT_EQ(board.backlightCount(), 1u);
+    EXPECT_EQ(board.brightnessCount(), 1u);
     EXPECT_EQ(claimedDmaChannelCount(), 1u);
 
     // Pin assignments verified on fake GPIO against SDK header literals.
@@ -596,7 +595,7 @@ TEST(PicoSdkBoards, PicoSystemInitOrderPinsButtonsAndEnd)
     const auto cmds = parseSpiCommands(fakeSpiStates()[0].tx_dc_log);
     ASSERT_GE(cmds.size(), 21u);
     EXPECT_EQ(cmds[0].cmd, 0x01u);  // SWRESET
-    const size_t after_table = expectCmdTable(cmds, 1u, lhal::v2::display::panels::st7789::kPicoSystemSetupCmds);
+    const size_t after_table = expectCmdTable(cmds, 1u, lhal::v2::boards::pimoroni::kPicoSystemSetupCmds);
     ASSERT_GE(cmds.size(), after_table + 8u);
     EXPECT_EQ(cmds[after_table + 0u].cmd, 0x3Au);  // COLMOD
     EXPECT_EQ(cmds[after_table + 0u].data, (std::vector<uint8_t>{0x55u}));

@@ -14,13 +14,39 @@
 #include <lhal/v2/hal/hal_core.hpp>
 #include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
-#include <lhal/v2/hal/display/panels/st7789.hpp>
+#include <lhal/v2/hal/display/setup_table.hpp>
 #include <lhal/v2/hal/runtime/runtime.hpp>
 #include <lhal/v2/variants/frameworks/picosdk/hal/display/pwm_backlight.hpp>
 
 #include <cstdio>
 
 namespace lhal::v2::boards::pimoroni {
+
+/// Setup command table for the Pimoroni PicoSystem (240x240 ST7789).
+/// Register values derived from the PicoSystem SDK (`hardware.cpp`
+/// `_init_hardware()`). MADCTL and COLMOD come from the panel config, and
+/// LCMCTRL (0xC0) stays at its reset default 0x2C, the value the SDK writes.
+/// The SDK's MADCTL also sets MH (0x04), which changes only the refresh order.
+/// Callers must send SWRESET (0x01) + 5 ms before this table and the panel
+/// config (with INVON) + 115 ms -> SLPOUT (0x11) -> DISPON (0x29) afterwards;
+/// some PicoSystem panels remain blank if reordered.
+/// Format: `[param_len | (0x80 for 120 ms delay), cmd, params...]`, terminated by `0xFF`.
+inline constexpr uint8_t kPicoSystemSetupCmds[] = {
+    1u,    0x35u, 0x00u,                              // TEON
+    5u,    0xB2u, 0x0Cu, 0x0Cu, 0x00u, 0x33u, 0x33u,  // FRMCTR2
+    1u,    0x26u, 0x01u,                              // GAMSET
+    1u,    0xB7u, 0x14u,                              // GCTRL
+    1u,    0xBBu, 0x25u,                              // VCOMS
+    1u,    0xC2u, 0x01u,                              // VDVVRHEN
+    1u,    0xC3u, 0x12u,                              // VRHS
+    1u,    0xC4u, 0x20u,                              // VDVS
+    2u,    0xD0u, 0xA4u, 0xA1u,                       // PWRCTRL1
+    1u,    0xC6u, 0x1Eu,                              // FRCTRL2
+    14u,   0xE0u, 0xD0u, 0x04u, 0x0Du, 0x11u, 0x13u, 0x2Bu, 0x3Fu, 0x54u, 0x4Cu, 0x18u, 0x0Du, 0x0Bu, 0x1Fu, 0x23u, 14u,
+    0xE1u, 0xD0u, 0x04u, 0x0Cu, 0x11u, 0x13u, 0x2Cu, 0x3Fu, 0x44u, 0x51u, 0x2Fu, 0x1Fu, 0x1Fu, 0x20u, 0x23u, 0xFFu,
+};
+// 0xC0: LCMCTRL inverts the MADCTL bits, 0xE4: scan direction.
+static_assert(display::leavesPanelConfigAlone(kPicoSystemSetupCmds, 0xC0, 0xE4));
 
 /// Pimoroni PicoSystem (RP2040, 240x240 ST7789, D-pad + A/B/X/Y buttons).
 /// Requests 62.5 MHz SPI; actual clock depends on clk_peri (RP2040 default
@@ -104,7 +130,7 @@ public:
             std::snprintf(last_error_, sizeof(last_error_), "backlight.begin err=%d", static_cast<int>(bl_st));
             return make_unexpected(static_cast<error::error_t>(bl_st));
         }
-        backlight_ = backlight_dev_.handle();
+        brightness_ = backlight_dev_.handle();
 
         initButtons(hal);
         panel_state_ = initDisplay(hal) ? SlotState::Ready : SlotState::Failed;
@@ -117,10 +143,10 @@ public:
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_ = {};
+        brightness_ = {};
         backlight_dev_.end();
         display_ = {};
         display_device_.end();
@@ -205,7 +231,7 @@ private:
         cfg.native_format        = lhal_if_v2_pixel_format_rgb565_be();
         cfg.temp_alloc_max_bytes = 0u;
         cfg.window_cache         = display::WindowCache::PerAxis;
-        cfg.backlight            = backlight_;
+        cfg.brightness           = brightness_;
 
         panel_pins_used_ = true;
         auto rc          = display_device_.attach(spi_bus_, cfg);
@@ -227,7 +253,7 @@ private:
         }
         if (rc == LHAL_IF_V2_OK) {
             runtime::delayMs(5u);
-            rc = display_device_.sendCommands(display::panels::st7789::kPicoSystemSetupCmds);
+            rc = display_device_.sendCommands(kPicoSystemSetupCmds);
         }
         if (rc == LHAL_IF_V2_OK) {
             rc = display_device_.applyConfig();
@@ -261,7 +287,7 @@ private:
             }
             return false;
         }
-        (void)backlight_.setLevel(65535u);
+        (void)brightness_.setLevel(65535u);
         return true;
     }
 };

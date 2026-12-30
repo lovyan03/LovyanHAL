@@ -42,9 +42,9 @@ Look at `examples/v2/` before writing boilerplate from scratch:
 |---|---|
 | Acquire GPIO / I2C / SPI / UART / I2S / PDM | `src/LovyanHAL.hpp`, `examples/v2/HowToUse/` |
 | Auto-detect a supported board (display + touch) | `src/lhal/v2/boards/m5stack/candidates.hpp` (`m5stack::AutoBoard`), `src/lhal/v2/boards/auto_detect.hpp`, `examples/v2/HowToUse/BoardAutoDetect/` |
-| Control a backlight (GPIO, LEDC PWM or a board PMIC) | `BacklightHandle` in `src/lhal/v2/hal/display/backlight.hpp`, `backlightForDisplay()` of a board, `src/lhal/v2/variants/frameworks/espidf/hal/display/esp_ledc_backlight.hpp` |
+| Control the brightness of a display (backlight by GPIO, PWM or PMIC, or an OLED) | `BrightnessHandle` in `src/lhal/v2/hal/display/brightness.hpp`, `brightnessForDisplay()` of a board, `src/lhal/v2/variants/frameworks/espidf/hal/display/esp_ledc_backlight.hpp` |
 | Drive an SPI or `esp_lcd` display | `src/lhal_if/v2/image/display.hpp`, `examples/v2/HowToUse/Display/` |
-| Drive a CO5300 QSPI AMOLED, or a panel that needs aligned windows | `src/lhal/v2/hal/display/panels/co5300.hpp`, `src/lhal/v2/hal/display/aligned_framebuffer.hpp` |
+| Drive a CO5300 QSPI AMOLED, or a panel that needs aligned windows | `src/lhal/v2/drivers/display/co5300.hpp`, `src/lhal/v2/hal/display/aligned_framebuffer.hpp` |
 | Preview on a PC window with mouse input as touch (SDL3) | `src/lhal/v2/variants/frameworks/posix/hal/display/sdl3_display.hpp` |
 | Stream strips or draw without a full framebuffer | [README.md](README.md#drawing-without-a-full-size-buffer), `src/lhal/v2/hal/display/strip_session.hpp`, `src/lhal/v2/hal/display/strip_ring.hpp`, `src/lhal/v2/hal/data/waiting_fifo.hpp` |
 | Use a hardware 2D blitter (e.g. ESP32-P4 PPA) | `src/lhal_if/v2/image/blitter.h`, `src/lhal_if/v2/image/blitter.hpp` |
@@ -52,6 +52,7 @@ Look at `examples/v2/` before writing boilerplate from scratch:
 | Draw with alpha, opacity or a color key (`BlitterHandle::compose()`) | `CpuBlitter::handleWithCompose()` in `src/lhal/v2/hal/display/blitter.hpp`, contract `LHAL_IF_V2_BLITTER_EXT_COMPOSE` in `src/lhal_if/v2/image/blitter.h` |
 | Scroll or move an overlapping area inside a framebuffer | `src/lhal/v2/hal/display/copy_rect.hpp` |
 | Read touch input and apply axis transforms | `src/lhal_if/v2/input/touch.h`, `src/lhal_if/v2/input/touch.hpp`, `src/lhal_if/v2/input/touch_transform.h` |
+| Find or add a driver for a display or touch IC | `src/lhal/v2/drivers/README.md` |
 | Share buses/displays/touch across libraries via C-ABI | `src/lhal_if/v2/common.h`, `src/lhal_if/v2/bus/i2c.h`, `src/lhal_if/v2/image/display.h`, `src/lhal_if/v2/input/touch.h` |
 | Control remote devices over serial or TCP | `src/LovyanHAL_remote.hpp`, `examples/v2/Remote/` |
 | Inspect or configure the temporary DMA memory pool | `src/lhal/v2/hal/memory/allocator.hpp`, `src/lhal/lhal_config.hpp` |

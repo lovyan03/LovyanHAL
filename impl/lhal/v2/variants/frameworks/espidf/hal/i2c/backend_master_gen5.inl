@@ -240,6 +240,46 @@ inline int8_t resolvePortOf(::i2c_master_bus_handle_t handle)
     return -1;
 }
 
+/// Clock a target that was cut off in the middle of a read until it lets go of SDA, then end its
+/// transaction. Call it while no controller owns the pins.
+///
+/// The clocks of i2c_master_bus_reset() are not enough. They are lost while something still holds
+/// SCL low, and on an ESP32-S3 an AXP2101 sometimes kept SDA low even after a run with SCL free.
+/// Clocked here, it let go within eight clocks every time.
+inline void releaseSdaByClock(::gpio_num_t scl, ::gpio_num_t sda)
+{
+    // An LP port leaves the digital input of its pins off, which would read as low.
+    // gpio_input_enable() is not public before ESP-IDF 5.4.
+    (void)::gpio_set_direction(scl, GPIO_MODE_INPUT);
+    (void)::gpio_set_direction(sda, GPIO_MODE_INPUT);
+    // With SCL held low nothing can be clocked; the next recovery tries again.
+    if (::gpio_get_level(sda) != 0 || ::gpio_get_level(scl) == 0) return;
+
+    constexpr uint32_t kHalfPeriodUs = 5;  // 100 kHz
+    constexpr int kMaxClocks         = 9;  // Eight data bits and the ACK, which stays high here.
+    for (const auto pin : {scl, sda}) {
+        (void)::gpio_set_level(pin, 1);
+        ::gpio_config_t cfg = {};
+        cfg.pin_bit_mask    = 1ULL << static_cast<unsigned>(pin);
+        cfg.mode            = GPIO_MODE_INPUT_OUTPUT_OD;
+        cfg.pull_up_en      = GPIO_PULLUP_ENABLE;
+        (void)::gpio_config(&cfg);
+    }
+    runtime::delayUs(kHalfPeriodUs);
+    for (int i = 0; i < kMaxClocks && ::gpio_get_level(sda) == 0; ++i) {
+        (void)::gpio_set_level(scl, 0);
+        runtime::delayUs(kHalfPeriodUs);
+        (void)::gpio_set_level(scl, 1);
+        runtime::delayUs(kHalfPeriodUs);
+        if (::gpio_get_level(scl) == 0) return;  // Somebody holds it low now: no clock, no STOP.
+    }
+    if (::gpio_get_level(sda) == 0) return;
+    // The high bit may be data. START and STOP with SCL kept high end the read in any case.
+    (void)::gpio_set_level(sda, 0);
+    runtime::delayUs(kHalfPeriodUs);
+    (void)::gpio_set_level(sda, 1);
+    runtime::delayUs(kHalfPeriodUs);
+}
 }  // namespace impl_espidf_gen5
 }  // namespace
 
@@ -382,6 +422,10 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
     // chip confirms LP_I2C works with this flag set as-is.
     bus_config.flags.enable_internal_pullup = 1;
 
+    // Covers a rebuild inside a recovery and one that a failed rebuild left for the next access.
+    if (recovering && _bus_handle == nullptr) {
+        impl_espidf_gen5::releaseSdaByClock(bus_config.scl_io_num, bus_config.sda_io_num);
+    }
     ::i2c_master_bus_handle_t created = nullptr;
     auto err                          = ::i2c_new_master_bus(&bus_config, &created);
     if (err != ESP_OK) {
@@ -519,6 +563,8 @@ result_t<void> Bus_espidf::removeDevice(void)
 //     races transaction teardown. Rebuilding the bus is the only
 //     application-level way to reset that state, so rebuild owned buses.
 //  3. Idle/settle phases use independent finite recovery limits.
+//     Just before the rebuild, releaseSdaByClock() tries to free a target that still
+//     holds SDA.
 //  4. The clear pulses of i2c_master_bus_reset() may leave a target in the
 //     middle of a byte. A GT911 then ignores the next address, whatever the
 //     delay, and since ESP-IDF 5.x cannot tell a NACK from a bus error, that

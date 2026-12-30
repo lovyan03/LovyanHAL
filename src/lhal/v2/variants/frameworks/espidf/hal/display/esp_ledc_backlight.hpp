@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// ESP-IDF LEDC PWM backlight provider implementing `display::BacklightHandle`.
+// ESP-IDF LEDC PWM backlight provider implementing `display::BrightnessHandle`.
 // Falls back cleanly out of compilation when <driver/ledc.h> is unavailable.
 #ifndef LHAL_V2_VARIANTS_FRAMEWORKS_ESPIDF_HAL_DISPLAY_ESP_LEDC_BACKLIGHT_HPP_
 #define LHAL_V2_VARIANTS_FRAMEWORKS_ESPIDF_HAL_DISPLAY_ESP_LEDC_BACKLIGHT_HPP_
@@ -27,7 +27,7 @@ namespace lhal::v2::variants::frameworks::espidf::display {
 /// Drives a local MCU GPIO pin only (do not pass a remote Hal GPIO group).
 /// Timer index is `(channel >> 1) & 3` and is shared with the adjacent channel.
 /// The `GPIOGroup` passed to `begin()` must outlive this object, and this
-/// object must outlive all calls through issued `BacklightHandle` values.
+/// object must outlive all calls through issued `BrightnessHandle` values.
 class EspLedcBacklight {
 public:
     constexpr EspLedcBacklight()                         = default;
@@ -116,12 +116,12 @@ public:
         }
     }
 
-    lhal::v2::display::BacklightHandle handle() noexcept
+    lhal::v2::display::BrightnessHandle handle() noexcept
     {
         if (_token == 0u) {
-            return lhal::v2::display::BacklightHandle{};
+            return lhal::v2::display::BrightnessHandle{};
         }
-        return lhal::v2::display::BacklightHandle{this, &kOps, _token};
+        return lhal::v2::display::BrightnessHandle{this, &kOps, _token};
     }
 
 private:
@@ -175,7 +175,7 @@ private:
         return LHAL_IF_V2_OK;
     }
 
-    static constexpr lhal::v2::display::BacklightOps kOps = {
+    static constexpr lhal::v2::display::BrightnessOps kOps = {
         &EspLedcBacklight::opSetLevel,
         &EspLedcBacklight::opGetLevel,
     };

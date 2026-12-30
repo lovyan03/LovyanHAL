@@ -5,10 +5,11 @@
 
 #include <lhal/v2/hal/display/aligned_framebuffer.hpp>
 #include <lhal/v2/hal/display/display.hpp>
-#include <lhal/v2/hal/display/panels/co5300.hpp>
+#include <lhal/v2/hal/display/setup_table.hpp>
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
-#include <lhal/v2/hal/input/touch_cst816s.hpp>
-#include <lhal/v2/hal/input/touch_cst9217.hpp>
+#include <lhal/v2/drivers/display/co5300.hpp>
+#include <lhal/v2/drivers/touch/cst820.hpp>
+#include <lhal/v2/drivers/touch/cst9217.hpp>
 #include <lhal/v2/hal/runtime/runtime.hpp>
 #if defined(ESP_PLATFORM)
 #include <esp_heap_caps.h>
@@ -17,6 +18,16 @@
 #include <cstdio>
 
 namespace lhal::v2::boards::m5stack {
+
+/// Controller-specific setup command table for M5StopWatch CO5300 in
+/// `[param_len | (0x80 for 120 ms delay), cmd, params...]` format, terminated
+/// by `0xFF`. Standard DCS commands (SLPOUT, COLMOD, MADCTL, INVOFF, DISPON,
+/// brightness 0x51) are intentionally omitted so callers control lifecycle
+/// timing explicitly.
+inline constexpr uint8_t kStopWatchCo5300SetupCmds[] = {
+    1u, 0xC4u, 0x80u, 1u, 0x35u, 0x80u, 2u, 0x44u, 0x01u, 0xD2u, 1u, 0x53u, 0x20u, 0xFFu,
+};
+static_assert(display::leavesPanelConfigAlone(kStopWatchCo5300SetupCmds));
 
 class StopWatch final : public BoardDevices {
 public:
@@ -63,12 +74,12 @@ public:
         return "M5StopWatch";
     }
 
-    display::panels::co5300::Co5300QspiDisplay& rawPanel() noexcept
+    drivers::display::Co5300QspiDisplay& rawPanel() noexcept
     {
         return panel_;
     }
 
-    const display::panels::co5300::Co5300QspiDisplay& rawPanel() const noexcept
+    const drivers::display::Co5300QspiDisplay& rawPanel() const noexcept
     {
         return panel_;
     }
@@ -193,17 +204,17 @@ public:
         initTouch(hal);
         panel_state_ = initDisplay(hal) ? SlotState::Ready : SlotState::Failed;
         if (panel_state_ == SlotState::Ready) {
-            backlight_ = panel_.backlightHandle();
+            brightness_ = panel_.brightnessHandle();
         }
         return {};
     }
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_    = {};
+        brightness_   = {};
         touch_handle_ = {};
         display_      = {};
         aligned_fb_.end();
@@ -214,7 +225,7 @@ public:
             fb_buf_ = nullptr;
         }
         panel_.end();
-        touch_cst816s_.end();
+        touch_cst820_.end();
         touch_cst9217_.end();
         if (hal_ && spi_owned_) (void)hal_->SPI.close(spi_bus_);
         spi_owned_ = false;
@@ -237,10 +248,10 @@ private:
     void* fb_buf_   = nullptr;
     i2c::BusHandle i2c_bus_{};
     spi::BusHandle spi_bus_{};
-    display::panels::co5300::Co5300QspiDisplay panel_{};
+    drivers::display::Co5300QspiDisplay panel_{};
     display::AlignedFramebufferDisplay aligned_fb_{};
-    input::Cst816sTouch touch_cst816s_{};
-    input::Cst9217Touch touch_cst9217_{};
+    drivers::touch::Cst820Touch touch_cst820_{};
+    drivers::touch::Cst9217Touch touch_cst9217_{};
     bool is_cst9217_  = false;
     bool touch_found_ = false;
 
@@ -383,7 +394,7 @@ private:
         }
 
         if (is_cst9217_) {
-            input::Cst9217Config cfg{};
+            drivers::touch::Cst9217Config cfg{};
             cfg.i2c_addr     = kAddrCst9217;
             cfg.freq_hz      = kTouchFreqHz;
             cfg.lock_wait_us = 50000u;
@@ -401,7 +412,7 @@ private:
         } else {
             // CST820 emits a 2 ms edge pulse on INT (not level-low while held),
             // so poll over I2C directly without gating on INT level.
-            input::Cst816sConfig cfg{};
+            drivers::touch::Cst820Config cfg{};
             cfg.i2c_addr     = kAddrCst820;
             cfg.freq_hz      = kTouchFreqHz;
             cfg.lock_wait_us = 50000u;
@@ -411,9 +422,9 @@ private:
             cfg.min_y            = 0;
             cfg.max_y            = kScreenH - 1;
             cfg.allow_sleep_nack = true;
-            const auto rc        = touch_cst816s_.begin(i2c_bus_, cfg);
+            const auto rc        = touch_cst820_.begin(i2c_bus_, cfg);
             if (rc != LHAL_IF_V2_OK) {
-                std::snprintf(last_error_, sizeof(last_error_), "Cst816sTouch.begin err=%d", static_cast<int>(rc));
+                std::snprintf(last_error_, sizeof(last_error_), "Cst820Touch.begin err=%d", static_cast<int>(rc));
                 touch_state_ = SlotState::Failed;
                 return;
             }
@@ -443,7 +454,7 @@ private:
             return;
         }
 
-        touch_handle_ = is_cst9217_ ? touch_cst9217_.handle() : touch_cst816s_.handle();
+        touch_handle_ = is_cst9217_ ? touch_cst9217_.handle() : touch_cst820_.handle();
         touch_state_  = SlotState::Ready;
     }
 
@@ -463,13 +474,13 @@ private:
         }
         spi_bus_ = spi.value();
 
-        display::panels::co5300::Co5300Config cfg{};
+        drivers::display::Co5300Config cfg{};
         cfg.setPinCs(kPinLcdCs).setFreqHz(kDisplayFreqHz).setSize(kScreenW, kScreenH).setOffset(kOffsetX, kOffsetY);
         lhal_if_v2_status_t st = panel_.attach(spi_bus_, cfg);
         if (st == LHAL_IF_V2_OK) st = panel_.setSleep(false);
         if (st == LHAL_IF_V2_OK) {
             runtime::delayMs(150u);
-            st = panel_.sendCommands(display::panels::co5300::kCo5300StopWatchSetupCmds);
+            st = panel_.sendCommands(kStopWatchCo5300SetupCmds);
         }
         if (st == LHAL_IF_V2_OK) st = panel_.applyConfig();
         if (st == LHAL_IF_V2_OK) st = panel_.setBrightness(0u);

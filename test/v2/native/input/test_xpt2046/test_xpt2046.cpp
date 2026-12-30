@@ -2,8 +2,8 @@
 #include <gtest/gtest.h>
 
 #include <LovyanHAL_v2.hpp>
-#include <lhal/v2/hal/display/panels/st7789.hpp>
-#include <lhal/v2/hal/input/touch_xpt2046.hpp>
+#include <lhal/v2/drivers/display/st7789.hpp>
+#include <lhal/v2/drivers/touch/xpt2046.hpp>
 
 #include <cstdint>
 #include <deque>
@@ -13,6 +13,7 @@
 namespace {
 
 using namespace lhal::v2;
+using namespace lhal::v2::drivers::touch;
 using namespace lhal::v2::input;
 
 struct XptStep {
@@ -416,7 +417,7 @@ TEST_F(XptFixture, SpiErrorsAreReturnedNotTreatedAsReleased)
 
 TEST(CydPanelDetect, DecodeRddid1BitShiftAndFallback)
 {
-    using namespace lhal::v2::display::panels::st7789;
+    using namespace lhal::v2::drivers::display;
 
     // ST7789 ID1=0x85 shifted right by 1 dummy bit:
     //   dummy=0 -> 0_1000010 1_... = {0x42, 0xC2, 0xA9, 0x00}

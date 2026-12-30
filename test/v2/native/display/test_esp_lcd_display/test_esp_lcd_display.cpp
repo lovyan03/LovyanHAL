@@ -279,6 +279,54 @@ TEST(EspLcdDisplayTest, CommandModePackedStridedFillAsyncAndExtensions)
     EXPECT_EQ(wctx.brightness, 32768u);
 }
 
+TEST(EspLcdDisplayTest, BrightnessHandleBehindExtPower)
+{
+    struct Provider {
+        uint16_t level = 1234u;
+        uint64_t token = 7u;
+        int cb_calls   = 0;
+    } out;
+    static constexpr lhal::v2::display::BrightnessOps ops{
+        [](void* c, uint64_t token, uint16_t level) noexcept -> lhal_if_v2_status_t {
+            auto* p = static_cast<Provider*>(c);
+            if (p->token != token) return LHAL_IF_V2_CLOSED;
+            p->level = level;
+            return LHAL_IF_V2_OK;
+        },
+        nullptr};
+
+    esp_lcd_panel_t fake_panel;
+    EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_be());
+    EspLcdDisplay disp;
+
+    // Without an output the call is unsupported.
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    DisplayHandle h = disp.handle();
+    EXPECT_EQ(h.extPower()->set_brightness(h.raw.ctx, h.raw.token, 1u), LHAL_IF_V2_UNSUPPORTED);
+    disp.end();
+
+    cfg.setBrightness({&out, &ops, 7u});
+    cfg.user_ctx          = &out;
+    cfg.set_brightness_cb = [](void* c, uint16_t) -> lhal_if_v2_status_t {
+        ++static_cast<Provider*>(c)->cb_calls;
+        return LHAL_IF_V2_OK;
+    };
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    h = disp.handle();
+    EXPECT_EQ(out.level, 1234u);  // begin() leaves the level alone.
+    EXPECT_EQ(h.extPower()->set_brightness(h.raw.ctx, h.raw.token, 51400u), LHAL_IF_V2_OK);
+    EXPECT_EQ(out.level, 51400u);
+    EXPECT_EQ(out.cb_calls, 0);
+
+    // A closed output is an I/O error, not a closed display.
+    out.token = 8u;
+    EXPECT_EQ(h.extPower()->set_brightness(h.raw.ctx, h.raw.token, 0u), LHAL_IF_V2_IO_ERROR);
+    out.token = 7u;
+    disp.end();
+    EXPECT_EQ(h.extPower(), nullptr);
+    EXPECT_EQ(out.level, 51400u);
+}
+
 TEST(EspLcdDisplayTest, DirectFbModeForRgbDpiPanels)
 {
     esp_lcd_panel_t fake_panel;

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
-#ifndef LHAL_V2_HAL_INPUT_TOUCH_CST9217_HPP_
-#define LHAL_V2_HAL_INPUT_TOUCH_CST9217_HPP_
-#include "touch.hpp"
+//
+// Supported: CST9217 (host tests only).
+#ifndef LHAL_V2_DRIVERS_TOUCH_CST9217_HPP_
+#define LHAL_V2_DRIVERS_TOUCH_CST9217_HPP_
+#include "../../hal/input/touch.hpp"
 #include "../../../../lhal_if/v2/bus/i2c.hpp"
-#include "../runtime/runtime.hpp"
+#include "../../hal/runtime/runtime.hpp"
 
-namespace lhal::v2::input {
+namespace lhal::v2::drivers::touch {
 
 // Hynitron CST9217 two-point capacitive touch controller (e.g. M5StopWatch at
 // 0x5A). Uses 16-bit big-endian command/register addressing and requires an
@@ -18,13 +20,13 @@ struct Cst9217Config {
     uint32_t lock_wait_us = UINT32_MAX;
     int32_t min_x = 0, max_x = 465, min_y = 0, max_y = 465;
     uint16_t max_points = 2u;
-    TouchAxisConfig axis{};
+    input::TouchAxisConfig axis{};
     void (*delay_ms)(void*, uint32_t) noexcept = nullptr;
     void (*pulse_reset)(void*) noexcept        = nullptr;
     void* gpio_ctx                             = nullptr;
 };
 
-class Cst9217Touch final : public TouchDevice<Cst9217Touch, 2> {
+class Cst9217Touch final : public input::TouchDevice<Cst9217Touch, 2> {
 public:
     lhal_if_v2_status_t begin(lhal_if::v2::I2cHandle bus, const Cst9217Config& cfg = {}) noexcept
     {
@@ -137,6 +139,6 @@ private:
     Cst9217Config _cfg{};
 };
 
-}  // namespace lhal::v2::input
+}  // namespace lhal::v2::drivers::touch
 
-#endif  // LHAL_V2_HAL_INPUT_TOUCH_CST9217_HPP_
+#endif  // LHAL_V2_DRIVERS_TOUCH_CST9217_HPP_

@@ -5,14 +5,12 @@
 #pragma once
 
 #include "../i2c_util.hpp"
+#include "tab5_panels.hpp"
 
 #include <lhal/v2/hal/display/display.hpp>
-#include <lhal/v2/hal/display/panels/ili9881c.hpp>
-#include <lhal/v2/hal/display/panels/st7121.hpp>
-#include <lhal/v2/hal/display/panels/st7123.hpp>
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
-#include <lhal/v2/hal/input/touch_gt911.hpp>
-#include <lhal/v2/hal/input/touch_st7123.hpp>
+#include <lhal/v2/drivers/touch/gt911.hpp>
+#include <lhal/v2/drivers/touch/st7123.hpp>
 #include <lhal/v2/hal/runtime/runtime.hpp>
 #include <lhal/v2/variants/frameworks/espidf/hal/display/esp_lcd_display.hpp>
 #include <lhal/v2/variants/frameworks/espidf/hal/display/esp_ledc_backlight.hpp>
@@ -70,7 +68,7 @@ public:
     }
 
     /// Resolved panel variant after `begin()` (`Tab5PanelKind::Unknown` if undetected).
-    input::Tab5PanelKind detectedPanel() const noexcept
+    Tab5PanelKind detectedPanel() const noexcept
     {
         return detected_panel_;
     }
@@ -129,7 +127,7 @@ public:
             std::snprintf(last_error_, sizeof(last_error_), "%s", saved_error);
             return prep;
         }
-        if (detected_panel_ == input::Tab5PanelKind::Unknown) {
+        if (detected_panel_ == Tab5PanelKind::Unknown) {
             panel_state_ = SlotState::Failed;
             touch_state_ = SlotState::Failed;
             return {};
@@ -144,10 +142,10 @@ public:
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_ = {};
+        brightness_ = {};
         backlight_dev_.end();
         touch_handle_ = {};
         touch_gt911_.end();
@@ -168,7 +166,7 @@ public:
         // PI4IO reset bits are left released on end(), matching CoreP4X IOE1 behavior,
         // so other shared expander functions are untouched and the next begin() pulses reset cleanly.
         tp_int_used_    = false;
-        detected_panel_ = input::Tab5PanelKind::Unknown;
+        detected_panel_ = Tab5PanelKind::Unknown;
         hal_            = nullptr;
         board_id_       = kBoardIdUnknown;
         pmic_kind_      = PmicKind::Unknown;
@@ -195,41 +193,41 @@ private:
         uint16_t vbp, vpw, vfp;
     };
 
-    static constexpr PanelKind commonPanelKind(input::Tab5PanelKind kind) noexcept
+    static constexpr PanelKind commonPanelKind(Tab5PanelKind kind) noexcept
     {
         switch (kind) {
-            case input::Tab5PanelKind::Ili9881c:
+            case Tab5PanelKind::Ili9881c:
                 return PanelKind::Ili9881c;
-            case input::Tab5PanelKind::St7123:
+            case Tab5PanelKind::St7123:
                 return PanelKind::St7123;
-            case input::Tab5PanelKind::St7121:
+            case Tab5PanelKind::St7121:
                 return PanelKind::St7121;
             default:
                 return PanelKind::Unknown;
         }
     }
 
-    static constexpr DsiTiming timingFor(input::Tab5PanelKind kind) noexcept
+    static constexpr DsiTiming timingFor(Tab5PanelKind kind) noexcept
     {
         switch (kind) {
-            case input::Tab5PanelKind::St7121:
+            case Tab5PanelKind::St7121:
                 return DsiTiming{900u, 70u, 40u, 2u, 40u, 24u, 20u, 200u};
-            case input::Tab5PanelKind::St7123:
+            case Tab5PanelKind::St7123:
                 return DsiTiming{1040u, 80u, 40u, 2u, 40u, 8u, 2u, 220u};
-            case input::Tab5PanelKind::Ili9881c:
+            case Tab5PanelKind::Ili9881c:
             default:
                 return DsiTiming{1040u, 80u, 140u, 40u, 40u, 20u, 4u, 20u};
         }
     }
 
-    Hal* hal_                            = nullptr;
-    bool i2c_owned_                      = false;
-    bool tp_int_used_                    = false;
-    input::Tab5PanelKind detected_panel_ = input::Tab5PanelKind::Unknown;
+    Hal* hal_                     = nullptr;
+    bool i2c_owned_               = false;
+    bool tp_int_used_             = false;
+    Tab5PanelKind detected_panel_ = Tab5PanelKind::Unknown;
     i2c::BusHandle i2c_bus_{};
     BacklightProvider backlight_dev_{};
-    input::Gt911Touch touch_gt911_{};
-    input::St7123Touch touch_st7123_{};
+    drivers::touch::Gt911Touch touch_gt911_{};
+    drivers::touch::St7123Touch touch_st7123_{};
     esp_ldo_channel_handle_t phy_power_ = nullptr;
     esp_lcd_dsi_bus_handle_t dsi_bus_   = nullptr;
     esp_lcd_panel_io_handle_t dbi_io_   = nullptr;
@@ -276,7 +274,7 @@ private:
             std::snprintf(last_error_, sizeof(last_error_), "backlight.begin err=%d", static_cast<int>(bl_st));
             return make_unexpected(static_cast<error::error_t>(bl_st));
         }
-        backlight_ = backlight_dev_.handle();
+        brightness_ = backlight_dev_.handle();
 
         auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(
             hal.I2C, i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl), i2c_owned_);
@@ -332,7 +330,7 @@ private:
         board_id_       = kBoardId;
         detected_panel_ = detectPanelViaTouch();
         panel_kind_     = commonPanelKind(detected_panel_);
-        if (detected_panel_ == input::Tab5PanelKind::Unknown) {
+        if (detected_panel_ == Tab5PanelKind::Unknown) {
             std::snprintf(last_error_, sizeof(last_error_), "Tab5 panel detect failed (no ST FW 1/3 or GT911 ACK)");
         }
         return {};
@@ -340,28 +338,30 @@ private:
 
     // Ask with probe() first. A read from an absent address makes ESP-IDF 5.x reset the
     // bus, and the GT911 does not acknowledge the first transfer after that reset.
-    input::Tab5PanelKind detectPanelViaTouch() noexcept
+    Tab5PanelKind detectPanelViaTouch() noexcept
     {
         i2c::MasterAccessor st_ack{
-            i2c_bus_, i2c::MasterAccessConfig{}.setAddress(input::St7123Touch::kDefaultAddr).setFreq(kI2cFreqHz)};
+            i2c_bus_,
+            i2c::MasterAccessConfig{}.setAddress(drivers::touch::St7123Touch::kDefaultAddr).setFreq(kI2cFreqHz)};
         lhal_if::v2::I2cDevice st_dev{};
-        (void)st_dev.begin(i2c_bus_, input::St7123Touch::kDefaultAddr, kI2cFreqHz, false, 50000u);
+        (void)st_dev.begin(i2c_bus_, drivers::touch::St7123Touch::kDefaultAddr, kI2cFreqHz, false, 50000u);
         i2c::MasterAccessor gt_dev{
-            i2c_bus_, i2c::MasterAccessConfig{}.setAddress(input::Gt911Touch::kDefaultAddr1).setFreq(kI2cFreqHz)};
+            i2c_bus_,
+            i2c::MasterAccessConfig{}.setAddress(drivers::touch::Gt911Touch::kDefaultAddr1).setFreq(kI2cFreqHz)};
         static constexpr uint8_t kFwReg[2] = {0x00u, 0x00u};
 
         for (int attempt = 0; attempt < 60; ++attempt) {
             if (st_ack.probe().has_value()) {
                 uint8_t fw_ver  = 0u;
                 const bool ok   = st_dev.writeThenRead(kFwReg, sizeof(kFwReg), &fw_ver, 1u) == LHAL_IF_V2_OK;
-                const auto kind = input::classifyTab5Panel(ok, fw_ver, false);
-                if (kind != input::Tab5PanelKind::Unknown) return kind;
+                const auto kind = classifyTab5Panel(ok, fw_ver, false);
+                if (kind != Tab5PanelKind::Unknown) return kind;
             } else if (gt_dev.probe().has_value()) {
-                return input::classifyTab5Panel(false, 0u, true);
+                return classifyTab5Panel(false, 0u, true);
             }
             runtime::delayMs(10u);
         }
-        return input::Tab5PanelKind::Unknown;
+        return Tab5PanelKind::Unknown;
     }
 
     bool sendDsiTable(const uint8_t* params)
@@ -395,22 +395,22 @@ private:
         const uint8_t madctl_rgb = 0x00u;  // RGB, upright (all 3 Tab5 panels use rotation_offset=0, rgb_order=1)
         const uint8_t teon_param = 0x00u;
 
-        if (detected_panel_ == input::Tab5PanelKind::Ili9881c) {
+        if (detected_panel_ == Tab5PanelKind::Ili9881c) {
             static constexpr uint8_t kPage0[3] = {0x98u, 0x81u, 0x00u};
-            if (!sendDsiTable(display::panels::ili9881c::kInitLane2)) return false;
+            if (!sendDsiTable(kIli9881cInitLane2)) return false;
             if (!sendDsiCmd(0xFFu, kPage0, sizeof(kPage0))) return false;
             if (!sendDsiCmd(0x11u)) return false;  // SLPOUT
             runtime::delayMs(120u);
-            if (!sendDsiTable(display::panels::ili9881c::kInitPage3)) return false;
-            if (!sendDsiTable(display::panels::ili9881c::kInitPage4And1)) return false;
+            if (!sendDsiTable(kIli9881cInitPage3)) return false;
+            if (!sendDsiTable(kIli9881cInitPage4And1)) return false;
             if (!sendDsiCmd(0x36u, &madctl_rgb, 1u)) return false;
             if (!sendDsiCmd(0x3Au, &colmod, 1u)) return false;
             if (!sendDsiCmd(0x35u)) return false;
             if (!sendDsiCmd(0xFEu)) return false;
             return sendDsiCmd(0x29u);  // DISPON
         }
-        if (detected_panel_ == input::Tab5PanelKind::St7123) {
-            if (!sendDsiTable(display::panels::st7123::kInitSetup)) return false;
+        if (detected_panel_ == Tab5PanelKind::St7123) {
+            if (!sendDsiTable(kSt7123InitSetup)) return false;
             if (!sendDsiCmd(0x36u, &madctl_rgb, 1u)) return false;
             if (!sendDsiCmd(0x3Au, &colmod, 1u)) return false;
             if (!sendDsiCmd(0x29u)) return false;  // DISPON
@@ -419,8 +419,8 @@ private:
             runtime::delayMs(120u);
             return true;
         }
-        if (detected_panel_ == input::Tab5PanelKind::St7121) {
-            if (!sendDsiTable(display::panels::st7121::kInitSetup)) return false;
+        if (detected_panel_ == Tab5PanelKind::St7121) {
+            if (!sendDsiTable(kSt7121InitSetup)) return false;
             if (!sendDsiCmd(0x36u, &madctl_rgb, 1u)) return false;
             if (!sendDsiCmd(0x3Au, &colmod, 1u)) return false;
             if (!sendDsiCmd(0x35u, &teon_param, 1u)) return false;
@@ -525,14 +525,14 @@ private:
                          &variants::frameworks::espidf::display::espPpaFallbackCacheSync);
 
         EspLcdDisplayConfig disp_cfg(dpi_panel_, kScreenW, kScreenH, lhal_if_v2_pixel_format_rgb565_le());
-        disp_cfg.setDirectFb(framebuffer_).setBlitter(blitter_->handle());
+        disp_cfg.setDirectFb(framebuffer_).setBlitter(blitter_->handle()).setBrightness(brightness_);
         const lhal_if_v2_status_t dst = display_device_.begin(disp_cfg);
         if (dst != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "EspLcdDisplay::begin err=%d", static_cast<int>(dst));
             releaseDisplayResources();
             return false;
         }
-        const auto bl_rc = backlight_.setLevel(kDefaultBacklightLevel);
+        const auto bl_rc = brightness_.setLevel(kDefaultBacklightLevel);
         if (bl_rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "backlight setLevel err=%d", static_cast<int>(bl_rc));
         }
@@ -542,7 +542,7 @@ private:
 
     bool initTouch()
     {
-        if (detected_panel_ == input::Tab5PanelKind::Ili9881c) {
+        if (detected_panel_ == Tab5PanelKind::Ili9881c) {
             // GT911 loads its configuration only after INT is held low for 50 ms following the reset.
             auto tp_int = hal_->Gpio.tryGetPin(kPinTpInt);
             if (tp_int.has_value()) {
@@ -552,8 +552,8 @@ private:
                 runtime::delayMs(50u);
                 (void)tp_int->setMode(types::gpio_mode_t::Input);
             }
-            input::Gt911Config cfg{};
-            cfg.i2c_addr     = input::Gt911Touch::kDefaultAddr1;
+            drivers::touch::Gt911Config cfg{};
+            cfg.i2c_addr     = drivers::touch::Gt911Touch::kDefaultAddr1;
             cfg.freq_hz      = kTouchFreqHz;
             cfg.lock_wait_us = 50000u;
             cfg.min_x        = 0;
@@ -569,9 +569,9 @@ private:
             touch_handle_ = touch_gt911_.handle();
             return true;
         }
-        if (detected_panel_ == input::Tab5PanelKind::St7123 || detected_panel_ == input::Tab5PanelKind::St7121) {
-            input::St7123Config cfg{};
-            cfg.i2c_addr     = input::St7123Touch::kDefaultAddr;
+        if (detected_panel_ == Tab5PanelKind::St7123 || detected_panel_ == Tab5PanelKind::St7121) {
+            drivers::touch::St7123Config cfg{};
+            cfg.i2c_addr     = drivers::touch::St7123Touch::kDefaultAddr;
             cfg.freq_hz      = kTouchFreqHz;
             cfg.lock_wait_us = 50000u;
             cfg.min_x        = 0;

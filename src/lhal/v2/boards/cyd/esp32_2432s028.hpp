@@ -14,9 +14,9 @@
 #include <lhal/v2/boards/board.hpp>
 #include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
-#include <lhal/v2/hal/display/panels/st7789.hpp>
+#include <lhal/v2/drivers/display/st7789.hpp>
 #include <lhal/v2/hal/hal_core.hpp>
-#include <lhal/v2/hal/input/touch_xpt2046.hpp>
+#include <lhal/v2/drivers/touch/xpt2046.hpp>
 #include <lhal/v2/hal/runtime/runtime.hpp>
 
 #include <cstdio>
@@ -113,12 +113,12 @@ public:
         return detected_panel_;
     }
 
-    input::Xpt2046Touch& rawTouch() noexcept
+    drivers::touch::Xpt2046Touch& rawTouch() noexcept
     {
         return touch_;
     }
 
-    const input::Xpt2046Touch& rawTouch() const noexcept
+    const drivers::touch::Xpt2046Touch& rawTouch() const noexcept
     {
         return touch_;
     }
@@ -145,7 +145,7 @@ public:
             std::snprintf(last_error_, sizeof(last_error_), "backlight.begin err=%d", static_cast<int>(bl_st));
             return make_unexpected(static_cast<error::error_t>(bl_st));
         }
-        backlight_ = backlight_dev_.handle();
+        brightness_ = backlight_dev_.handle();
 
         panel_state_ = initDisplay(hal) ? SlotState::Ready : SlotState::Failed;
         if (panel_state_ == SlotState::Ready) {
@@ -157,10 +157,10 @@ public:
 
     void end() noexcept
     {
-        if (backlight_.valid()) {
-            (void)backlight_.setLevel(0u);
+        if (brightness_.valid()) {
+            (void)brightness_.setLevel(0u);
         }
-        backlight_ = {};
+        brightness_ = {};
         backlight_dev_.end();
         touch_handle_ = {};
         touch_.end();
@@ -238,7 +238,7 @@ private:
         uint8_t raw[4]{};
         spi::MasterAccessor dev{bus, probe_cfg};
         const auto res = dev.readCommandData(0x04u, data::DataSpan{raw, sizeof(raw)});
-        if (res.has_value() && res.value() == sizeof(raw) && display::panels::st7789::isSt7789Rddid(raw)) {
+        if (res.has_value() && res.value() == sizeof(raw) && drivers::display::isSt7789Rddid(raw)) {
             return Panel::St7789;
         }
         return Panel::Ili9341;
@@ -257,7 +257,7 @@ private:
     gpio::Pin touch_irq_{};
     display::GpioBacklight backlight_dev_{};
     display::PortableSpiDisplay display_device_{};
-    input::Xpt2046Touch touch_{};
+    drivers::touch::Xpt2046Touch touch_{};
 
     bool initDisplay(Hal& hal)
     {
@@ -283,7 +283,7 @@ private:
         pcfg.native_format        = lhal_if_v2_pixel_format_rgb565_be();
         pcfg.temp_alloc_max_bytes = 0u;
         pcfg.window_cache         = display::WindowCache::PerAxis;
-        pcfg.backlight            = backlight_;
+        pcfg.brightness           = brightness_;
 
         auto rc = display_device_.attach(lcd_spi_bus_, pcfg);
         if (rc != LHAL_IF_V2_OK) {
@@ -339,7 +339,7 @@ private:
             return false;
         }
         runtime::delayMs(20u);
-        (void)backlight_.setLevel(65535u);
+        (void)brightness_.setLevel(65535u);
         return true;
     }
 
@@ -361,7 +361,7 @@ private:
             touch_irq_ok_ = touch_irq_.setMode(types::gpio_mode_t::Input).has_value();
         }
 
-        input::Xpt2046Config tcfg{};
+        drivers::touch::Xpt2046Config tcfg{};
         tcfg.pin_cs          = kPinTouchCs;
         tcfg.freq_hz         = kTouchFreqHz;
         tcfg.width           = kScreenW;
