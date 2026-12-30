@@ -319,18 +319,17 @@ private:
             touch_int_ok_ = touch_int_.setMode(types::gpio_mode_t::Input).has_value();
         }
         drivers::touch::Ft6336uConfig cfg{};
-        cfg.i2c_addr            = 0x38u;
-        cfg.freq_hz             = 400000u;
-        cfg.lock_wait_us        = 50000u;
-        cfg.min_x               = 0;
-        cfg.max_x               = kScreenW - 1;
-        cfg.min_y               = 0;
-        cfg.max_y               = kScreenH - 1;
-        cfg.max_points          = 2u;
-        cfg.stable_read_retries = 1u;
-        cfg.read_int_active     = touch_int_ok_ ? &readTouchIntActive : nullptr;
-        cfg.gpio_ctx            = this;
-        const auto rc           = touch_.begin(i2c_bus_, cfg);
+        cfg.i2c_addr        = 0x38u;
+        cfg.freq_hz         = 400000u;
+        cfg.lock_wait_us    = 50000u;
+        cfg.min_x           = 0;
+        cfg.max_x           = kScreenW - 1;
+        cfg.min_y           = 0;
+        cfg.max_y           = kScreenH - 1;
+        cfg.max_points      = 2u;
+        cfg.read_int_active = touch_int_ok_ ? &readTouchIntActive : nullptr;
+        cfg.gpio_ctx        = this;
+        const auto rc       = touch_.begin(i2c_bus_, cfg);
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "Ft6336uTouch.begin err=%d", static_cast<int>(rc));
             return false;

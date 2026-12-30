@@ -17,7 +17,10 @@ struct Ft6336uConfig {
     int32_t min_x = 0, max_x = 319, min_y = 0, max_y = 319;
     uint16_t max_points = 2u;
     input::TouchAxisConfig axis{};
-    uint8_t stable_read_retries             = 2u;  // Zero selects a single read.
+    /// Reads after the first one until two in a row agree. Zero selects a single read. With one,
+    /// a report that changes between the two reads ends in BUSY: about 5% of the reads of a moving
+    /// finger on a CoreS3.
+    uint8_t stable_read_retries             = 2u;
     bool (*read_int_active)(void*) noexcept = nullptr;
     void (*pulse_reset)(void*) noexcept     = nullptr;
     void (*pulse_wake)(void*) noexcept      = nullptr;

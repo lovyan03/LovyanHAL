@@ -227,6 +227,20 @@ TEST_F(Drivers, FtEvents)
     EXPECT_EQ(p[0].id, 3);
 }
 
+TEST_F(Drivers, FtUpdateBetweenTheReadsStillReturnsThePoint)
+{
+    // The default: the controller updates its report between the first two reads.
+    ftInit();
+    ASSERT_EQ(ft.begin(bus(), fc), LHAL_IF_V2_OK);
+    ftSample({1, 0x80, 10, 0x20, 20});
+    ftSample({1, 0x80, 12, 0x20, 21});
+    ftSample({1, 0x80, 12, 0x20, 21});
+    ASSERT_EQ(read(ft.handle()), LHAL_IF_V2_OK);
+    ASSERT_EQ(f.count, 1);
+    EXPECT_EQ(p[0].x, 12);
+    EXPECT_EQ(p[0].y, 21);
+}
+
 TEST_F(Drivers, FtUnstable)
 {
     ftInit();
