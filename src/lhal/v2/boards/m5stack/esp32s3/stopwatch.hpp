@@ -74,8 +74,8 @@ public:
     }
 
     /// MCU-based slaves (PM1 0x6E / IOE1 0x4F) can transiently NACK while
-    /// processing a command. On ESP-IDF v5.x i2c_master, data-phase NACK maps
-    /// to I2C_BUS_ERROR; v6.x maps it to I2C_NO_ACK.
+    /// processing a command. The ESP-IDF i2c_master driver reports that as
+    /// I2C_BUS_ERROR, other backends as I2C_NO_ACK.
     template <typename Fn>
     static auto retryMcuSlaveI2c(Fn&& fn) noexcept -> decltype(fn())
     {

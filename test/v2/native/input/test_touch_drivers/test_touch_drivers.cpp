@@ -692,15 +692,16 @@ TEST_F(Drivers, Cst816sSleepNackAndContactDecode)
     EXPECT_EQ(info.max_points, 1u);
     EXPECT_EQ(info.max_x, 233);
 
-    // First idle NACK emits count=0; second becomes WOULD_BLOCK.
-    steps.push_back({0x15u, {0x00u, 0x00u}, {}, LHAL_IF_V2_I2C_NO_ACK});
+    // First idle NACK emits count=0; second becomes WOULD_BLOCK. While it sleeps, an empty write is enough.
+    steps.push_back({0x15u, {}, {}, LHAL_IF_V2_I2C_NO_ACK});
     ASSERT_EQ(read(h), LHAL_IF_V2_OK);
     EXPECT_EQ(f.count, 0u);
-    steps.push_back({0x15u, {0x00u, 0x00u}, {}, LHAL_IF_V2_I2C_NO_ACK});
+    steps.push_back({0x15u, {}, {}, LHAL_IF_V2_I2C_NO_ACK});
     ASSERT_EQ(read(h), LHAL_IF_V2_OK);
     EXPECT_EQ(f.count, 0u);
 
     // Wake up: lazy init succeeds, then retries invalid count > 1 and decodes valid point.
+    steps.push_back({0x15u, {}, {}});
     steps.push_back({0x15u, {0x00u, 0x00u}, {}});
     steps.push_back({0x15u, {0xA7u}, {0xB7u, 0x77u, 0x02u}});
     steps.push_back({0x15u, {0xFAu, 0x20u}, {}});
@@ -717,6 +718,46 @@ TEST_F(Drivers, Cst816sSleepNackAndContactDecode)
     steps.push_back({0x15u, {0x02u}, Bytes(6u, 0u), LHAL_IF_V2_I2C_NO_ACK});
     EXPECT_EQ(read(h), LHAL_IF_V2_I2C_NO_ACK);
     cst8.end();
+}
+
+TEST_F(Drivers, Cst816sSleepBehindABusError)
+{
+    Cst816sTouch cst8;
+    Cst816sConfig cfg{};
+    cfg.lock_wait_us = 0u;
+
+    // ESP-IDF reports a missing ACK as a bus error; the empty write tells the two apart.
+    steps.push_back({0x15u, {0x00u, 0x00u}, {}, LHAL_IF_V2_I2C_BUS_ERROR});
+    steps.push_back({0x15u, {}, {}, LHAL_IF_V2_I2C_NO_ACK});
+    ASSERT_EQ(cst8.begin(bus(), cfg), LHAL_IF_V2_OK);
+    auto h = cst8.handle();
+    steps.push_back({0x15u, {}, {}, LHAL_IF_V2_I2C_NO_ACK});
+    ASSERT_EQ(read(h), LHAL_IF_V2_OK);
+    EXPECT_EQ(f.count, 0u);
+
+    // Awake, then asleep again.
+    steps.push_back({0x15u, {}, {}});
+    steps.push_back({0x15u, {0x00u, 0x00u}, {}});
+    steps.push_back({0x15u, {0xA7u}, {0xB7u, 0x77u, 0x02u}});
+    steps.push_back({0x15u, {0xFAu, 0x20u}, {}});
+    steps.push_back({0x15u, {0xEDu, 20u}, {}});
+    steps.push_back({0x15u, {0x02u}, Bytes(6u, 0u)});
+    ASSERT_EQ(read(h), LHAL_IF_V2_OK);
+    EXPECT_EQ(f.count, 0u);
+    steps.push_back({0x15u, {0x02u}, Bytes(6u, 0u), LHAL_IF_V2_I2C_BUS_ERROR});
+    steps.push_back({0x15u, {}, {}, LHAL_IF_V2_I2C_NO_ACK});
+    ASSERT_EQ(read(h), LHAL_IF_V2_OK);
+
+    // A device that answers the empty write is not asleep: keep the error.
+    steps.push_back({0x15u, {}, {}});
+    steps.push_back({0x15u, {0x02u}, Bytes(6u, 0u), LHAL_IF_V2_I2C_BUS_ERROR});
+    steps.push_back({0x15u, {}, {}});
+    EXPECT_EQ(read(h), LHAL_IF_V2_I2C_BUS_ERROR);
+    cst8.end();
+
+    steps.push_back({0x15u, {0x00u, 0x00u}, {}, LHAL_IF_V2_I2C_BUS_ERROR});
+    steps.push_back({0x15u, {}, {}});
+    EXPECT_EQ(cst8.begin(bus(), cfg), LHAL_IF_V2_I2C_BUS_ERROR);
 }
 
 TEST_F(Drivers, Cst9217InitDecodeAndAck)

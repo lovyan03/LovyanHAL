@@ -14,6 +14,9 @@ struct I2cMasterTrace {
     std::vector<std::string> calls;
     std::vector<int64_t> waits;
     std::vector<uint16_t> probe_addresses;
+    std::vector<uint16_t> device_addresses;
+    size_t removed_devices = 0;
+    std::vector<size_t> write_sizes;
     std::vector<uint32_t> stall_settings;
     uint32_t stall_register       = 0;
     uint32_t source_hz            = 40000000;

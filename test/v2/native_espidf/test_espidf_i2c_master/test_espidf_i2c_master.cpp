@@ -38,6 +38,8 @@
 #else
 #if defined(LHAL_TEST_ESPIDF_I2C_MASTER_NO_QUERY)
 #define ESP_IDF_VERSION ESP_IDF_VERSION_VAL(5, 3, 1)
+#elif defined(LHAL_TEST_ESPIDF_I2C_MASTER_IDF6)
+#define ESP_IDF_VERSION ESP_IDF_VERSION_VAL(6, 1, 0)
 #else
 #define ESP_IDF_VERSION ESP_IDF_VERSION_VAL(5, 5, 0)
 #endif
@@ -329,10 +331,61 @@ TEST(EspidfI2cMaster, DeferredRebuildAlsoEndsWithTheEmptyProbe)
     EXPECT_EQ(i2cMaster.calls[1], "write");
 }
 
+// What the driver returns for every transfer that did not reach DONE.
+#if defined(LHAL_TEST_ESPIDF_I2C_MASTER_IDF6)
+constexpr esp_err_t kUnfinished = ESP_ERR_INVALID_RESPONSE;
+#else
+constexpr esp_err_t kUnfinished = ESP_ERR_INVALID_STATE;
+#endif
+
+TEST(EspidfI2cMaster, UnfinishedTransferIsABusErrorAndRecovers)
+{
+    for (const bool receive : {false, true}) {
+        Harness h;
+        i2cMaster.calls.clear();
+        i2cMaster.wire_error = kUnfinished;
+        uint8_t byte         = 0;
+        auto result          = h.accessor.transfer(i2c::TransferDesc{}, data::ConstDataSpan{&byte, receive ? 0u : 1u},
+                                                   data::DataSpan{&byte, receive ? 1u : 0u});
+        EXPECT_EQ(lhal_test_support::resultOperation(result), error::error_t::I2C_BUS_ERROR);
+        EXPECT_EQ(h.accessor.context().runtime.ending, bus::EndState::Released);
+        EXPECT_EQ(i2cMaster.calls, (std::vector<std::string>{receive ? "read" : "write", "reset", "probe"}));
+    }
+}
+
+TEST(EspidfI2cMaster, ProbeAfterAnUnfinishedReadFirstClearsTheDriverPosition)
+{
+    Harness h;
+    uint8_t received = 0;
+    auto read        = [&] {
+        return h.accessor.transfer(i2c::TransferDesc{}, data::ConstDataSpan{}, data::DataSpan{&received, 1});
+    };
+    // An error that starts no recovery by itself.
+    i2cMaster.wire_error = ESP_ERR_NO_MEM;
+    EXPECT_FALSE(lhal_test_support::resultCompleted(read()));
+    i2cMaster.calls.clear();
+    EXPECT_TRUE(h.accessor.probe().has_value());
+    EXPECT_EQ(i2cMaster.calls, (std::vector<std::string>{"reset", "probe", "probe"}));
+    i2cMaster.calls.clear();
+    EXPECT_TRUE(h.accessor.probe().has_value());
+    EXPECT_EQ(i2cMaster.calls, (std::vector<std::string>{"probe"}));
+
+    // The driver's probe is not called while the position cannot be cleared.
+    i2cMaster.wire_error = ESP_ERR_NO_MEM;
+    EXPECT_FALSE(lhal_test_support::resultCompleted(read()));
+    i2cMaster.reset_error = ESP_ERR_INVALID_STATE;
+    i2cMaster.calls.clear();
+    EXPECT_FALSE(h.accessor.probe().has_value());
+    EXPECT_EQ(std::count(i2cMaster.calls.begin(), i2cMaster.calls.end(), "probe"), 0);
+    EXPECT_EQ(h.accessor.context().runtime.ending, bus::EndState::Stuck);
+    i2cMaster.reset_error = ESP_OK;
+    EXPECT_TRUE(h.accessor.probe().has_value());
+}
+
 TEST(EspidfI2cMaster, UnfinishedEmptyProbeIsStuckAndTheNextAccessRecovers)
 {
     Harness h;
-    i2cMaster.wire_error = ESP_ERR_INVALID_STATE;
+    i2cMaster.wire_error = kUnfinished;
     i2cMaster.wire_hook  = [&] {
         if (i2cMaster.calls.back() != "probe") i2cMaster.wire_error = ESP_ERR_TIMEOUT;  // for the probe
     };
@@ -534,9 +587,35 @@ TEST(EspidfI2cNative, BorrowedTransferWaitsForQueuedCompletion)
     EXPECT_FALSE(lhal_test_support::resultCompleted(timed_out));
     EXPECT_EQ(lhal_test_support::resultOperation(timed_out), error::error_t::TIMEOUT_ERROR);
     EXPECT_EQ(accessor.context().runtime.ending, bus::EndState::Released);
-    // No empty probe on a borrowed bus: the driver may still hold the state of an unfinished read.
-    EXPECT_EQ(i2cMaster.calls, (std::vector<std::string>{"write", "wait_all_done", "reset"}));
+    // The recovery of a borrowed bus ends with an empty write, not with a probe: a probe would
+    // use the position of an unfinished read that the driver still holds.
+    EXPECT_EQ(i2cMaster.calls, (std::vector<std::string>{"write", "wait_all_done", "reset", "write"}));
+    EXPECT_EQ(i2cMaster.write_sizes.back(), 0u);
+    EXPECT_EQ(i2cMaster.device_addresses.back(), 0x7Fu);
+    EXPECT_EQ(i2cMaster.removed_devices, i2cMaster.device_addresses.size());
     EXPECT_TRUE(accessor.endAccess().has_value());
+
+    // The empty write needs no ACK, but it must have started.
+    std::vector<std::pair<esp_err_t, bus::EndState>> cases{{kUnfinished, bus::EndState::Released},
+                                                           {ESP_ERR_TIMEOUT, bus::EndState::Stuck}};
+#if defined(LHAL_TEST_ESPIDF_I2C_MASTER_IDF6)
+    cases.push_back({ESP_ERR_INVALID_STATE, bus::EndState::Stuck});  // the clear-bus before the start failed
+#endif
+    for (const auto& [error, ending] : cases) {
+        i2cMaster.calls.clear();
+        i2cMaster.wire_hook = [&, error = error] {
+            if (i2cMaster.calls.back() == "write" && i2cMaster.calls.size() == 1) i2cMaster.wire_error = error;
+        };
+        ASSERT_TRUE(accessor.beginAccess(bus::WaitFor::ms(1000)).has_value());
+        (void)accessor.write(data::ConstDataSpan{&byte, 1});
+        EXPECT_EQ(accessor.context().runtime.ending, ending);
+        EXPECT_EQ(i2cMaster.removed_devices, i2cMaster.device_addresses.size());
+        i2cMaster.wire_hook = {};
+        (void)accessor.endAccess();
+        // The next access recovers from a stuck ending.
+        ASSERT_TRUE(accessor.beginAccess(bus::WaitFor::ms(1000)).has_value());
+        EXPECT_TRUE(accessor.endAccess().has_value());
+    }
 
     i2cMaster.calls.clear();
     i2cMaster.reset_error = ESP_ERR_INVALID_STATE;

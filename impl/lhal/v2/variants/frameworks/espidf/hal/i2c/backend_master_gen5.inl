@@ -63,21 +63,16 @@ error::error_t mapEspErr(::esp_err_t err)
 {
     switch (err) {
         case ESP_ERR_INVALID_STATE:
-            // The gen5 sync driver returns this for ANY transaction that did
-            // not reach DONE: on v5.x that folds NACK, SCL timeout,
-            // arbitration loss and abort-recovery into one code (v6.0+ splits
-            // the NACK case out as ESP_ERR_INVALID_RESPONSE below). These are
-            // wire-level failures, not caller errors -- mapping them to
-            // INVALID_ARGUMENT sent a real-bus diagnosis chasing argument
-            // validation. I2C_BUS_ERROR is the closest truthful class the
-            // return code allows.
-            return error::error_t::I2C_BUS_ERROR;
-        case ESP_ERR_NOT_FOUND:
-            return error::error_t::I2C_NO_ACK;
         case ESP_ERR_INVALID_RESPONSE:
-            // ESP-IDF v6.0+ reports a NACKed transfer with this code (v5.x
-            // used ESP_ERR_INVALID_STATE, which is ambiguous with driver-state
-            // errors and therefore not mapped to I2C_NO_ACK).
+            // The gen5 sync driver returns one code for ANY transfer that did
+            // not reach DONE: a NACK, an SCL timeout, arbitration loss or an
+            // abort. It is ESP_ERR_INVALID_STATE on v5.x and
+            // ESP_ERR_INVALID_RESPONSE on v6.x, where the driver comment names
+            // only the NACK. Taking that for I2C_NO_ACK left a stalled bus
+            // without recovery, and the next probe crashed. I2C_BUS_ERROR is
+            // the closest truthful class the return code allows.
+            return error::error_t::I2C_BUS_ERROR;
+        case ESP_ERR_NOT_FOUND:  // only from i2c_master_probe()
             return error::error_t::I2C_NO_ACK;
         default:
             return ::lhal::v2::variants::frameworks::espidf::detail::mapEspErrCommon(err,
@@ -279,6 +274,7 @@ error::error_t Bus_espidf::attachBorrowedNative(::i2c_master_bus_handle_t bus_ha
         }
     }
     _bus_handle      = bus_handle;
+    _read_unfinished = false;
     _owns_bus        = false;
     _controller_port = impl_espidf_gen5::resolvePortOf(bus_handle);
     // The public borrowed handle does not expose its selected source clock.
@@ -420,6 +416,7 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
         }
     }
     _bus_handle      = created;
+    _read_unfinished = false;
     _port_claimed    = true;
     _controller_port = controller;
     _config          = config;
@@ -575,14 +572,51 @@ result_t<void> Bus_espidf::settleAfterReset()
 {
     auto idle = confirmBusIdle();
     if (!idle.has_value()) return idle;
-    // Only on a bus that was just rebuilt. A borrowed one keeps the driver's contains_read flag
-    // of an unfinished read, and the interrupt of the probe would then store through a null
-    // pointer (ESP-IDF 5.5 and 6.1).
-    if (!_owns_bus) return {};
-
     constexpr uint16_t kReservedAddress = 0x7F;
     constexpr uint32_t kResyncTimeoutMs = 10;
-    const auto timeout                  = impl_espidf_gen5::transactionTimeoutMs(kResyncTimeoutMs);
+    if (!_owns_bus) {
+#if LHAL_ESPIDF_I2C_GEN5_HAS_MULTI_BUFFER
+        // A borrowed bus is not rebuilt, so the driver still holds the position of an unfinished
+        // read, and the interrupt of a later i2c_master_probe() can store through a null
+        // pointer. A device transfer resets that position. An empty write does it, and puts the
+        // same START / address / STOP on the wire.
+        i2c::MasterAccessConfig cfg{};
+        cfg.address  = kReservedAddress;
+        cfg.freq     = 100000u;
+        auto ensured = ensureDevice(cfg, kResyncTimeoutMs * 1000u);
+        if (!ensured.has_value()) return ensured;
+        const auto wait = impl_espidf_gen5::transactionTimeoutMs(kResyncTimeoutMs);
+        if (!wait.has_value()) return lhal::v2::make_unexpected(wait.error());
+        uint8_t unused = 0;
+        ::i2c_master_transmit_multi_buffer_info_t none[1]{};
+        none[0].write_buffer = &unused;
+        none[0].buffer_size  = 0;
+        const auto sent      = ::i2c_master_multi_buffer_transmit(_dev_handle, none, 1, *wait);
+        auto removed         = removeDevice();
+        if (!removed.has_value()) return removed;
+            // No device answers here, so the expected result is the code of a transfer that started
+            // and did not finish. Any other error came before the driver reset the position. On 5.x
+            // a failed clear-bus before the start has the same code; the reset that just succeeded
+            // makes that unlikely.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+        constexpr ::esp_err_t kUnfinished = ESP_ERR_INVALID_RESPONSE;
+#else
+        constexpr ::esp_err_t kUnfinished = ESP_ERR_INVALID_STATE;
+#endif
+        if (sent != ESP_OK && sent != kUnfinished) {
+            return lhal::v2::make_unexpected(impl_espidf_gen5::mapEspErr(sent));
+        }
+        _read_unfinished = false;
+        return confirmBusIdle();
+#else
+        // ESP-IDF 5.3 keeps the position across transfers: sending anything here could itself
+        // run into the null pointer.
+        _read_unfinished = false;
+        return {};
+#endif
+    }
+
+    const auto timeout = impl_espidf_gen5::transactionTimeoutMs(kResyncTimeoutMs);
     if (!timeout.has_value()) return lhal::v2::make_unexpected(timeout.error());
     const auto mapped = impl_espidf_gen5::mapEspErr(::i2c_master_probe(_bus_handle, kReservedAddress, *timeout));
     // With or without an ACK the probe ended with STOP.
@@ -718,7 +752,9 @@ result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::
         recordTimeoutDegradation(false, timing->stall_degraded);
         context.runtime.ending     = bus::EndState::Unknown;
         const auto wire_started_us = service::sharedNowUs();
-        const auto mapped          = impl_espidf_gen5::mapEspErr(call(timing->vendor_timeout_ms));
+        const ::esp_err_t wire_err = call(timing->vendor_timeout_ms);
+        const auto mapped          = impl_espidf_gen5::mapEspErr(wire_err);
+        _read_unfinished           = wire_err != ESP_OK && (have_rx || _read_unfinished);
         if (error::isError(mapped)) {
             const bool recover = mapped == error::error_t::TIMEOUT_ERROR || mapped == error::error_t::I2C_BUS_ERROR;
             // The SDK can report the same status for a wire stall and for
@@ -765,7 +801,8 @@ result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::
             const auto waited =
                 impl_espidf_gen5::mapEspErr(::i2c_master_bus_wait_all_done(_bus_handle, timing->vendor_timeout_ms));
             if (error::isError(waited)) {
-                auto recovered = recoverBusAfterWireFault(waited);
+                _read_unfinished = have_rx || _read_unfinished;
+                auto recovered   = recoverBusAfterWireFault(waited);
                 if (!recovered.has_value()) {
                     context.runtime.ending       = bus::EndState::Stuck;
                     context.runtime.ending_error = recovered.error();
@@ -783,6 +820,18 @@ result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::
         auto removed = removeDevice();
         if (!removed.has_value()) {
             return lhal::v2::make_unexpected(removed.error());
+        }
+        if (_read_unfinished) {
+            // The driver keeps the position of an unfinished read, and i2c_master_probe() does not
+            // reset it: its interrupt would follow a null pointer. Whatever the read reported,
+            // clear the position first, or do not call the driver at all.
+            auto recovered = recoverBusAfterWireFault(error::error_t::I2C_BUS_ERROR);
+            if (!recovered.has_value()) {
+                context.runtime.ending       = bus::EndState::Stuck;
+                context.runtime.ending_error = recovered.error();
+                context.runtime.stage        = bus::TransferStage::Recover;
+                return recovered;
+            }
         }
         return runWire([&](int timeout) { return ::i2c_master_probe(_bus_handle, cfg.address, timeout); });
     }

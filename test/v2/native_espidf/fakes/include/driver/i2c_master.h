@@ -65,12 +65,14 @@ inline esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t, const i2c_de
                                            i2c_master_dev_handle_t* out)
 {
     lhal_hostharness::i2cMaster.stall_settings.push_back(cfg->scl_wait_us);
+    lhal_hostharness::i2cMaster.device_addresses.push_back(cfg->device_address);
     static i2c_master_dev_t dev;
     *out = &dev;
     return ESP_OK;
 }
 inline esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t)
 {
+    ++lhal_hostharness::i2cMaster.removed_devices;
     return ESP_OK;
 }
 inline esp_err_t i2c_master_bus_reset(i2c_master_bus_handle_t)
@@ -83,8 +85,9 @@ inline esp_err_t i2c_master_probe(i2c_master_bus_handle_t, uint16_t address, int
     lhal_hostharness::i2cMaster.probe_addresses.push_back(address);
     return lhal_hostharness::completeI2c("probe", ms);
 }
-inline esp_err_t i2c_master_transmit(i2c_master_dev_handle_t, const uint8_t*, size_t, int ms)
+inline esp_err_t i2c_master_transmit(i2c_master_dev_handle_t, const uint8_t*, size_t size, int ms)
 {
+    lhal_hostharness::i2cMaster.write_sizes.push_back(size);
     return lhal_hostharness::completeI2c("write", ms);
 }
 inline esp_err_t i2c_master_receive(i2c_master_dev_handle_t, uint8_t*, size_t, int ms)
@@ -95,8 +98,11 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
 {
     return lhal_hostharness::completeI2c("restart", ms);
 }
-inline esp_err_t i2c_master_multi_buffer_transmit(i2c_master_dev_handle_t, i2c_master_transmit_multi_buffer_info_t*,
-                                                  size_t, int ms)
+inline esp_err_t i2c_master_multi_buffer_transmit(i2c_master_dev_handle_t,
+                                                  i2c_master_transmit_multi_buffer_info_t* info, size_t count, int ms)
 {
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) total += info[i].buffer_size;
+    lhal_hostharness::i2cMaster.write_sizes.push_back(total);
     return lhal_hostharness::completeI2c("write", ms);
 }
