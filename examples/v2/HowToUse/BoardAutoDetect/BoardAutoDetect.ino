@@ -64,7 +64,7 @@ void setup()
 {
     (void)lhal::v2::console::begin();
 
-    const auto status = g_board.begin(lhal::v2::Lovyan_Hal);
+    const auto status = g_board.begin();
     if (status != lhal::v2::boards::AutoDetectStatus::Ok) {
         LHAL_LOGE("app", "AutoBoard::begin failed (status=%d): %s", static_cast<int>(status), g_board.lastError());
         return;

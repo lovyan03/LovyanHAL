@@ -7,6 +7,7 @@
 #include "../i2c_util.hpp"
 #include "tab5_panels.hpp"
 
+#include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
 #include <lhal/v2/drivers/touch/gt911.hpp>
@@ -80,15 +81,15 @@ public:
 
     static ProbeResult probe(Hal& hal) noexcept
     {
-        if (!hal.begin().has_value()) return ProbeResult::Indeterminate;
-        bool created = false;
-        auto bus     = bus::detail::PoolBusAcquisition::acquireOpen(
-            hal.I2C, i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl), created);
-        if (!bus.has_value()) return ProbeResult::Indeterminate;
+        if (!detail::requireLocalHal(hal).has_value()) return ProbeResult::Indeterminate;
+        auto acquired = hal.I2C.acquireOpen(i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl));
+        if (!acquired.has_value()) return ProbeResult::Indeterminate;
+        const auto bus     = acquired.value().handle;
+        const bool created = acquired.value().created;
 
         auto result = ProbeResult::Match;
         for (const uint8_t addr : {kAddrPi4io1, kAddrPi4io2}) {
-            i2c::MasterAccessor dev{bus.value(), i2c::MasterAccessConfig{}.setAddress(addr).setFreq(kI2cFreqHz)};
+            i2c::MasterAccessor dev{bus, i2c::MasterAccessConfig{}.setAddress(addr).setFreq(kI2cFreqHz)};
             const auto ack = dev.probe();
             if (!ack.has_value()) {
                 result =
@@ -105,20 +106,34 @@ public:
                 break;
             }
         }
-        if (created && !hal.I2C.close(bus.value()).has_value()) return ProbeResult::Indeterminate;
+        if (created && !hal.I2C.close(bus).has_value()) return ProbeResult::Indeterminate;
         return result;
     }
 
-    result_t<void> begin(Hal& hal = getDefaultHal())
+    result_t<void> begin()
     {
-        end();
-        hal_              = &hal;
-        const auto status = hal.begin();
+        auto& hal         = getDefaultHal();
+        const auto status = detail::ensureDefaultLocalHalResult(hal);
         if (!status.has_value()) {
-            std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
-            hal_ = nullptr;
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
             return status;
         }
+        return begin(hal);
+    }
+
+    result_t<void> begin(Hal& hal)
+    {
+        const auto status = detail::requireLocalHal(hal);
+        if (!status.has_value()) {
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
+            return status;
+        }
+        end();
+        hal_            = &hal;
         const auto prep = preparePowerAndDetectPanel(hal);
         if (!prep.has_value()) {
             char saved_error[sizeof(last_error_)]{};
@@ -152,11 +167,7 @@ public:
         touch_st7123_.end();
         display_ = {};
         releaseDisplayResources();
-        if (hal_ != nullptr && i2c_owned_) {
-            (void)hal_->I2C.close(i2c_bus_);
-        }
-        i2c_owned_ = false;
-        i2c_bus_   = {};
+        (void)i2c_bus_.close();
         if (hal_ != nullptr && tp_int_used_) {
             auto tp_int = hal_->Gpio.tryGetPin(kPinTpInt);
             if (tp_int.has_value()) {
@@ -221,10 +232,9 @@ private:
     }
 
     Hal* hal_                     = nullptr;
-    bool i2c_owned_               = false;
     bool tp_int_used_             = false;
     Tab5PanelKind detected_panel_ = Tab5PanelKind::Unknown;
-    i2c::BusHandle i2c_bus_{};
+    bus::OwnedBus<i2c::BusHandle> i2c_bus_{};
     BacklightProvider backlight_dev_{};
     drivers::touch::Gt911Touch touch_gt911_{};
     drivers::touch::St7123Touch touch_st7123_{};
@@ -276,16 +286,16 @@ private:
         }
         brightness_ = backlight_dev_.handle();
 
-        auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(
-            hal.I2C, i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl), i2c_owned_);
+        auto i2c = i2c_bus_.acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl));
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
             return make_unexpected(i2c.error());
         }
-        i2c_bus_ = i2c.value();
 
-        i2c::MasterAccessor pi4io1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(kAddrPi4io1).setFreq(kI2cFreqHz)};
-        i2c::MasterAccessor pi4io2{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(kAddrPi4io2).setFreq(kI2cFreqHz)};
+        i2c::MasterAccessor pi4io1{i2c_bus_.handle(),
+                                   i2c::MasterAccessConfig{}.setAddress(kAddrPi4io1).setFreq(kI2cFreqHz)};
+        i2c::MasterAccessor pi4io2{i2c_bus_.handle(),
+                                   i2c::MasterAccessConfig{}.setAddress(kAddrPi4io2).setFreq(kI2cFreqHz)};
         const auto id1 = pi4io1.readRegister8(kPi4ioRegChipId);
         const auto id2 = pi4io2.readRegister8(kPi4ioRegChipId);
         if (!id1.has_value() || !id2.has_value() || !isPi4ioId(id1.value()) || !isPi4ioId(id2.value())) {
@@ -341,12 +351,12 @@ private:
     Tab5PanelKind detectPanelViaTouch() noexcept
     {
         i2c::MasterAccessor st_ack{
-            i2c_bus_,
+            i2c_bus_.handle(),
             i2c::MasterAccessConfig{}.setAddress(drivers::touch::St7123Touch::kDefaultAddr).setFreq(kI2cFreqHz)};
         lhal_if::v2::I2cDevice st_dev{};
-        (void)st_dev.begin(i2c_bus_, drivers::touch::St7123Touch::kDefaultAddr, kI2cFreqHz, false, 50000u);
+        (void)st_dev.begin(i2c_bus_.handle(), drivers::touch::St7123Touch::kDefaultAddr, kI2cFreqHz, false, 50000u);
         i2c::MasterAccessor gt_dev{
-            i2c_bus_,
+            i2c_bus_.handle(),
             i2c::MasterAccessConfig{}.setAddress(drivers::touch::Gt911Touch::kDefaultAddr1).setFreq(kI2cFreqHz)};
         static constexpr uint8_t kFwReg[2] = {0x00u, 0x00u};
 
@@ -561,7 +571,7 @@ private:
             cfg.min_y        = 0;
             cfg.max_y        = kScreenH - 1;
             cfg.max_points   = 5u;
-            const auto rc    = touch_gt911_.begin(i2c_bus_, cfg);
+            const auto rc    = touch_gt911_.begin(i2c_bus_.handle(), cfg);
             if (rc != LHAL_IF_V2_OK) {
                 std::snprintf(last_error_, sizeof(last_error_), "Gt911Touch.begin err=%d", static_cast<int>(rc));
                 return false;
@@ -579,7 +589,7 @@ private:
             cfg.min_y        = 0;
             cfg.max_y        = kScreenH - 1;
             cfg.max_points   = 5u;
-            const auto rc    = touch_st7123_.begin(i2c_bus_, cfg);
+            const auto rc    = touch_st7123_.begin(i2c_bus_.handle(), cfg);
             if (rc != LHAL_IF_V2_OK) {
                 std::snprintf(last_error_, sizeof(last_error_), "St7123Touch.begin err=%d", static_cast<int>(rc));
                 return false;

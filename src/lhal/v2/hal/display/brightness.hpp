@@ -6,9 +6,23 @@
 
 #include "../../../../lhal_if/v2/common.h"
 
+#include <atomic>
 #include <cstdint>
 
 namespace lhal::v2::display {
+
+/// Allocates a process-wide non-zero generation token for display, blitter, and
+/// brightness providers. Uses a 32-bit atomic counter to avoid 64-bit libatomic
+/// dependencies on 32-bit MCUs, skipping zero on wraparound.
+inline uint64_t nextToken() noexcept
+{
+    static std::atomic<uint32_t> counter{1u};
+    uint32_t v = counter.fetch_add(1u, std::memory_order_relaxed);
+    if (v == 0u) {
+        v = counter.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return static_cast<uint64_t>(v);
+}
 
 /// Function table for a brightness provider bound to a `BrightnessHandle`.
 /// Any non-zero `token` may be used to invalidate handles after provider `end()`.

@@ -69,7 +69,8 @@ private:
     friend struct NativeProvider;
 
     static result_t<bus::BusHandleToken> acquireBorrowed(bus::IHalBackend& backend, const IBusConfig& config,
-                                                         ::Stream& stream, bool hardware_serial, uint16_t provider);
+                                                         ::Stream& stream, bool hardware_serial, uint16_t provider,
+                                                         bool* created = nullptr);
     result_t<void> initBorrowedDirect(const IBusConfig& config, ::Stream& stream, bool hardware_serial);
     result_t<void> adoptBorrowedNative(::Stream& stream, bool hardware_serial, const IBusConfig& config);
     result_t<void> teardown(void);
@@ -94,12 +95,13 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_arduino(const bus::Lo
 template <>
 struct NativeProvider<native::Borrowed<::HardwareSerial>> {
     static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&,
-                                                 native::Borrowed<::HardwareSerial>);
+                                                 native::Borrowed<::HardwareSerial>, bool* created = nullptr);
 };
 
 template <>
 struct NativeProvider<native::Borrowed<::Stream>> {
-    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::Stream>);
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::Stream>,
+                                                 bool* created = nullptr);
 };
 
 }  // namespace lhal::v2::uart

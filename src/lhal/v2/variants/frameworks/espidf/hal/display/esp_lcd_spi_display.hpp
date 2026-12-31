@@ -63,8 +63,8 @@ public:
         }
         // Unset GPIO group / allocator come from the bus's resource domain
         // (see SpiPanelConfig::gpio); never from the default Hal.
-        lhal::v2::display::detail::PanelResources resources;
-        const lhal_if_v2_status_t rst = lhal::v2::display::detail::resolvePanelResources(bus, cfg, resources);
+        lhal::v2::display::BusResources resources;
+        const lhal_if_v2_status_t rst = lhal::v2::display::resolveBusResources(bus, cfg.gpio, cfg.allocator, resources);
         if (rst != LHAL_IF_V2_OK) {
             return rst;
         }
@@ -113,7 +113,7 @@ public:
         // gets no reset pin and resets the panel with SWRESET instead.
         gpio::GPIOGroup* gg = resources.gpio;
         if (cfg.pin_rst >= 0 && gg != nullptr) {
-            auto pin = lhal::v2::display::detail::panelOutput(*gg, cfg.pin_rst, true);
+            auto pin = lhal::v2::display::panelOutput(*gg, cfg.pin_rst, true);
             if (!pin.has_value()) {
                 end();
                 return static_cast<lhal_if_v2_status_t>(pin.error());
@@ -126,7 +126,7 @@ public:
         _bl_active_high = cfg.bl_active_high;
         _has_bl         = false;
         if (cfg.pin_bl >= 0 && gg != nullptr) {
-            auto pin = lhal::v2::display::detail::panelOutput(*gg, cfg.pin_bl, !_bl_active_high);
+            auto pin = lhal::v2::display::panelOutput(*gg, cfg.pin_bl, !_bl_active_high);
             if (!pin.has_value()) {
                 end();
                 return static_cast<lhal_if_v2_status_t>(pin.error());

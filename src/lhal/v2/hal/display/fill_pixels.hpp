@@ -8,7 +8,15 @@
 #include <cstdint>
 #include <cstring>
 
-namespace lhal::v2::display::detail {
+namespace lhal::v2::display {
+
+/// Magnitude of a signed row stride in bytes, safe for `INT32_MIN`.
+inline uint32_t absStride(int32_t s) noexcept
+{
+    return (s < 0) ? static_cast<uint32_t>(-static_cast<int64_t>(s)) : static_cast<uint32_t>(s);
+}
+
+namespace detail {
 
 /// Stores `count` pixels of `N` bytes one by one; `N` fixed so the stores unroll.
 template <size_t N>
@@ -25,6 +33,8 @@ inline uint8_t* storePixels(uint8_t* dst, const uint8_t* pixel, size_t count) no
     }
     return dst;
 }
+
+}  // namespace detail
 
 /// Writes `count` copies of the `pixel_bytes` bytes at `pixel` to `dst`.
 /// The caller makes sure that `count * pixel_bytes` fits in size_t.
@@ -45,13 +55,13 @@ inline void fillPixels(uint8_t* dst, const uint8_t* pixel, size_t pixel_bytes, s
     const size_t first             = (count < kStoredPixels) ? count : kStoredPixels;
     switch (pixel_bytes) {
         case 2u:
-            storePixels<2u>(dst, pixel, first);
+            detail::storePixels<2u>(dst, pixel, first);
             break;
         case 3u:
-            storePixels<3u>(dst, pixel, first);
+            detail::storePixels<3u>(dst, pixel, first);
             break;
         case 4u:
-            storePixels<4u>(dst, pixel, first);
+            detail::storePixels<4u>(dst, pixel, first);
             break;
         default:
             for (size_t p = 0u; p < first; ++p) {
@@ -74,22 +84,28 @@ inline void fillPixelRows(uint8_t* dst, ptrdiff_t stride, size_t rows, const uin
 {
     constexpr size_t kNarrowPixels = 16u;
     if (count <= kNarrowPixels && pixel_bytes >= 2u && pixel_bytes <= 4u) {
-        for (; rows != 0u; --rows, dst += stride) {
+        for (; rows != 0u; --rows) {
             if (pixel_bytes == 2u) {
-                storePixels<2u>(dst, pixel, count);
+                detail::storePixels<2u>(dst, pixel, count);
             } else if (pixel_bytes == 3u) {
-                storePixels<3u>(dst, pixel, count);
+                detail::storePixels<3u>(dst, pixel, count);
             } else {
-                storePixels<4u>(dst, pixel, count);
+                detail::storePixels<4u>(dst, pixel, count);
+            }
+            if (rows > 1u) {
+                dst += stride;
             }
         }
         return;
     }
-    for (; rows != 0u; --rows, dst += stride) {
+    for (; rows != 0u; --rows) {
         fillPixels(dst, pixel, pixel_bytes, count);
+        if (rows > 1u) {
+            dst += stride;
+        }
     }
 }
 
-}  // namespace lhal::v2::display::detail
+}  // namespace lhal::v2::display
 
 #endif  // LHAL_V2_HAL_DISPLAY_FILL_PIXELS_HPP_

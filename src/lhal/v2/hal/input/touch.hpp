@@ -16,9 +16,10 @@ struct TouchAxisConfig {
     bool mirror_y = false;
 };
 
-namespace detail {
-// Share generations across all providers, including objects rebuilt at the same address.
-// Uses uint32_t atomic to avoid libatomic 64-bit link dependencies on 32-bit MCUs.
+/// Allocates a process-wide non-zero generation token for touch providers.
+/// Shares generations across all providers, including objects rebuilt at the
+/// same address. Uses a 32-bit atomic to avoid libatomic 64-bit link
+/// dependencies on 32-bit MCUs.
 inline uint64_t nextTouchToken() noexcept
 {
     static std::atomic<uint32_t> counter{1u};
@@ -27,6 +28,7 @@ inline uint64_t nextTouchToken() noexcept
     return static_cast<uint64_t>(token);
 }
 
+namespace detail {
 constexpr uint32_t nextTouchSequence(uint32_t seq) noexcept
 {
     return seq == UINT32_MAX ? 1u : seq + 1u;
@@ -71,7 +73,7 @@ public:
         _axis          = axis;
         _frame         = {};
         _pending_empty = false;
-        _token         = detail::nextTouchToken();
+        _token         = nextTouchToken();
         return LHAL_IF_V2_OK;
     }
     void end() noexcept

@@ -10,8 +10,8 @@
 #define LHAL_V2_DRIVERS_DISPLAY_CO5300_HPP_
 
 #include "../../hal/display/brightness.hpp"
-#include "../../hal/display/detail.hpp"
 #include "../../hal/display/fill_pixels.hpp"
+#include "../../hal/display/provider_support.hpp"
 #include "../../../../lhal_if/v2/image/display.hpp"
 #include "../../hal/data.hpp"
 #include "../../hal/gpio/group.hpp"
@@ -141,25 +141,13 @@ public:
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
 
-        gpio::GPIOGroup* gg          = cfg.gpio;
-        memory::Allocator* allocator = cfg.allocator;
-        std::shared_ptr<void> lifetime{};
-        {
-            auto& reg    = bus::GlobalBusRegistry::instance();
-            auto entered = reg.enterAccess(bus.token(), types::bus_kind_t::SPI, bus::BusRole::Master);
-            if (!entered.has_value()) {
-                return (entered.error() == error::error_t::INVALID_ARGUMENT) ? LHAL_IF_V2_INVALID_ARGUMENT
-                                                                             : LHAL_IF_V2_CLOSED;
-            }
-            bus::IBus* ibus = entered.value();
-            if (ibus->hasBoundLocalResources()) {
-                const auto& res = ibus->localResourceContext();
-                if (gg == nullptr) gg = res.gpio;
-                if (allocator == nullptr) allocator = res.memory;
-                if (cfg.gpio == nullptr || cfg.allocator == nullptr) lifetime = res.lifetime;
-            }
-            (void)reg.leaveAccess(bus.token());
+        v2::display::BusResources resources{};
+        const lhal_if_v2_status_t rst = v2::display::resolveBusResources(bus, cfg.gpio, cfg.allocator, resources);
+        if (rst != LHAL_IF_V2_OK) {
+            return rst;
         }
+        gpio::GPIOGroup* gg          = resources.gpio;
+        memory::Allocator* allocator = resources.allocator;
         if (cfg.pin_rst >= 0 && gg == nullptr) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
@@ -170,10 +158,10 @@ public:
         _cfg.allocator      = allocator;
         _cfg.gpio           = gg;
         _pixel_bytes        = static_cast<size_t>(bpp / 8u);
-        _resources_lifetime = std::move(lifetime);
+        _resources_lifetime = std::move(resources.lifetime);
 
         if (cfg.pin_rst >= 0 && gg != nullptr) {
-            auto pin = v2::display::detail::panelOutput(*gg, cfg.pin_rst, true);
+            auto pin = v2::display::panelOutput(*gg, cfg.pin_rst, true);
             if (!pin.has_value()) {
                 end();
                 return static_cast<lhal_if_v2_status_t>(pin.error());
@@ -205,8 +193,8 @@ public:
         _bus = bus;
         _dev.emplace(bus, access_cfg);
         _brightness = 0u;
-        _token      = v2::display::detail::nextToken();
-        _bl_token   = v2::display::detail::nextToken();
+        _token      = v2::display::nextToken();
+        _bl_token   = v2::display::nextToken();
         return LHAL_IF_V2_OK;
     }
 
@@ -501,7 +489,7 @@ private:
         const uint32_t req_end = static_cast<uint32_t>(src->x) + src->width;
         if (req_end > 65535u) return LHAL_IF_V2_INVALID_ARGUMENT;
         const uint32_t min_stride = lhal_if_v2_pixel_row_bytes(src->format, static_cast<uint16_t>(req_end));
-        if (v2::display::detail::absStride(src->stride_bytes) < min_stride) return LHAL_IF_V2_INVALID_ARGUMENT;
+        if (v2::display::absStride(src->stride_bytes) < min_stride) return LHAL_IF_V2_INVALID_ARGUMENT;
 
         const size_t row_bytes = static_cast<size_t>(src->width) * self->_pixel_bytes;
         const auto* base       = static_cast<const uint8_t*>(src->data);
@@ -546,17 +534,17 @@ private:
             static_cast<uint8_t>((raw_color >> 24) & 0xFFu),
         };
         bool prepared = false;
-        return self->streamWindow(
-            rect->x, rect->y, rect->w, rect->h, [&](uint8_t* dst, size_t cap, size_t sent, size_t total) -> size_t {
-                const size_t rem   = total - sent;
-                const size_t chunk = (rem < cap) ? rem : cap;
-                if (!prepared) {
-                    const size_t px_count = chunk / self->_pixel_bytes;
-                    v2::display::detail::fillPixels(dst, color_bytes, self->_pixel_bytes, px_count);
-                    prepared = true;
-                }
-                return chunk;
-            });
+        return self->streamWindow(rect->x, rect->y, rect->w, rect->h,
+                                  [&](uint8_t* dst, size_t cap, size_t sent, size_t total) -> size_t {
+                                      const size_t rem   = total - sent;
+                                      const size_t chunk = (rem < cap) ? rem : cap;
+                                      if (!prepared) {
+                                          const size_t px_count = chunk / self->_pixel_bytes;
+                                          v2::display::fillPixels(dst, color_bytes, self->_pixel_bytes, px_count);
+                                          prepared = true;
+                                      }
+                                      return chunk;
+                                  });
     }
 
     static lhal_if_v2_status_t opFlush(void* ctx, uint64_t token, const lhal_if_v2_image_rect_t* rect,

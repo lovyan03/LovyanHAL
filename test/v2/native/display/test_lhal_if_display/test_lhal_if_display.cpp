@@ -102,7 +102,7 @@ TEST(FillPixels, RepeatsThePixelAndNothingElse)
             for (size_t count = 0; count <= 70; ++count) {
                 uint8_t buf[4 + 70 * 4 + 1];
                 std::memset(buf, 0xEE, sizeof(buf));
-                lhal::v2::display::detail::fillPixels(buf + offset, pixel, bpx, count);
+                lhal::v2::display::fillPixels(buf + offset, pixel, bpx, count);
                 for (size_t i = 0; i < sizeof(buf); ++i) {
                     const bool inside = i >= offset && i < offset + count * bpx;
                     ASSERT_EQ(buf[i], inside ? pixel[(i - offset) % bpx] : 0xEE)
@@ -121,7 +121,7 @@ TEST(FillPixels, RowsKeepToTheirRectangle)
         for (size_t count : {size_t{1}, size_t{5}, size_t{16}, size_t{17}, size_t{19}}) {
             uint8_t buf[kStride * 4];
             std::memset(buf, 0xEE, sizeof(buf));
-            lhal::v2::display::detail::fillPixelRows(buf + kStride + 3, kStride, 2, pixel, bpx, count);
+            lhal::v2::display::fillPixelRows(buf + kStride + 3, kStride, 2, pixel, bpx, count);
             for (size_t i = 0; i < sizeof(buf); ++i) {
                 const size_t row = i / kStride, col = i % kStride;
                 const bool inside = (row == 1 || row == 2) && col >= 3 && col < 3 + count * bpx;
@@ -140,11 +140,34 @@ TEST(FillPixels, BottomUpRowsKeepToTheirRectangle)
     for (size_t count : {size_t{2}, size_t{17}}) {
         uint8_t buf[kStride * 4];
         std::memset(buf, 0xEE, sizeof(buf));
-        lhal::v2::display::detail::fillPixelRows(buf + 2 * kStride + 1, -kStride, 2, pixel, 3, count);
+        lhal::v2::display::fillPixelRows(buf + 2 * kStride + 1, -kStride, 2, pixel, 3, count);
         for (size_t i = 0; i < sizeof(buf); ++i) {
             const size_t row = i / kStride, col = i % kStride;
             const bool inside = (row == 1 || row == 2) && col >= 1 && col < 1 + count * 3;
             ASSERT_EQ(buf[i], inside ? pixel[(col - 1) % 3] : 0xEE) << "count " << count << " byte " << i;
+        }
+    }
+
+    // Exact buffer edges (row 0 with negative stride, last row with positive stride) must not advance past bounds.
+    for (size_t count : {size_t{1}, size_t{17}}) {
+        const size_t row_bytes = count * 2u + 2u;
+        std::vector<uint8_t> buf(row_bytes * 2u, 0xAAu);
+        const uint8_t px2[2] = {0x12u, 0x34u};
+        lhal::v2::display::fillPixelRows(buf.data() + row_bytes, -static_cast<ptrdiff_t>(row_bytes), 2u, px2, 2u,
+                                         count);
+        for (size_t r = 0u; r < 2u; ++r) {
+            for (size_t c = 0u; c < row_bytes; ++c) {
+                const uint8_t want = (c < count * 2u) ? px2[c % 2u] : 0xAAu;
+                ASSERT_EQ(buf[r * row_bytes + c], want);
+            }
+        }
+        std::fill(buf.begin(), buf.end(), 0xBBu);
+        lhal::v2::display::fillPixelRows(buf.data() + 2u, static_cast<ptrdiff_t>(row_bytes), 2u, px2, 2u, count);
+        for (size_t r = 0u; r < 2u; ++r) {
+            for (size_t c = 0u; c < row_bytes; ++c) {
+                const uint8_t want = (c >= 2u) ? px2[(c - 2u) % 2u] : 0xBBu;
+                ASSERT_EQ(buf[r * row_bytes + c], want);
+            }
         }
     }
 }

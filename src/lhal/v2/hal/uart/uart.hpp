@@ -1149,7 +1149,7 @@ template <class Policy>
 struct NativeProvider {
     /*! @brief Present only on this primary template: a policy that has it is one no framework accepts. */
     using primary_template = void;
-    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, Policy, bool* = nullptr)
     {
         return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
     }

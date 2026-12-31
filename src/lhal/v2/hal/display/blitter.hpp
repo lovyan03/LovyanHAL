@@ -47,7 +47,7 @@ inline bool isViewValid(const ViewT* v) noexcept
         return false;
     }
     const uint32_t min_row = lhal_if_v2_pixel_row_bytes(v->format, static_cast<uint16_t>(end_x));
-    return min_row != 0u && detail::absStride(v->stride_bytes) >= min_row;
+    return min_row != 0u && absStride(v->stride_bytes) >= min_row;
 }
 
 inline uint8_t* rowPtr(const lhal_if_v2_image_view_t& v, uint16_t local_y) noexcept
@@ -215,7 +215,7 @@ inline bool isComposeParamsValid(const lhal_if_v2_compose_params_t* p) noexcept
 /// Stateless, zero-allocation CPU 2D blitter (cache-agnostic).
 class CpuBlitter {
 public:
-    CpuBlitter() noexcept : _token{detail::nextToken()}
+    CpuBlitter() noexcept : _token{nextToken()}
     {
     }
 
@@ -358,8 +358,8 @@ private:
         for (uint8_t i = 0u; i < dst->format->bytes_per_pixel; ++i) {
             pixel[i] = static_cast<uint8_t>((raw_color >> (8u * i)) & 0xFFu);
         }
-        detail::fillPixelRows(blitter_detail::rowPtr(*dst, 0u), static_cast<ptrdiff_t>(dst->stride_bytes), dst->height,
-                              pixel, dst->format->bytes_per_pixel, dst->width);
+        fillPixelRows(blitter_detail::rowPtr(*dst, 0u), static_cast<ptrdiff_t>(dst->stride_bytes), dst->height, pixel,
+                      dst->format->bytes_per_pixel, dst->width);
         return LHAL_IF_V2_OK;
     }
 
@@ -450,7 +450,7 @@ public:
           _fallback{fallback},
           _sync_cb{post_fallback_sync_cb},
           _sync_ctx{sync_ctx},
-          _token{detail::nextToken()}
+          _token{nextToken()}
     {
     }
 

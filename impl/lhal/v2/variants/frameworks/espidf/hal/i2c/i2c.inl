@@ -38,7 +38,8 @@ uint32_t portableFingerprint(const IBusConfig& cfg)
 }
 
 result_t<bus::BusHandleToken> acquire(bus::IHalBackend& backend, const IBusConfig& cfg,
-                                      const bus::NativeIdentity& identity, ::i2c_master_bus_handle_t borrowed_handle)
+                                      const bus::NativeIdentity& identity, ::i2c_master_bus_handle_t borrowed_handle,
+                                      bool* created = nullptr)
 {
     const auto* domain = backend.localResourceDomain();
     if (domain == nullptr) {
@@ -78,7 +79,8 @@ result_t<bus::BusHandleToken> acquire(bus::IHalBackend& backend, const IBusConfi
             return bus::makeNativeFacade<Bus, Bus_espidf, IBus, IBusConfig>(
                 backend.localResources(), cfg,
                 [&](Bus_espidf& concrete) { return concrete.adoptBorrowedNative(borrowed_handle, cfg); });
-        });
+        },
+        created);
     if (!acquired.has_value()) {
         return lhal::v2::make_unexpected(acquired.error());
     }
@@ -98,7 +100,7 @@ result_t<void> Bus_espidf::adoptBorrowedNative(::i2c_master_bus_handle_t bus_han
 }
 
 result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<NativeMasterBus>>::acquire(
-    bus::IHalBackend& backend, const IBusConfig& cfg, native::Borrowed<NativeMasterBus> policy)
+    bus::IHalBackend& backend, const IBusConfig& cfg, native::Borrowed<NativeMasterBus> policy, bool* created)
 {
     if (backend.localResourceDomain() == nullptr) {
         return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
@@ -112,7 +114,7 @@ result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<NativeMasterBus>>:
     if (!identity.has_value()) {
         return lhal::v2::make_unexpected(identity.error());
     }
-    return detail_espidf_i2c_native::acquire(backend, cfg, identity.value(), handle);
+    return detail_espidf_i2c_native::acquire(backend, cfg, identity.value(), handle, created);
 }
 
 }  // namespace lhal::v2::i2c

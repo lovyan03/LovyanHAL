@@ -62,7 +62,7 @@ public:
         _info         = tinfo;
         _align_x      = ax;
         _align_y      = ay;
-        _token        = detail::nextToken();
+        _token        = nextToken();
         return LHAL_IF_V2_OK;
     }
 

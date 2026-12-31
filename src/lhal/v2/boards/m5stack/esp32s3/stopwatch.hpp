@@ -3,6 +3,7 @@
 
 #include "../i2c_util.hpp"
 
+#include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/aligned_framebuffer.hpp>
 #include <lhal/v2/hal/display/display.hpp>
 #include <lhal/v2/hal/display/setup_table.hpp>
@@ -107,32 +108,32 @@ public:
     /// ~700 ms to answer after a cold power-on.
     static ProbeResult probe(Hal& hal) noexcept
     {
-        if (!hal.begin().has_value()) {
+        if (!detail::requireLocalHal(hal).has_value()) {
             return ProbeResult::Indeterminate;
         }
-        bool i2c_created = false;
-        auto bus         = bus::detail::PoolBusAcquisition::acquireOpen(
-            hal.I2C, i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl), i2c_created);
-        if (!bus.has_value()) {
+        auto acquired = hal.I2C.acquireOpen(i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl));
+        if (!acquired.has_value()) {
             return ProbeResult::Indeterminate;
         }
+        const auto bus         = acquired.value().handle;
+        const bool i2c_created = acquired.value().created;
 
         auto finish = [&](ProbeResult r) noexcept -> ProbeResult {
-            if (i2c_created && !hal.I2C.close(bus.value()).has_value()) {
+            if (i2c_created && !hal.I2C.close(bus).has_value()) {
                 return ProbeResult::Indeterminate;
             }
             return r;
         };
 
         auto probeAck = [&](uint8_t addr) noexcept -> ProbeOutcome {
-            i2c::MasterAccessor dev{bus.value(), i2c::MasterAccessConfig{}.setAddress(addr).setFreq(kI2cFreqHz)};
+            i2c::MasterAccessor dev{bus, i2c::MasterAccessConfig{}.setAddress(addr).setFreq(kI2cFreqHz)};
             return classifyProbeResult(dev.probe());
         };
 
         // Shared signature with PaperMono: RX8130 (0x32), BMI270 (0x68), PM1 (0x6E ID 0x2050).
         for (const uint8_t addr : {kAddrRx8130, kAddrBmi270, kAddrPm1}) {
             const auto out = (addr == kAddrPm1) ? classifyProbeResult(retryMcuSlaveI2c([&] {
-                i2c::MasterAccessor dev{bus.value(), i2c::MasterAccessConfig{}.setAddress(addr).setFreq(kI2cFreqHz)};
+                i2c::MasterAccessor dev{bus, i2c::MasterAccessConfig{}.setAddress(addr).setFreq(kI2cFreqHz)};
                 return dev.probe();
             }))
                                                 : probeAck(addr);
@@ -140,7 +141,7 @@ public:
             if (out == ProbeOutcome::NoAck) return finish(ProbeResult::NoMatch);
         }
 
-        i2c::MasterAccessor pm1{bus.value(), i2c::MasterAccessConfig{}.setAddress(kAddrPm1).setFreq(kI2cFreqHz)};
+        i2c::MasterAccessor pm1{bus, i2c::MasterAccessConfig{}.setAddress(kAddrPm1).setFreq(kI2cFreqHz)};
         uint8_t id[2]{};
         const auto id_res = retryMcuSlaveI2c([&] { return pm1.readRegister(0x00u, id, sizeof(id)); });
         if (!id_res.has_value()) {
@@ -184,15 +185,30 @@ public:
         return finish((!pd_high && pu_high) ? ProbeResult::Match : ProbeResult::NoMatch);
     }
 
-    result_t<void> begin(Hal& hal = getDefaultHal())
+    result_t<void> begin()
     {
-        end();
-        hal_              = &hal;
-        const auto status = hal.begin();
+        auto& hal         = getDefaultHal();
+        const auto status = detail::ensureDefaultLocalHalResult(hal);
         if (!status.has_value()) {
-            std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
             return status;
         }
+        return begin(hal);
+    }
+
+    result_t<void> begin(Hal& hal)
+    {
+        const auto status = detail::requireLocalHal(hal);
+        if (!status.has_value()) {
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
+            return status;
+        }
+        end();
+        hal_                = &hal;
         const auto prepared = preparePower(hal);
         if (!prepared.has_value()) {
             char saved_error[sizeof(last_error_)]{};
@@ -227,12 +243,8 @@ public:
         panel_.end();
         touch_cst820_.end();
         touch_cst9217_.end();
-        if (hal_ && spi_owned_) (void)hal_->SPI.close(spi_bus_);
-        spi_owned_ = false;
-        spi_bus_   = {};
-        if (hal_ && i2c_owned_) (void)hal_->I2C.close(i2c_bus_);
-        i2c_owned_   = false;
-        i2c_bus_     = {};
+        (void)spi_bus_.close();
+        (void)i2c_bus_.close();
         hal_         = nullptr;
         board_id_    = kBoardIdUnknown;
         pmic_kind_   = PmicKind::Unknown;
@@ -242,12 +254,10 @@ public:
     }
 
 private:
-    Hal* hal_       = nullptr;
-    bool i2c_owned_ = false;
-    bool spi_owned_ = false;
-    void* fb_buf_   = nullptr;
-    i2c::BusHandle i2c_bus_{};
-    spi::BusHandle spi_bus_{};
+    Hal* hal_     = nullptr;
+    void* fb_buf_ = nullptr;
+    bus::OwnedBus<i2c::BusHandle> i2c_bus_{};
+    bus::OwnedBus<spi::BusHandle> spi_bus_{};
     drivers::display::Co5300QspiDisplay panel_{};
     display::AlignedFramebufferDisplay aligned_fb_{};
     drivers::touch::Cst820Touch touch_cst820_{};
@@ -257,16 +267,15 @@ private:
 
     result_t<void> preparePower(Hal& hal)
     {
-        auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(
-            hal.I2C, i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl), i2c_owned_);
+        auto i2c = i2c_bus_.acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl));
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
             return make_unexpected(i2c.error());
         }
-        i2c_bus_ = i2c.value();
 
-        i2c::MasterAccessor pm1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(kAddrPm1).setFreq(kI2cFreqHz)};
-        i2c::MasterAccessor ioe1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(kAddrIoe1).setFreq(kI2cFreqHz)};
+        i2c::MasterAccessor pm1{i2c_bus_.handle(), i2c::MasterAccessConfig{}.setAddress(kAddrPm1).setFreq(kI2cFreqHz)};
+        i2c::MasterAccessor ioe1{i2c_bus_.handle(),
+                                 i2c::MasterAccessConfig{}.setAddress(kAddrIoe1).setFreq(kI2cFreqHz)};
 
         uint8_t id[2]{};
         const auto id_res = retryMcuSlaveI2c([&] { return pm1.readRegister(0x00u, id, sizeof(id)); });
@@ -372,8 +381,10 @@ private:
             (void)tp_int->setMode(types::gpio_mode_t::Input);
         }
 
-        i2c::MasterAccessor d15{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(kAddrCst820).setFreq(kI2cFreqHz)};
-        i2c::MasterAccessor d5a{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(kAddrCst9217).setFreq(kI2cFreqHz)};
+        i2c::MasterAccessor d15{i2c_bus_.handle(),
+                                i2c::MasterAccessConfig{}.setAddress(kAddrCst820).setFreq(kI2cFreqHz)};
+        i2c::MasterAccessor d5a{i2c_bus_.handle(),
+                                i2c::MasterAccessConfig{}.setAddress(kAddrCst9217).setFreq(kI2cFreqHz)};
         touch_found_ = false;
         is_cst9217_  = false;
         for (int retry = 0; retry < 8 && !touch_found_; ++retry) {
@@ -403,7 +414,7 @@ private:
             cfg.min_y        = 0;
             cfg.max_y        = kScreenH - 1;
             cfg.max_points   = 2u;
-            const auto rc    = touch_cst9217_.begin(i2c_bus_, cfg);
+            const auto rc    = touch_cst9217_.begin(i2c_bus_.handle(), cfg);
             if (rc != LHAL_IF_V2_OK) {
                 std::snprintf(last_error_, sizeof(last_error_), "Cst9217Touch.begin err=%d", static_cast<int>(rc));
                 touch_state_ = SlotState::Failed;
@@ -422,7 +433,7 @@ private:
             cfg.min_y            = 0;
             cfg.max_y            = kScreenH - 1;
             cfg.allow_sleep_nack = true;
-            const auto rc        = touch_cst820_.begin(i2c_bus_, cfg);
+            const auto rc        = touch_cst820_.begin(i2c_bus_.handle(), cfg);
             if (rc != LHAL_IF_V2_OK) {
                 std::snprintf(last_error_, sizeof(last_error_), "Cst820Touch.begin err=%d", static_cast<int>(rc));
                 touch_state_ = SlotState::Failed;
@@ -433,7 +444,8 @@ private:
         // Select USB connector only after the mounted touch variant is confirmed:
         // CST820 keeps rear USB High; CST9217 selects built-in Type-C Low.
         // Stop immediately on error so output is never enabled with a stale latch.
-        i2c::MasterAccessor ioe1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(kAddrIoe1).setFreq(kI2cFreqHz)};
+        i2c::MasterAccessor ioe1{i2c_bus_.handle(),
+                                 i2c::MasterAccessConfig{}.setAddress(kAddrIoe1).setFreq(kI2cFreqHz)};
         const auto g1_out = retryMcuSlaveI2c(
             [&] { return ioe1.modifyRegister8(0x05u, is_cst9217_ ? 0x01u : 0x00u, is_cst9217_ ? 0x00u : 0x01u); });
         if (!g1_out.has_value()) {
@@ -460,23 +472,20 @@ private:
 
     bool initDisplay(Hal& hal)
     {
-        auto spi = bus::detail::PoolBusAcquisition::acquire(hal.SPI,
-                                                            spi::BusConfig{}
-                                                                .setPinClk(kPinLcdClk)
-                                                                .setPinMosi(kPinLcdIo0)
-                                                                .setPinMiso(kPinLcdIo1)
-                                                                .setPinD2(kPinLcdIo2)
-                                                                .setPinD3(kPinLcdIo3),
-                                                            spi_owned_);
+        auto spi = spi_bus_.acquire(hal.SPI, spi::BusConfig{}
+                                                 .setPinClk(kPinLcdClk)
+                                                 .setPinMosi(kPinLcdIo0)
+                                                 .setPinMiso(kPinLcdIo1)
+                                                 .setPinD2(kPinLcdIo2)
+                                                 .setPinD3(kPinLcdIo3));
         if (!spi.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "QSPI.acquire err=%d", static_cast<int>(spi.error()));
             return false;
         }
-        spi_bus_ = spi.value();
 
         drivers::display::Co5300Config cfg{};
         cfg.setPinCs(kPinLcdCs).setFreqHz(kDisplayFreqHz).setSize(kScreenW, kScreenH).setOffset(kOffsetX, kOffsetY);
-        lhal_if_v2_status_t st = panel_.attach(spi_bus_, cfg);
+        lhal_if_v2_status_t st = panel_.attach(spi_bus_.handle(), cfg);
         if (st == LHAL_IF_V2_OK) st = panel_.setSleep(false);
         if (st == LHAL_IF_V2_OK) {
             runtime::delayMs(150u);

@@ -545,7 +545,8 @@ bus::CloseOutcome Bus_arduino::closeBackend(void)
 
 result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<::TwoWire>>::acquire(bus::IHalBackend& backend,
                                                                                    const IBusConfig& cfg,
-                                                                                   native::Borrowed<::TwoWire> policy)
+                                                                                   native::Borrowed<::TwoWire> policy,
+                                                                                   bool* created)
 {
     const auto* domain = backend.localResourceDomain();
     if (domain == nullptr) {
@@ -587,7 +588,8 @@ result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<::TwoWire>>::acqui
             return bus::makeNativeFacade<Bus, Bus_arduino, IBus, IBusConfig>(
                 backend.localResources(), cfg,
                 [&](Bus_arduino& concrete) { return concrete.adoptBorrowedNative(policy.resource(), cfg); });
-        });
+        },
+        created);
     if (!acquired.has_value()) {
         return lhal::v2::make_unexpected(acquired.error());
     }

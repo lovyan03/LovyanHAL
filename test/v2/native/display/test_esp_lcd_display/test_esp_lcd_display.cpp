@@ -1248,6 +1248,580 @@ TEST(EspLcdDisplayTest, PrivateAsyncQueueExtPropagatesThroughFallbackBlitterOnly
     }
 }
 
+namespace {
+struct FakeTransformBlitter {
+    lhal::v2::display::CpuBlitter cpu{};
+    int submit_calls             = 0;
+    uint32_t last_flags          = 0u;
+    lhal_if_v2_status_t force_st = LHAL_IF_V2_OK;
+    bool advertise_transform     = true;
+    bool advertise_async         = true;
+    bool advertise_dma_vis       = true;
+
+    lhal_if::v2::BlitterHandle handle() noexcept
+    {
+        return lhal_if::v2::BlitterHandle{lhal_if_v2_blitter_handle_t{this, &kOps, 1u}};
+    }
+    static lhal_if_v2_status_t opGetInfo(void* ctx, uint64_t, lhal_if_v2_blitter_info_t* out) noexcept
+    {
+        auto* self = static_cast<FakeTransformBlitter*>(ctx);
+        uint32_t c = LHAL_IF_V2_BLITTER_CAP_FILL | LHAL_IF_V2_BLITTER_CAP_CONVERT;
+        if (self->advertise_transform) c |= LHAL_IF_V2_BLITTER_CAP_TRANSFORM;
+        if (self->advertise_async) c |= LHAL_IF_V2_BLITTER_CAP_ASYNC;
+        if (self->advertise_dma_vis) c |= LHAL_IF_V2_BLITTER_CAP_DMA_VISIBLE;
+        out->caps           = c;
+        out->dst_addr_align = 1u;
+        out->dst_size_align = 1u;
+        return LHAL_IF_V2_OK;
+    }
+    static lhal_if_v2_status_t opBlit(void* ctx, uint64_t, const lhal_if_v2_image_view_t* dst,
+                                      const lhal_if_v2_image_const_view_t* src, uint32_t flags) noexcept
+    {
+        auto* self       = static_cast<FakeTransformBlitter*>(ctx);
+        self->last_flags = flags;
+        if (self->force_st != LHAL_IF_V2_OK) {
+            return self->force_st;
+        }
+        return self->cpu.handle().raw().ops->blit(self->cpu.handle().raw().ctx, self->cpu.handle().raw().token, dst,
+                                                  src, flags);
+    }
+    static lhal_if_v2_status_t opFillRect(void* ctx, uint64_t, const lhal_if_v2_image_view_t* dst, uint32_t raw_color,
+                                          uint32_t flags) noexcept
+    {
+        auto* self = static_cast<FakeTransformBlitter*>(ctx);
+        if (self->force_st != LHAL_IF_V2_OK) {
+            return self->force_st;
+        }
+        return self->cpu.handle().raw().ops->fill_rect(self->cpu.handle().raw().ctx, self->cpu.handle().raw().token,
+                                                       dst, raw_color, flags);
+    }
+    static lhal_if_v2_status_t extSubmit(void* ctx, uint64_t, const lhal_if_v2_image_view_t* dst,
+                                         const lhal_if_v2_image_const_view_t* src, uint32_t flags) noexcept
+    {
+        auto* self = static_cast<FakeTransformBlitter*>(ctx);
+        ++self->submit_calls;
+        self->last_flags = flags;
+        if (self->force_st != LHAL_IF_V2_OK) {
+            return self->force_st;
+        }
+        return self->cpu.handle().raw().ops->blit(self->cpu.handle().raw().ctx, self->cpu.handle().raw().token, dst,
+                                                  src, flags);
+    }
+    static lhal_if_v2_status_t extWait(void*, uint64_t, uint32_t) noexcept
+    {
+        return LHAL_IF_V2_OK;
+    }
+    static const void* opQueryExt(void* ctx, uint64_t, uint32_t ext_id) noexcept
+    {
+        auto* self = static_cast<FakeTransformBlitter*>(ctx);
+        if (ext_id == LHAL_IF_V2_BLITTER_EXT_ASYNC && self->advertise_async) {
+            return &kExt;
+        }
+        return nullptr;
+    }
+    static constexpr lhal_if_v2_blitter_ext_async_t kExt{&extSubmit, &extWait};
+    static constexpr lhal_if_v2_blitter_ops_t kOps{&opGetInfo, &opBlit, &opFillRect, &opQueryExt};
+};
+}  // namespace
+
+TEST(EspLcdDisplayTest, PanelTransformValidation)
+{
+    esp_lcd_panel_t fake_panel;
+    fake_panel.width  = 8u;
+    fake_panel.height = 4u;
+    std::vector<uint16_t> fb(8u * 4u, 0u);
+    FakeTransformBlitter blitter;
+    const uint32_t kRot180 = LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X | LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y;
+
+    // Unknown transform bit -> INVALID_ARGUMENT.
+    {
+        EspLcdDisplay disp;
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+        cfg.setDirectFb(fb.data()).setBlitter(blitter.handle()).setPanelTransform(1u << 10);
+        EXPECT_EQ(disp.begin(cfg), LHAL_IF_V2_INVALID_ARGUMENT);
+    }
+    // Unsupported combinations containing SWAP_XY -> UNSUPPORTED.
+    for (uint32_t t :
+         {static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY),
+          static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY | LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X),
+          static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY | LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y)}) {
+        EspLcdDisplay disp;
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+        cfg.setDirectFb(fb.data()).setBlitter(blitter.handle()).setPanelTransform(t);
+        EXPECT_EQ(disp.begin(cfg), LHAL_IF_V2_UNSUPPORTED);
+    }
+    // Non-zero mirror/rotate transforms require FB, blitter, and CAP_TRANSFORM.
+    for (uint32_t t : {static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X),
+                       static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y), kRot180}) {
+        // Without FB -> UNSUPPORTED.
+        {
+            blitter.advertise_transform = true;
+            EspLcdDisplay disp;
+            EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+            cfg.setBlitter(blitter.handle()).setPanelTransform(t);
+            EXPECT_EQ(disp.begin(cfg), LHAL_IF_V2_UNSUPPORTED);
+        }
+        // Without blitter -> UNSUPPORTED.
+        {
+            EspLcdDisplay disp;
+            EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+            cfg.setDirectFb(fb.data()).setPanelTransform(t);
+            EXPECT_EQ(disp.begin(cfg), LHAL_IF_V2_UNSUPPORTED);
+        }
+        // With blitter lacking CAP_TRANSFORM -> UNSUPPORTED.
+        {
+            blitter.advertise_transform = false;
+            EspLcdDisplay disp;
+            EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+            cfg.setDirectFb(fb.data()).setBlitter(blitter.handle()).setPanelTransform(t);
+            EXPECT_EQ(disp.begin(cfg), LHAL_IF_V2_UNSUPPORTED);
+        }
+    }
+}
+
+TEST(EspLcdDisplayTest, PanelTransformRotate180CapsWriteFillReadAndNoUnrotatedFallback)
+{
+    using lhal_if::v2::DisplayHandle;
+    using lhal_if::v2::ImageConstView;
+    using lhal_if::v2::ImageView;
+
+    esp_lcd_panel_t fake_panel;
+    fake_panel.width  = 8u;
+    fake_panel.height = 4u;
+    std::vector<uint16_t> fb(8u * 4u, 0x0000u);
+    FakeTransformBlitter blitter;
+
+    EspLcdDisplay disp;
+    EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+    cfg.setDirectFb(fb.data())
+        .setBlitter(blitter.handle())
+        .setPanelTransform(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X | LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y);
+    cfg.allow_transform = false;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+
+    DisplayHandle h = disp.handle();
+    lhal_if_v2_display_info_t info{};
+    ASSERT_EQ(h.getInfo(info), LHAL_IF_V2_OK);
+    EXPECT_EQ(info.caps & LHAL_IF_V2_DISPLAY_CAP_DIRECT_FB, 0u);
+    EXPECT_NE(info.caps & LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT, 0u);
+    EXPECT_EQ(h.queryExt(LHAL_IF_V2_DISPLAY_EXT_DIRECT_FB), nullptr);
+
+    // Sync writeRect of 2x2 rect at logical (1, 0) lands at physical (5, 2) rotated 180 deg.
+    const std::array<uint16_t, 4> patch = {0x1111u, 0x2222u, 0x3333u, 0x4444u};
+    ImageConstView src(patch.data(), lhal_if_v2_pixel_format_rgb565_le(), 2u, 2u);
+    ASSERT_EQ(h.writeRect(1u, 0u, src, 0u), LHAL_IF_V2_OK);
+    EXPECT_EQ(blitter.last_flags, LHAL_IF_V2_BLITTER_FLAG_ROT_180);
+    EXPECT_EQ(fb[3u * 8u + 6u], 0x1111u);
+    EXPECT_EQ(fb[3u * 8u + 5u], 0x2222u);
+    EXPECT_EQ(fb[2u * 8u + 6u], 0x3333u);
+    EXPECT_EQ(fb[2u * 8u + 5u], 0x4444u);
+
+    // Async writeRect of 2x2 rect at logical (5, 1) lands at physical (1, 1) rotated 180 deg.
+    const std::array<uint16_t, 4> patch2 = {0xAAAAu, 0xBBBBu, 0xCCCCu, 0xDDDDu};
+    ImageConstView src2(patch2.data(), lhal_if_v2_pixel_format_rgb565_le(), 2u, 2u);
+    ASSERT_EQ(h.writeRect(5u, 1u, src2, LHAL_IF_V2_DISPLAY_FLAG_ASYNC), LHAL_IF_V2_OK);
+    EXPECT_EQ(blitter.submit_calls, 1);
+    ASSERT_EQ(h.flush(), LHAL_IF_V2_OK);
+    EXPECT_EQ(fb[2u * 8u + 2u], 0xAAAAu);
+    EXPECT_EQ(fb[2u * 8u + 1u], 0xBBBBu);
+    EXPECT_EQ(fb[1u * 8u + 2u], 0xCCCCu);
+    EXPECT_EQ(fb[1u * 8u + 1u], 0xDDDDu);
+
+    // readRect round-trips logical coordinates.
+    std::array<uint16_t, 4> read_buf{};
+    ImageView dst_view(read_buf.data(), lhal_if_v2_pixel_format_rgb565_le(), 2u, 2u);
+    ASSERT_EQ(h.readRect(1u, 0u, dst_view), LHAL_IF_V2_OK);
+    EXPECT_EQ(read_buf, patch);
+    ASSERT_EQ(h.readRect(5u, 1u, dst_view), LHAL_IF_V2_OK);
+    EXPECT_EQ(read_buf, patch2);
+
+    // fillRect rotates physical target rectangle and reads back at logical coordinates.
+    const lhal_if_v2_image_rect_t frect{0u, 2u, 3u, 2u};
+    ASSERT_EQ(h.fillRect(frect, 0x55AAu, 0u), LHAL_IF_V2_OK);
+    EXPECT_EQ(fb[0u * 8u + 5u], 0x55AAu);
+    EXPECT_EQ(fb[1u * 8u + 7u], 0x55AAu);
+    std::array<uint16_t, 6> fill_read{};
+    ImageView fill_view(fill_read.data(), lhal_if_v2_pixel_format_rgb565_le(), 3u, 2u);
+    ASSERT_EQ(h.readRect(0u, 2u, fill_view), LHAL_IF_V2_OK);
+    for (uint16_t px : fill_read) {
+        EXPECT_EQ(px, 0x55AAu);
+    }
+
+    // Blitter UNSUPPORTED must NOT silently fall back to an unrotated FB write.
+    const auto fb_before = fb;
+    blitter.force_st     = LHAL_IF_V2_UNSUPPORTED;
+    EXPECT_EQ(h.writeRect(0u, 0u, src, 0u), LHAL_IF_V2_UNSUPPORTED);
+    EXPECT_EQ(fb, fb_before);
+}
+
+TEST(EspLcdDisplayTest, PanelTransformMirrorYAndMirrorX)
+{
+    using lhal_if::v2::DisplayHandle;
+    using lhal_if::v2::ImageConstView;
+    using lhal_if::v2::ImageView;
+
+    const std::array<uint16_t, 6> asym_patch = {0x1111u, 0x2222u, 0x3333u, 0x4444u, 0x5555u, 0x6666u};
+
+    // MIRROR_Y
+    {
+        esp_lcd_panel_t fake_panel;
+        fake_panel.width  = 8u;
+        fake_panel.height = 4u;
+        std::vector<uint16_t> fb(8u * 4u, 0x0000u);
+        FakeTransformBlitter blitter;
+
+        EspLcdDisplay disp;
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+        cfg.setDirectFb(fb.data())
+            .setBlitter(blitter.handle())
+            .setPanelTransform(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y);
+        ASSERT_EQ(cfg.allow_transform, true);
+        ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+
+        DisplayHandle h = disp.handle();
+        lhal_if_v2_display_info_t info{};
+        ASSERT_EQ(h.getInfo(info), LHAL_IF_V2_OK);
+        EXPECT_EQ(info.caps & LHAL_IF_V2_DISPLAY_CAP_DIRECT_FB, 0u);
+        EXPECT_NE(info.caps & LHAL_IF_V2_DISPLAY_CAP_NO_PRESENT, 0u);
+        EXPECT_EQ(h.queryExt(LHAL_IF_V2_DISPLAY_EXT_DIRECT_FB), nullptr);
+
+        // Runtime non-identity set_transform is locked even when allow_transform is true.
+        const auto* tx = h.extTransform();
+        ASSERT_NE(tx, nullptr);
+        EXPECT_EQ(tx->set_transform(h.raw.ctx, h.raw.token, LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X),
+                  LHAL_IF_V2_UNSUPPORTED);
+
+        // Sync writeRect of asymmetric 3x2 patch at logical (1, 0):
+        // horizontal order stays intact (x = 1..3), vertical flips (row 0 -> y = 3, row 1 -> y = 2).
+        ImageConstView src(asym_patch.data(), lhal_if_v2_pixel_format_rgb565_le(), 3u, 2u);
+        ASSERT_EQ(h.writeRect(1u, 0u, src, 0u), LHAL_IF_V2_OK);
+        EXPECT_EQ(blitter.last_flags, LHAL_IF_V2_BLITTER_FLAG_MIRROR_Y);
+        EXPECT_EQ(fb[3u * 8u + 1u], 0x1111u);
+        EXPECT_EQ(fb[3u * 8u + 2u], 0x2222u);
+        EXPECT_EQ(fb[3u * 8u + 3u], 0x3333u);
+        EXPECT_EQ(fb[2u * 8u + 1u], 0x4444u);
+        EXPECT_EQ(fb[2u * 8u + 2u], 0x5555u);
+        EXPECT_EQ(fb[2u * 8u + 3u], 0x6666u);
+
+        // Async writeRect of 2x2 patch at logical (5, 1) + flush() -> physical x = 5..6, y = 2 (row 0), y = 1 (row 1).
+        const std::array<uint16_t, 4> patch2 = {0xAAAAu, 0xBBBBu, 0xCCCCu, 0xDDDDu};
+        ImageConstView src2(patch2.data(), lhal_if_v2_pixel_format_rgb565_le(), 2u, 2u);
+        ASSERT_EQ(h.writeRect(5u, 1u, src2, LHAL_IF_V2_DISPLAY_FLAG_ASYNC), LHAL_IF_V2_OK);
+        EXPECT_EQ(blitter.submit_calls, 1);
+        ASSERT_EQ(h.flush(), LHAL_IF_V2_OK);
+        EXPECT_EQ(fb[2u * 8u + 5u], 0xAAAAu);
+        EXPECT_EQ(fb[2u * 8u + 6u], 0xBBBBu);
+        EXPECT_EQ(fb[1u * 8u + 5u], 0xCCCCu);
+        EXPECT_EQ(fb[1u * 8u + 6u], 0xDDDDu);
+
+        // readRect round-trips both patches in logical coordinates.
+        std::array<uint16_t, 6> read_asym{};
+        ImageView asym_view(read_asym.data(), lhal_if_v2_pixel_format_rgb565_le(), 3u, 2u);
+        ASSERT_EQ(h.readRect(1u, 0u, asym_view), LHAL_IF_V2_OK);
+        EXPECT_EQ(read_asym, asym_patch);
+        std::array<uint16_t, 4> read_p2{};
+        ImageView p2_view(read_p2.data(), lhal_if_v2_pixel_format_rgb565_le(), 2u, 2u);
+        ASSERT_EQ(h.readRect(5u, 1u, p2_view), LHAL_IF_V2_OK);
+        EXPECT_EQ(read_p2, patch2);
+
+        // fillRect({0, 2, 3, 2}, 0x55AAu) writes physical x = 0..2, y = 0..1 and leaves x = 5..7 untouched.
+        const lhal_if_v2_image_rect_t frect{0u, 2u, 3u, 2u};
+        ASSERT_EQ(h.fillRect(frect, 0x55AAu, 0u), LHAL_IF_V2_OK);
+        for (uint16_t y = 0u; y <= 1u; ++y) {
+            for (uint16_t x = 0u; x <= 2u; ++x) {
+                EXPECT_EQ(fb[y * 8u + x], 0x55AAu);
+            }
+        }
+        EXPECT_EQ(fb[1u * 8u + 5u], 0xCCCCu);
+        EXPECT_EQ(fb[1u * 8u + 6u], 0xDDDDu);
+        EXPECT_EQ(fb[0u * 8u + 5u], 0x0000u);
+        std::array<uint16_t, 6> fill_read{};
+        ImageView fill_view(fill_read.data(), lhal_if_v2_pixel_format_rgb565_le(), 3u, 2u);
+        ASSERT_EQ(h.readRect(0u, 2u, fill_view), LHAL_IF_V2_OK);
+        for (uint16_t px : fill_read) {
+            EXPECT_EQ(px, 0x55AAu);
+        }
+
+        // Blitter UNSUPPORTED must NOT mutate fb.
+        const auto fb_before = fb;
+        blitter.force_st     = LHAL_IF_V2_UNSUPPORTED;
+        EXPECT_EQ(h.writeRect(0u, 0u, src, 0u), LHAL_IF_V2_UNSUPPORTED);
+        EXPECT_EQ(fb, fb_before);
+    }
+
+    // MIRROR_X
+    {
+        esp_lcd_panel_t fake_panel;
+        fake_panel.width  = 8u;
+        fake_panel.height = 4u;
+        std::vector<uint16_t> fb(8u * 4u, 0x0000u);
+        FakeTransformBlitter blitter;
+
+        EspLcdDisplay disp;
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+        cfg.setDirectFb(fb.data())
+            .setBlitter(blitter.handle())
+            .setPanelTransform(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X);
+        ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+
+        DisplayHandle h = disp.handle();
+        // Sync writeRect of asymmetric 3x2 patch at logical (1, 0):
+        // vertical order stays intact (y = 0..1), horizontal flips (cols 6, 5, 4).
+        ImageConstView src(asym_patch.data(), lhal_if_v2_pixel_format_rgb565_le(), 3u, 2u);
+        ASSERT_EQ(h.writeRect(1u, 0u, src, 0u), LHAL_IF_V2_OK);
+        EXPECT_EQ(blitter.last_flags, LHAL_IF_V2_BLITTER_FLAG_MIRROR_X);
+        EXPECT_EQ(fb[0u * 8u + 6u], 0x1111u);
+        EXPECT_EQ(fb[0u * 8u + 5u], 0x2222u);
+        EXPECT_EQ(fb[0u * 8u + 4u], 0x3333u);
+        EXPECT_EQ(fb[1u * 8u + 6u], 0x4444u);
+        EXPECT_EQ(fb[1u * 8u + 5u], 0x5555u);
+        EXPECT_EQ(fb[1u * 8u + 4u], 0x6666u);
+
+        // readRect round-trips logical coordinates.
+        std::array<uint16_t, 6> read_asym{};
+        ImageView asym_view(read_asym.data(), lhal_if_v2_pixel_format_rgb565_le(), 3u, 2u);
+        ASSERT_EQ(h.readRect(1u, 0u, asym_view), LHAL_IF_V2_OK);
+        EXPECT_EQ(read_asym, asym_patch);
+
+        // fillRect({0, 2, 3, 2}, 0x33CCu) lands at physical x = 5..7, y = 2..3.
+        const lhal_if_v2_image_rect_t frect{0u, 2u, 3u, 2u};
+        ASSERT_EQ(h.fillRect(frect, 0x33CCu, 0u), LHAL_IF_V2_OK);
+        for (uint16_t y = 2u; y <= 3u; ++y) {
+            for (uint16_t x = 5u; x <= 7u; ++x) {
+                EXPECT_EQ(fb[y * 8u + x], 0x33CCu);
+            }
+        }
+        EXPECT_EQ(fb[2u * 8u + 0u], 0x0000u);
+        EXPECT_EQ(fb[0u * 8u + 6u], 0x1111u);
+    }
+}
+
+TEST(EspLcdDisplayTest, PanelTransformReviewRegressions)
+{
+    using lhal_if::v2::DisplayHandle;
+    using lhal_if::v2::ImageConstView;
+    using lhal_if::v2::ImageView;
+
+    struct PresentSpy {
+        bool called = false;
+        bool has_r  = false;
+        lhal_if_v2_image_rect_t r{};
+        static lhal_if_v2_status_t cb(void* ctx, const lhal_if_v2_image_rect_t* dirty, uint32_t) noexcept
+        {
+            auto* s   = static_cast<PresentSpy*>(ctx);
+            s->called = true;
+            s->has_r  = (dirty != nullptr);
+            if (dirty != nullptr) {
+                s->r = *dirty;
+            }
+            return LHAL_IF_V2_OK;
+        }
+    };
+
+    const auto writeFromDummy = [](void*, const lhal_if_v2_image_rect_t*, const lhal_if_v2_display_pixel_reader_t*,
+                                   size_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
+
+    // 1) Single-FB: flush(rect) maps hint to physical coords, OOB -> nullptr,
+    //    EXT_SOURCE hidden, set_transform(0) does not touch SDK panel ops,
+    //    fillRect CPU fallback, readRect UNSUPPORTED non-mutation, strided/neg-stride writes.
+    {
+        esp_lcd_panel_t fake_panel;
+        fake_panel.width       = 8u;
+        fake_panel.height      = 4u;
+        fake_panel.mirror_x    = true;
+        fake_panel.fail_mirror = true;
+        std::vector<uint16_t> fb(8u * 4u, 0x0000u);
+        FakeTransformBlitter blitter;
+        PresentSpy spy;
+
+        EspLcdDisplay disp;
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+        cfg.setDirectFb(fb.data())
+            .setBlitter(blitter.handle())
+            .setUserCtx(&spy)
+            .setPresentCb(&PresentSpy::cb)
+            .setWriteFromCb(writeFromDummy)
+            .setPanelTransform(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y);
+        ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+        DisplayHandle h = disp.handle();
+
+        // EXT_SOURCE hidden when panel_transform != NONE.
+        EXPECT_EQ(h.queryExt(LHAL_IF_V2_DISPLAY_EXT_SOURCE), nullptr);
+
+        // set_transform(0) returns OK without invoking esp_lcd_panel_mirror/swap_xy.
+        const auto* tx = h.extTransform();
+        ASSERT_NE(tx, nullptr);
+        EXPECT_EQ(tx->set_transform(h.raw.ctx, h.raw.token, LHAL_IF_V2_DISPLAY_TRANSFORM_NONE), LHAL_IF_V2_OK);
+        EXPECT_TRUE(fake_panel.mirror_x);
+        uint32_t cur_tx = 0xFFu;
+        ASSERT_EQ(tx->get_transform(h.raw.ctx, h.raw.token, &cur_tx), LHAL_IF_V2_OK);
+        EXPECT_EQ(cur_tx, LHAL_IF_V2_DISPLAY_TRANSFORM_NONE);
+        EXPECT_EQ(tx->set_transform(h.raw.ctx, h.raw.token, LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y),
+                  LHAL_IF_V2_UNSUPPORTED);
+
+        // flush(rect) maps logical {1, 0, 3, 2} -> physical {1, 2, 3, 2}.
+        const lhal_if_v2_image_rect_t log_rect{1u, 0u, 3u, 2u};
+        spy = {};
+        ASSERT_EQ(h.flush(&log_rect), LHAL_IF_V2_OK);
+        ASSERT_TRUE(spy.called);
+        ASSERT_TRUE(spy.has_r);
+        EXPECT_EQ(spy.r.x, 1u);
+        EXPECT_EQ(spy.r.y, 2u);
+        EXPECT_EQ(spy.r.w, 3u);
+        EXPECT_EQ(spy.r.h, 2u);
+
+        // Out-of-bounds hint falls back to nullptr (full frame).
+        const lhal_if_v2_image_rect_t oob_rect{0u, 0u, 9u, 2u};
+        spy = {};
+        ASSERT_EQ(h.flush(&oob_rect), LHAL_IF_V2_OK);
+        ASSERT_TRUE(spy.called);
+        EXPECT_FALSE(spy.has_r);
+
+        // fillRect CPU fallback when blitter fillRect returns UNSUPPORTED.
+        blitter.force_st = LHAL_IF_V2_UNSUPPORTED;
+        const lhal_if_v2_image_rect_t frect{0u, 2u, 3u, 2u};
+        ASSERT_EQ(h.fillRect(frect, 0x55AAu, 0u), LHAL_IF_V2_OK);
+        blitter.force_st = LHAL_IF_V2_OK;
+        for (uint16_t y = 0u; y <= 1u; ++y) {
+            for (uint16_t x = 0u; x <= 2u; ++x) {
+                EXPECT_EQ(fb[y * 8u + x], 0x55AAu);
+            }
+        }
+        std::array<uint16_t, 6> fill_read{};
+        ImageView fill_view(fill_read.data(), lhal_if_v2_pixel_format_rgb565_le(), 3u, 2u);
+        ASSERT_EQ(h.readRect(0u, 2u, fill_view), LHAL_IF_V2_OK);
+        for (uint16_t px : fill_read) {
+            EXPECT_EQ(px, 0x55AAu);
+        }
+
+        // readRect blitter UNSUPPORTED leaves caller buffer untouched.
+        std::array<uint16_t, 4> sentinel = {0x1234u, 0x5678u, 0x9ABCu, 0xDEF0u};
+        const auto sentinel_before       = sentinel;
+        ImageView sentinel_view(sentinel.data(), lhal_if_v2_pixel_format_rgb565_le(), 2u, 2u);
+        blitter.force_st = LHAL_IF_V2_UNSUPPORTED;
+        EXPECT_EQ(h.readRect(0u, 0u, sentinel_view), LHAL_IF_V2_UNSUPPORTED);
+        EXPECT_EQ(sentinel, sentinel_before);
+        blitter.force_st = LHAL_IF_V2_OK;
+
+        // Strided sub-view writeRect at logical (1, 0).
+        std::array<uint16_t, 5 * 3> wide{};
+        wide[0u * 5u + 2u] = 0x1010u;
+        wide[0u * 5u + 3u] = 0x2020u;
+        wide[0u * 5u + 4u] = 0x3030u;
+        wide[1u * 5u + 2u] = 0x4040u;
+        wide[1u * 5u + 3u] = 0x5050u;
+        wide[1u * 5u + 4u] = 0x6060u;
+        ImageConstView wide_root(wide.data(), lhal_if_v2_pixel_format_rgb565_le(), 5u, 3u);
+        ASSERT_EQ(h.writeRect(1u, 0u, wide_root.subView(2u, 0u, 3u, 2u), 0u), LHAL_IF_V2_OK);
+        EXPECT_EQ(fb[3u * 8u + 1u], 0x1010u);
+        EXPECT_EQ(fb[3u * 8u + 3u], 0x3030u);
+        EXPECT_EQ(fb[2u * 8u + 1u], 0x4040u);
+        EXPECT_EQ(fb[2u * 8u + 3u], 0x6060u);
+        std::array<uint16_t, 6> sub_read{};
+        ImageView sub_view(sub_read.data(), lhal_if_v2_pixel_format_rgb565_le(), 3u, 2u);
+        ASSERT_EQ(h.readRect(1u, 0u, sub_view), LHAL_IF_V2_OK);
+        const std::array<uint16_t, 6> expected_sub = {0x1010u, 0x2020u, 0x3030u, 0x4040u, 0x5050u, 0x6060u};
+        EXPECT_EQ(sub_read, expected_sub);
+
+        // Negative-stride writeRect at logical (5, 0) (row 0 stored at higher address).
+        std::array<uint16_t, 2 * 2> neg_buf = {0xCC01u, 0xDD02u, 0xAA01u, 0xBB02u};
+        const lhal_if_v2_image_const_view_t neg_raw{
+            neg_buf.data() + 2u, lhal_if_v2_pixel_format_rgb565_le(), -4, 2u, 2u, 0u, 0u};
+        ASSERT_EQ(h.writeRect(5u, 0u, ImageConstView{neg_raw}, 0u), LHAL_IF_V2_OK);
+        EXPECT_EQ(fb[3u * 8u + 5u], 0xAA01u);
+        EXPECT_EQ(fb[3u * 8u + 6u], 0xBB02u);
+        EXPECT_EQ(fb[2u * 8u + 5u], 0xCC01u);
+        EXPECT_EQ(fb[2u * 8u + 6u], 0xDD02u);
+        std::array<uint16_t, 4> neg_read{};
+        ImageView neg_view(neg_read.data(), lhal_if_v2_pixel_format_rgb565_le(), 2u, 2u);
+        ASSERT_EQ(h.readRect(5u, 0u, neg_view), LHAL_IF_V2_OK);
+        const std::array<uint16_t, 4> expected_neg = {0xAA01u, 0xBB02u, 0xCC01u, 0xDD02u};
+        EXPECT_EQ(neg_read, expected_neg);
+    }
+
+    // 2) 2-FB: flush(rect) maps hint to physical coords; OOB falls back to physical auto-dirty.
+    {
+        esp_lcd_panel_t fake_panel;
+        fake_panel.width  = 8u;
+        fake_panel.height = 4u;
+        std::vector<uint16_t> fb0(8u * 4u, 0x0000u);
+        std::vector<uint16_t> fb1(8u * 4u, 0x0000u);
+        void* fbs[2] = {fb0.data(), fb1.data()};
+        FakeTransformBlitter blitter;
+        PresentSpy spy;
+
+        EspLcdDisplay disp;
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+        cfg.setFrameBuffers(fbs, 2u)
+            .setBlitter(blitter.handle())
+            .setUserCtx(&spy)
+            .setPresentCb(&PresentSpy::cb)
+            .setPanelTransform(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y);
+        ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+        DisplayHandle h = disp.handle();
+
+        // Trigger CPU fill fallback on logical {0, 2, 3, 2} -> physical {0, 0, 3, 2}.
+        blitter.force_st = LHAL_IF_V2_UNSUPPORTED;
+        const lhal_if_v2_image_rect_t frect{0u, 2u, 3u, 2u};
+        ASSERT_EQ(h.fillRect(frect, 0x1122u, 0u), LHAL_IF_V2_OK);
+        blitter.force_st = LHAL_IF_V2_OK;
+
+        const lhal_if_v2_image_rect_t log_rect{1u, 0u, 3u, 2u};
+        spy = {};
+        ASSERT_EQ(h.flush(&log_rect), LHAL_IF_V2_OK);
+        ASSERT_TRUE(spy.called);
+        ASSERT_TRUE(spy.has_r);
+        EXPECT_EQ(spy.r.x, 1u);
+        EXPECT_EQ(spy.r.y, 2u);
+        EXPECT_EQ(spy.r.w, 3u);
+        EXPECT_EQ(spy.r.h, 2u);
+
+        // Next frame: OOB explicit rect falls back to physical auto-dirty {0, 0, 3, 2}.
+        blitter.force_st = LHAL_IF_V2_UNSUPPORTED;
+        ASSERT_EQ(h.fillRect(frect, 0x3344u, 0u), LHAL_IF_V2_OK);
+        blitter.force_st = LHAL_IF_V2_OK;
+        const lhal_if_v2_image_rect_t oob_rect{0u, 0u, 9u, 2u};
+        spy = {};
+        ASSERT_EQ(h.flush(&oob_rect), LHAL_IF_V2_OK);
+        ASSERT_TRUE(spy.called);
+        ASSERT_TRUE(spy.has_r);
+        EXPECT_EQ(spy.r.x, 0u);
+        EXPECT_EQ(spy.r.y, 0u);
+        EXPECT_EQ(spy.r.w, 3u);
+        EXPECT_EQ(spy.r.h, 2u);
+    }
+
+    // 3) Single-FB non-DMA-visible blitter: writeRect -> readRect -> flush still calls draw_bitmap.
+    {
+        esp_lcd_panel_t fake_panel;
+        fake_panel.width  = 8u;
+        fake_panel.height = 4u;
+        fake_panel.vram.assign(8u * 4u * 2u, 0u);
+        std::vector<uint16_t> fb(8u * 4u, 0x0000u);
+        FakeTransformBlitter blitter;
+        blitter.advertise_dma_vis = false;
+
+        EspLcdDisplay disp;
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+        cfg.setDirectFb(fb.data())
+            .setBlitter(blitter.handle())
+            .setPanelTransform(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y);
+        ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+        DisplayHandle h = disp.handle();
+
+        const std::array<uint16_t, 4> patch = {0x1111u, 0x2222u, 0x3333u, 0x4444u};
+        ImageConstView src(patch.data(), lhal_if_v2_pixel_format_rgb565_le(), 2u, 2u);
+        ASSERT_EQ(h.writeRect(0u, 0u, src, 0u), LHAL_IF_V2_OK);
+        std::array<uint16_t, 4> read_buf{};
+        ImageView dst(read_buf.data(), lhal_if_v2_pixel_format_rgb565_le(), 2u, 2u);
+        ASSERT_EQ(h.readRect(0u, 0u, dst), LHAL_IF_V2_OK);
+        EXPECT_EQ(read_buf, patch);
+        EXPECT_EQ(fake_panel.draw_calls, 0);
+        ASSERT_EQ(h.flush(), LHAL_IF_V2_OK);
+        EXPECT_EQ(fake_panel.draw_calls, 1);
+    }
+}
+
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

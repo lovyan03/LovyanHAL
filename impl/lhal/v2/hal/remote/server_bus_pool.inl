@@ -179,12 +179,11 @@ result_t<uint8_t> acquirePhysical(ServerPhysicalBusPool& pool, const typename Tr
         }
     }
     if (!free_slot) return lhal::v2::make_unexpected(error_t::OUT_OF_RESOURCE);
-    bool created = false;
-    auto handle  = acquire(created);
-    if (!handle.has_value()) return lhal::v2::make_unexpected(handle.error());
-    free_slot->handle   = handle.value().token();
+    auto acquired = acquire();
+    if (!acquired.has_value()) return lhal::v2::make_unexpected(acquired.error());
+    free_slot->handle   = acquired.value().handle.token();
     free_slot->kind     = Traits::KIND;
-    free_slot->adopted  = adopt || !created;
+    free_slot->adopted  = adopt || !acquired.value().created;
     free_slot->refcount = adopt ? 0 : 1;
     free_slot->used     = true;
     ::memcpy(free_slot->cfg, bytes.data, bytes.size);
@@ -218,13 +217,12 @@ result_t<void> releasePhysical(ServerPhysicalBusPool& pool, uint8_t index, View&
 }
 
 #if LHAL_REMOTE_SERVER_BUS_POOL_HAS_ESPIDF_PROVIDER_
-result_t<uart::BusHandle> acquireUARTBus(Hal& hal, uart::BusConfig cfg, uint8_t port, bool& created)
+result_t<bus::AcquiredBus<uart::BusHandle>> acquireUARTBus(Hal& hal, uart::BusConfig cfg, uint8_t port)
 {
     if (!cfg.rx_buffer_size) cfg.rx_buffer_size = 2048;
     if (!cfg.tx_buffer_size) cfg.tx_buffer_size = 512;
     auto acquire = [&](uint8_t candidate) {
-        return bus::detail::PoolBusAcquisition::acquire(
-            hal.UART, cfg, created, native::managed(uart::NativePort{static_cast<::uart_port_t>(candidate)}));
+        return hal.UART.acquireTracked(cfg, native::managed(uart::NativePort{static_cast<::uart_port_t>(candidate)}));
     };
     // A zero port on the wire means automatic selection. Prefer spare
     // controllers before using the port normally reserved for the console.
@@ -252,7 +250,8 @@ result_t<void> ServerPhysicalBusPool::adoptI2C(::TwoWire& wire, types::gpio_numb
     auto encoded = Codec::encode({bytes, sizeof(bytes)}, cfg);
     if (!encoded.has_value()) return lhal::v2::make_unexpected(encoded.error());
     auto slot = detail::acquirePhysical<i2c::BusTraits>(
-        *this, cfg, {bytes, sizeof(bytes)}, [&](bool&) { return hal.I2C.acquire(cfg, native::borrowed(wire)); }, true);
+        *this, cfg, {bytes, sizeof(bytes)}, [&]() { return hal.I2C.acquireTracked(cfg, native::borrowed(wire)); },
+        true);
     if (!slot.has_value()) return lhal::v2::make_unexpected(slot.error());
     return {};
 }
@@ -266,7 +265,7 @@ result_t<void> ServerPhysicalBusPool::adoptSPI(::SPIClass& spi, types::gpio_numb
     auto encoded = Codec::encode({bytes, sizeof(bytes)}, cfg);
     if (!encoded.has_value()) return lhal::v2::make_unexpected(encoded.error());
     auto slot = detail::acquirePhysical<spi::BusTraits>(
-        *this, cfg, {bytes, sizeof(bytes)}, [&](bool&) { return hal.SPI.acquire(cfg, native::borrowed(spi)); }, true);
+        *this, cfg, {bytes, sizeof(bytes)}, [&]() { return hal.SPI.acquireTracked(cfg, native::borrowed(spi)); }, true);
     if (!slot.has_value()) return lhal::v2::make_unexpected(slot.error());
     return {};
 }
@@ -302,9 +301,8 @@ result_t<void> createI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     const auto scl = cfg.pin_scl;
     const auto sda = cfg.pin_sda;
 
-    auto phys_index = detail::acquirePhysical<i2c::BusTraits>(phys, cfg, pin_config, [&](bool& created) {
-        return bus::detail::PoolBusAcquisition::acquire(phys.hal.I2C, cfg, created);
-    });
+    auto phys_index = detail::acquirePhysical<i2c::BusTraits>(phys, cfg, pin_config,
+                                                              [&]() { return phys.hal.I2C.acquireTracked(cfg); });
     if (!phys_index.has_value()) {
         return lhal::v2::make_unexpected(phys_index.error());
     }
@@ -392,9 +390,8 @@ result_t<void> createSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     const auto mosi = cfg.pin_mosi;
     const auto miso = cfg.pin_miso;
 
-    auto phys_index = detail::acquirePhysical<spi::BusTraits>(phys, cfg, pin_config, [&](bool& created) {
-        return bus::detail::PoolBusAcquisition::acquire(phys.hal.SPI, cfg, created);
-    });
+    auto phys_index = detail::acquirePhysical<spi::BusTraits>(phys, cfg, pin_config,
+                                                              [&]() { return phys.hal.SPI.acquireTracked(cfg); });
     if (!phys_index.has_value()) {
         return lhal::v2::make_unexpected(phys_index.error());
     }
@@ -484,7 +481,7 @@ result_t<void> createUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t 
     const auto rx = cfg.pin_rx;
 
     auto phys_index = detail::acquirePhysical<uart::BusTraits>(
-        phys, cfg, pin_config, [&](bool& created) { return detail::acquireUARTBus(phys.hal, cfg, port, created); });
+        phys, cfg, pin_config, [&]() { return detail::acquireUARTBus(phys.hal, cfg, port); });
     if (!phys_index.has_value()) {
         return lhal::v2::make_unexpected(phys_index.error());
     }
@@ -579,10 +576,10 @@ result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         return lhal::v2::make_unexpected(error_t::OUT_OF_RESOURCE);
     }
 
-    auto phys_index = detail::acquirePhysical<i2s::BusTraits>(phys, cfg, pin_config, [&](bool& created) {
+    auto phys_index = detail::acquirePhysical<i2s::BusTraits>(phys, cfg, pin_config, [&]() {
         if (!cfg.rx_buffer_size) cfg.rx_buffer_size = 8192;
         if (!cfg.tx_buffer_size) cfg.tx_buffer_size = 8192;
-        return bus::detail::PoolBusAcquisition::acquire(phys.hal.I2S, cfg, created);
+        return phys.hal.I2S.acquireTracked(cfg);
     });
     if (!phys_index.has_value()) {
         return lhal::v2::make_unexpected(phys_index.error());
@@ -704,9 +701,9 @@ result_t<void> createPDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     if (slot == nullptr) {
         return lhal::v2::make_unexpected(error_t::OUT_OF_RESOURCE);
     }
-    auto phys_index = detail::acquirePhysical<pdm::BusTraits>(phys, cfg, pin_config, [&](bool& created) {
+    auto phys_index = detail::acquirePhysical<pdm::BusTraits>(phys, cfg, pin_config, [&]() {
         if (!cfg.rx_buffer_size) cfg.rx_buffer_size = 8192;
-        return bus::detail::PoolBusAcquisition::acquire(phys.hal.PDM, cfg, created);
+        return phys.hal.PDM.acquireTracked(cfg);
     });
     if (!phys_index.has_value()) {
         return lhal::v2::make_unexpected(phys_index.error());

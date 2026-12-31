@@ -61,7 +61,7 @@ public:
         _active_high = active_high;
         _level       = initial_level;
         (void)_pin.write(on);
-        _token = detail::nextToken();
+        _token = nextToken();
         return LHAL_IF_V2_OK;
     }
 

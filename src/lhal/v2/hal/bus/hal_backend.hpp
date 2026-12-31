@@ -176,6 +176,34 @@ struct IHalBackend {
     }
 
     /*!
+      @brief Map a portable target identity (`id`) to the registry key this
+             backend publishes under.
+
+      `LocalBackend` publishes directly under `id`; `RemoteBackend` namespaces
+      it with the active session generation.
+     */
+    virtual result_t<ResourceKey> portableRegistryKey(types::bus_kind_t kind, const ResourceKey& id) const
+    {
+        (void)kind;
+        return id;
+    }
+
+    /*!
+      @brief Backend-specific config compatibility check for non-local backends.
+
+      Local backends check compatibility via each kind's `Traits::configCompatible`;
+      `RemoteBackend` overrides this to apply its wire-level base config rule.
+     */
+    virtual bool portableConfigCompatible(types::bus_kind_t kind, const IBusConfig& current,
+                                          const IBusConfig& requested) const
+    {
+        (void)kind;
+        (void)current;
+        (void)requested;
+        return false;
+    }
+
+    /*!
       @brief Logical (intent-driven) acquire used by the master-kind path.
       @param kind Bus kind the request belongs to.
       @param id Exact target identity (portable acquire supplies a Pins projection).

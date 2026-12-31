@@ -384,6 +384,7 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2InitOrderPinsTouchAndEnd)
     resetAll(kDc, kRst, kBl, /*enable_i2c_slave=*/true);
 
     lhal::v2::Hal hal{};
+    ASSERT_TRUE(hal.begin().has_value());
     Board board{};
     ASSERT_TRUE(board.begin(hal).has_value());
     EXPECT_STREQ(board.name(), "Waveshare RP2350-Touch-LCD-2");
@@ -488,6 +489,7 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2FailureHandling)
     resetAll(Board::kPinDc, Board::kPinRst, Board::kPinBl, /*enable_i2c_slave=*/false);
     {
         lhal::v2::Hal hal{};
+        ASSERT_TRUE(hal.begin().has_value());
         Board board{};
         ASSERT_TRUE(board.begin(hal).has_value());
         EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Ready);
@@ -504,6 +506,7 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2FailureHandling)
     fakeDma().fail_claim = true;
     {
         lhal::v2::Hal hal{};
+        ASSERT_TRUE(hal.begin().has_value());
         Board board{};
         ASSERT_TRUE(board.begin(hal).has_value());
         EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Failed);
@@ -546,6 +549,7 @@ TEST(PicoSdkBoards, PicoSystemInitOrderPinsButtonsAndEnd)
     }
 
     lhal::v2::Hal hal{};
+    ASSERT_TRUE(hal.begin().has_value());
     Board board{};
     ASSERT_TRUE(board.begin(hal).has_value());
     EXPECT_STREQ(board.name(), "Pimoroni PicoSystem");
@@ -659,6 +663,7 @@ TEST(PicoSdkBoards, PicoSystemDisplayFailureKeepsBlOffAndButtonsUsable)
     }
 
     lhal::v2::Hal hal{};
+    ASSERT_TRUE(hal.begin().has_value());
     Board board{};
     ASSERT_TRUE(board.begin(hal).has_value());
     EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Failed);
@@ -929,6 +934,7 @@ TEST(PicoSdkBoards, StripSessionTwoStripBorrowAndOrderedCommit)
     resetAll(Board::kPinDc, Board::kPinRst, Board::kPinBl, /*enable_i2c_slave=*/false);
 
     lhal::v2::Hal hal{};
+    ASSERT_TRUE(hal.begin().has_value());
     Board board{};
     ASSERT_TRUE(board.begin(hal).has_value());
     ASSERT_EQ(board.displayCount(), 1u);

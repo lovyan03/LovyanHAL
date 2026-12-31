@@ -100,7 +100,7 @@ public:
         _wrap        = wrap;
         _active_high = active_high;
         _level       = 0u;
-        _token       = lhal::v2::display::detail::nextToken();
+        _token       = lhal::v2::display::nextToken();
 
         if (initial_level != 0u) {
             return applyLevel(initial_level);

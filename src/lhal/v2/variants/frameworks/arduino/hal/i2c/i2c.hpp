@@ -158,7 +158,8 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_arduino(const bus::Lo
 
 template <>
 struct NativeProvider<native::Borrowed<::TwoWire>> {
-    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::TwoWire>);
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::TwoWire>,
+                                                 bool* created = nullptr);
 };
 
 }  // namespace lhal::v2::i2c

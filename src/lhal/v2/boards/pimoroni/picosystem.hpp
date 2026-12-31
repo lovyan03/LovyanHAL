@@ -11,6 +11,7 @@
 #endif
 
 #include <lhal/v2/boards/board.hpp>
+#include <lhal/v2/boards/board_support.hpp>
 #include <lhal/v2/hal/hal_core.hpp>
 #include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
@@ -114,16 +115,30 @@ public:
         return mask;
     }
 
-    result_t<void> begin(Hal& hal = getDefaultHal())
+    result_t<void> begin()
     {
-        end();
-        hal_              = &hal;
-        const auto status = hal.begin();
+        auto& hal         = getDefaultHal();
+        const auto status = detail::ensureDefaultLocalHalResult(hal);
         if (!status.has_value()) {
-            std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
-            hal_ = nullptr;
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
             return status;
         }
+        return begin(hal);
+    }
+
+    result_t<void> begin(Hal& hal)
+    {
+        const auto status = detail::requireLocalHal(hal);
+        if (!status.has_value()) {
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
+            return status;
+        }
+        end();
+        hal_             = &hal;
         const auto bl_st = backlight_dev_.begin(hal.Gpio, kPinBl, kBacklightFreqHz, true, 0u);
         if (bl_st != LHAL_IF_V2_OK) {
             end();
@@ -150,11 +165,7 @@ public:
         backlight_dev_.end();
         display_ = {};
         display_device_.end();
-        if (hal_ != nullptr && spi_owned_) {
-            (void)hal_->SPI.close(spi_bus_);
-        }
-        spi_owned_ = false;
-        spi_bus_   = {};
+        (void)spi_bus_.close();
         if (hal_ != nullptr) {
             // Only pins that this object has set up: when the SPI bus was
             // taken, they may belong to its other user. The backlight pin
@@ -189,10 +200,9 @@ private:
     };
 
     Hal* hal_             = nullptr;
-    bool spi_owned_       = false;
     bool panel_pins_used_ = false;
     bool buttons_ready_   = false;
-    spi::BusHandle spi_bus_{};
+    bus::OwnedBus<spi::BusHandle> spi_bus_{};
     gpio::Pin btn_pins_[8]{};
     variants::frameworks::picosdk::display::PwmBacklight backlight_dev_{};
     display::PortableSpiDisplay display_device_{};
@@ -213,13 +223,11 @@ private:
 
     bool initDisplay(Hal& hal)
     {
-        auto spi = bus::detail::PoolBusAcquisition::acquire(
-            hal.SPI, spi::BusConfig{}.setPinClk(kPinSclk).setPinMosi(kPinMosi), spi_owned_);
+        auto spi = spi_bus_.acquire(hal.SPI, spi::BusConfig{}.setPinClk(kPinSclk).setPinMosi(kPinMosi));
         if (!spi.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "SPI.acquire err=%d", static_cast<int>(spi.error()));
             return false;
         }
-        spi_bus_ = spi.value();
 
         auto cfg                 = display::SpiPanelConfig::withDcPin(kPinDc, kScreenW, kScreenH);
         cfg.pin_cs               = kPinCs;
@@ -234,14 +242,10 @@ private:
         cfg.brightness           = brightness_;
 
         panel_pins_used_ = true;
-        auto rc          = display_device_.attach(spi_bus_, cfg);
+        auto rc          = display_device_.attach(spi_bus_.handle(), cfg);
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "SpiDisplay.attach err=%d", static_cast<int>(rc));
-            if (spi_owned_) {
-                (void)hal.SPI.close(spi_bus_);
-                spi_owned_ = false;
-                spi_bus_   = {};
-            }
+            (void)spi_bus_.close();
             return false;
         }
         // Sequence from PicoSystem SDK hardware.cpp _init_hardware() (some panels stay
@@ -268,7 +272,7 @@ private:
         if (rc == LHAL_IF_V2_OK) {
             // attach() sends nothing to the panel: only the clock changes.
             cfg.freq_hz = kDisplayFreqHz;
-            rc          = display_device_.attach(spi_bus_, cfg);
+            rc          = display_device_.attach(spi_bus_.handle(), cfg);
         }
         if (rc == LHAL_IF_V2_OK) {
             const lhal_if_v2_image_rect_t full{0, 0, kScreenW, kScreenH};
@@ -280,11 +284,7 @@ private:
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "ST7789 init err=%d", static_cast<int>(rc));
             display_device_.end();
-            if (spi_owned_) {
-                (void)hal.SPI.close(spi_bus_);
-                spi_owned_ = false;
-                spi_bus_   = {};
-            }
+            (void)spi_bus_.close();
             return false;
         }
         (void)brightness_.setLevel(65535u);

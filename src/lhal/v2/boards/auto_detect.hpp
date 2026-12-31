@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "board.hpp"
+#include "board_support.hpp"
 #include <lhal/v2/hal/hal_core.hpp>
 #include <algorithm>
 #include <new>
@@ -13,7 +14,12 @@ class AutoBoard;
 // Candidates publicly derive from BoardDevices, are default constructible,
 // and provide static probe(Hal&), result_t<void> begin(Hal&), end() and name().
 // Handles may only be used while their board is alive.
-// The selected type stays fixed across restarts.
+// The selected type stays fixed across restarts on the same locally bound Hal
+// instance (to switch to a different Hal instance, construct a new AutoBoard).
+// Parameterless begin() starts the default local Hal if unbound; begin(Hal&)
+// borrows an already-connected local Hal without connecting it. Calls rejected
+// by binding or Hal-identity checks return without calling end() on an active
+// board. end() never closes the Hal.
 template <class... Boards>
 class AutoBoard<BoardList<Boards...>> {
     static_assert((std::is_base_of_v<BoardDevices, Boards> && ...), "Candidates must derive from BoardDevices");
@@ -27,21 +33,33 @@ public:
         end();
     }
 
-    AutoDetectStatus begin(Hal& hal = getDefaultHal())
+    AutoDetectStatus begin()
     {
-        end();
-        if (!start_) {
-            size_t matches = 0;
-            bool uncertain = false;
-            Start selected = nullptr;
-            (probe<Boards>(hal, matches, uncertain, selected), ...);
-            if (uncertain) return status_ = AutoDetectStatus::Indeterminate;
-            if (!matches) return status_ = AutoDetectStatus::NotFound;
-            if (matches > 1) return status_ = AutoDetectStatus::Ambiguous;
-            start_ = selected;
+        auto& hal = getDefaultHal();
+        if (start_ && bound_hal_ != &hal) {
+            return rejectBeforeRestart(AutoDetectStatus::UnsupportedBinding, "Board cannot switch to a different HAL");
         }
-        return status_ = start_(*this, hal) ? AutoDetectStatus::Ok : AutoDetectStatus::InitFailed;
+        const auto status = detail::ensureDefaultLocalHalResult(hal);
+        if (!status.has_value()) {
+            return rejectHalBinding(status.error());
+        }
+        end();
+        return beginBound(hal);
     }
+
+    AutoDetectStatus begin(Hal& hal)
+    {
+        const auto status = detail::requireLocalHal(hal);
+        if (!status.has_value()) {
+            return rejectHalBinding(status.error());
+        }
+        if (start_ && bound_hal_ != &hal) {
+            return rejectBeforeRestart(AutoDetectStatus::UnsupportedBinding, "Board cannot switch to a different HAL");
+        }
+        end();
+        return beginBound(hal);
+    }
+
     void end() noexcept
     {
         if (devices_) {
@@ -49,7 +67,8 @@ public:
             devices_ = nullptr;
             destroy_(d);
         }
-        status_ = AutoDetectStatus::NotRun;
+        error_reason_ = nullptr;
+        status_       = AutoDetectStatus::NotRun;
     }
     const char* name() const noexcept
     {
@@ -109,6 +128,7 @@ public:
     }
     const char* lastError() const noexcept
     {
+        if (error_reason_) return error_reason_;
         if (devices_) return devices_->lastError();
         switch (status_) {
             case AutoDetectStatus::Indeterminate:
@@ -117,6 +137,10 @@ public:
                 return "No matching board";
             case AutoDetectStatus::Ambiguous:
                 return "Multiple matching boards";
+            case AutoDetectStatus::NotConnected:
+                return "HAL not connected";
+            case AutoDetectStatus::UnsupportedBinding:
+                return "External HAL binding not supported";
             default:
                 return "";
         }
@@ -128,6 +152,36 @@ public:
 
 private:
     using Start = bool (*)(AutoBoard&, Hal&);
+    AutoDetectStatus rejectBeforeRestart(AutoDetectStatus st, const char* reason) noexcept
+    {
+        error_reason_ = reason;
+        if (!devices_) {
+            status_ = st;
+        }
+        return st;
+    }
+    AutoDetectStatus rejectHalBinding(error::error_t err) noexcept
+    {
+        const auto st = (err == error::error_t::UNSUPPORTED) ? AutoDetectStatus::UnsupportedBinding
+                                                             : AutoDetectStatus::NotConnected;
+        return rejectBeforeRestart(st, detail::localHalErrorText(err));
+    }
+    AutoDetectStatus beginBound(Hal& hal)
+    {
+        error_reason_ = nullptr;
+        if (!start_) {
+            size_t matches = 0;
+            bool uncertain = false;
+            Start selected = nullptr;
+            (probe<Boards>(hal, matches, uncertain, selected), ...);
+            if (uncertain) return status_ = AutoDetectStatus::Indeterminate;
+            if (!matches) return status_ = AutoDetectStatus::NotFound;
+            if (matches > 1) return status_ = AutoDetectStatus::Ambiguous;
+            start_     = selected;
+            bound_hal_ = &hal;
+        }
+        return status_ = start_(*this, hal) ? AutoDetectStatus::Ok : AutoDetectStatus::InitFailed;
+    }
     template <class B>
     static void probe(Hal& hal, size_t& matches, bool& uncertain, Start& selected)
     {
@@ -150,9 +204,11 @@ private:
     }
     alignas(std::max({size_t{1}, alignof(Boards)...})) unsigned char storage_[std::max({size_t{1}, sizeof(Boards)...})];
     Start start_                    = nullptr;
+    const Hal* bound_hal_           = nullptr;
     void (*destroy_)(BoardDevices*) = nullptr;
     BoardDevices* devices_          = nullptr;
     const char* name_               = nullptr;
+    const char* error_reason_       = nullptr;
     AutoDetectStatus status_        = AutoDetectStatus::NotRun;
 };
 }  // namespace lhal::v2::boards

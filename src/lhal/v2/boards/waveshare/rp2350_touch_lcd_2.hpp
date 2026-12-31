@@ -11,6 +11,7 @@
 #endif
 
 #include <lhal/v2/boards/board.hpp>
+#include <lhal/v2/boards/board_support.hpp>
 #include <lhal/v2/hal/hal_core.hpp>
 #include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
@@ -85,16 +86,30 @@ public:
         return "Waveshare RP2350-Touch-LCD-2";
     }
 
-    result_t<void> begin(Hal& hal = getDefaultHal())
+    result_t<void> begin()
     {
-        end();
-        hal_              = &hal;
-        const auto status = hal.begin();
+        auto& hal         = getDefaultHal();
+        const auto status = detail::ensureDefaultLocalHalResult(hal);
         if (!status.has_value()) {
-            std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
-            hal_ = nullptr;
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
             return status;
         }
+        return begin(hal);
+    }
+
+    result_t<void> begin(Hal& hal)
+    {
+        const auto status = detail::requireLocalHal(hal);
+        if (!status.has_value()) {
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
+            return status;
+        }
+        end();
+        hal_             = &hal;
         const auto bl_st = backlight_dev_.begin(hal.Gpio, kPinBl, kBacklightFreqHz, true, 0u);
         if (bl_st != LHAL_IF_V2_OK) {
             end();
@@ -124,16 +139,8 @@ public:
         touch_.end();
         display_ = {};
         display_device_.end();
-        if (hal_ != nullptr && spi_owned_) {
-            (void)hal_->SPI.close(spi_bus_);
-        }
-        spi_owned_ = false;
-        spi_bus_   = {};
-        if (hal_ != nullptr && i2c_owned_) {
-            (void)hal_->I2C.close(i2c_bus_);
-        }
-        i2c_owned_ = false;
-        i2c_bus_   = {};
+        (void)spi_bus_.close();
+        (void)i2c_bus_.close();
         if (hal_ != nullptr) {
             // Only pins that this object has set up: when the SPI bus was
             // taken, they may belong to its other user. The backlight pin
@@ -158,24 +165,20 @@ public:
 
 private:
     Hal* hal_             = nullptr;
-    bool spi_owned_       = false;
     bool panel_pins_used_ = false;
-    bool i2c_owned_       = false;
-    spi::BusHandle spi_bus_{};
-    i2c::BusHandle i2c_bus_{};
+    bus::OwnedBus<spi::BusHandle> spi_bus_{};
+    bus::OwnedBus<i2c::BusHandle> i2c_bus_{};
     variants::frameworks::picosdk::display::PwmBacklight backlight_dev_{};
     display::PortableSpiDisplay display_device_{};
     drivers::touch::Cst820Touch touch_{};
 
     bool initDisplay(Hal& hal)
     {
-        auto spi = bus::detail::PoolBusAcquisition::acquire(
-            hal.SPI, spi::BusConfig{}.setPinClk(kPinSclk).setPinMosi(kPinMosi), spi_owned_);
+        auto spi = spi_bus_.acquire(hal.SPI, spi::BusConfig{}.setPinClk(kPinSclk).setPinMosi(kPinMosi));
         if (!spi.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "SPI.acquire err=%d", static_cast<int>(spi.error()));
             return false;
         }
-        spi_bus_ = spi.value();
         // Pad settings of Waveshare's demo for the 62.5 MHz clock.
         for (const types::gpio_number_t p : {kPinSclk, kPinMosi}) {
             ::gpio_set_slew_rate(static_cast<unsigned int>(p), GPIO_SLEW_RATE_FAST);
@@ -196,14 +199,10 @@ private:
         cfg.brightness           = brightness_;
 
         panel_pins_used_ = true;
-        auto rc          = display_device_.attach(spi_bus_, cfg);
+        auto rc          = display_device_.attach(spi_bus_.handle(), cfg);
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "SpiDisplay.attach err=%d", static_cast<int>(rc));
-            if (spi_owned_) {
-                (void)hal.SPI.close(spi_bus_);
-                spi_owned_ = false;
-                spi_bus_   = {};
-            }
+            (void)spi_bus_.close();
             return false;
         }
         // Hardware reset matching Waveshare LCD_2in.c: HIGH 10 ms -> LOW 20 ms -> HIGH 120 ms.
@@ -240,11 +239,7 @@ private:
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "ST7789T3 init err=%d", static_cast<int>(rc));
             display_device_.end();
-            if (spi_owned_) {
-                (void)hal.SPI.close(spi_bus_);
-                spi_owned_ = false;
-                spi_bus_   = {};
-            }
+            (void)spi_bus_.close();
             return false;
         }
         (void)brightness_.setLevel(65535u);
@@ -257,15 +252,14 @@ private:
         if (tp_int.has_value()) {
             (void)tp_int->setMode(types::gpio_mode_t::Input);
         }
-        auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(
-            hal.I2C, i2c::BusConfig{}.setPinSda(kPinTouchSda).setPinScl(kPinTouchScl), i2c_owned_);
+        auto i2c = i2c_bus_.acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(kPinTouchSda).setPinScl(kPinTouchScl));
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
             return false;
         }
-        i2c_bus_ = i2c.value();
 
-        i2c::MasterAccessor dev{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(kAddrTouch).setFreq(kTouchFreqHz)};
+        i2c::MasterAccessor dev{i2c_bus_.handle(),
+                                i2c::MasterAccessConfig{}.setAddress(kAddrTouch).setFreq(kTouchFreqHz)};
         bool found = false;
         for (int attempt = 0; attempt < 3 && !found; ++attempt) {
             if (attempt > 0) {
@@ -277,11 +271,7 @@ private:
         }
         if (!found) {
             std::snprintf(last_error_, sizeof(last_error_), "CST816D probe failed");
-            if (i2c_owned_) {
-                (void)hal.I2C.close(i2c_bus_);
-                i2c_owned_ = false;
-                i2c_bus_   = {};
-            }
+            (void)i2c_bus_.close();
             return false;
         }
 
@@ -295,14 +285,10 @@ private:
         cfg.max_y            = kScreenH - 1;
         cfg.allow_sleep_nack = true;
         cfg.pulse_reset      = nullptr;  // Shared RST already pulsed by initDisplay().
-        const auto rc        = touch_.begin(i2c_bus_, cfg);
+        const auto rc        = touch_.begin(i2c_bus_.handle(), cfg);
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "Cst820Touch.begin err=%d", static_cast<int>(rc));
-            if (i2c_owned_) {
-                (void)hal.I2C.close(i2c_bus_);
-                i2c_owned_ = false;
-                i2c_bus_   = {};
-            }
+            (void)i2c_bus_.close();
             return false;
         }
         // CST816D: no auto sleep, or it would not answer until touched and the

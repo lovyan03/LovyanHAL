@@ -110,6 +110,7 @@ result_t<BusHandleToken> LocalBackend::acquireBusPortable(types::bus_kind_t kind
 result_t<BusHandleToken> LocalBackend::acquireBusPortableTracked(types::bus_kind_t kind, const ResourceKey& id,
                                                                  const IBusConfig& cfg, bool& created)
 {
+    created = false;
     if (!id.isValid() || id.kind != kind || cfg.getBusKind() != kind) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
