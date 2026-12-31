@@ -254,15 +254,15 @@ private:
             touch_int_ok_ = touch_int_.setMode(types::gpio_mode_t::Input).has_value();
         }
         drivers::touch::Cst3530Config cfg{};
-        cfg.i2c_addr        = 0x58u;
-        cfg.freq_hz         = 400000u;
-        cfg.lock_wait_us    = 50000u;
-        cfg.min_x           = 0;
-        cfg.max_x           = kScreenW - 1;
-        cfg.min_y           = 0;
-        cfg.max_y           = kScreenH - 1;
-        cfg.max_points      = 5u;
-        cfg.axis            = {false, true, true};  // CoreP4X panel is 180 deg rotated relative to CST3530
+        cfg.i2c_addr     = 0x58u;
+        cfg.freq_hz      = 400000u;
+        cfg.lock_wait_us = 50000u;
+        cfg.min_x        = 0;
+        cfg.max_x        = kScreenW - 1;
+        cfg.min_y        = 0;
+        cfg.max_y        = kScreenH - 1;
+        cfg.max_points   = 5u;
+        cfg.axis = {false, false, false};  // ST7102 MADCTL=0x01 + display MIRROR_Y aligns panel and CST3530 upright
         cfg.read_int_active = touch_int_ok_ ? &readTouchIntActive : nullptr;
         cfg.gpio_ctx        = this;
         const auto rc       = touch_.begin(i2c_bus_, cfg);
@@ -370,7 +370,9 @@ private:
             0x7F, 0x08, 0x07, 0x1A, 0x7A, 0x22, 0x1A, 0x33, 0,
         };
         static constexpr uint8_t list1[] = {1, 0x11, 0};
-        static constexpr uint8_t list2[] = {2, 0x36, 0x03, 1, 0x29, 0};
+        // MADCTL 0x36 = 0x01: bit0=1 keeps ST7102 vertical scan stable while bit1=0
+        // makes horizontal upright so EspLcdDisplay only needs MIRROR_Y.
+        static constexpr uint8_t list2[] = {2, 0x36, 0x01, 1, 0x29, 0};
         static constexpr uint8_t list3[] = {2, 0x35, 0x00, 1, 0x29, 0};
 
         if (!sendSt7102InitList(list0)) return false;
@@ -404,7 +406,11 @@ private:
                          &variants::frameworks::espidf::display::espPpaFallbackCacheSync);
 
         EspLcdDisplayConfig disp_cfg(dpi_panel_, kScreenW, kScreenH, lhal_if_v2_pixel_format_rgb565_le());
-        disp_cfg.setDirectFb(framebuffer_).setBlitter(blitter_->handle()).setBrightness(brightness_);
+        disp_cfg.setDirectFb(framebuffer_)
+            .setBlitter(blitter_->handle())
+            .setBrightness(brightness_)
+            .setPanelTransform(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y);
+        disp_cfg.allow_transform      = false;
         const lhal_if_v2_status_t dst = display_device_.begin(disp_cfg);
         if (dst != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "EspLcdDisplay::begin err=%d", static_cast<int>(dst));

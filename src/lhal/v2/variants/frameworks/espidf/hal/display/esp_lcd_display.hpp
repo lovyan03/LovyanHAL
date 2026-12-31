@@ -106,6 +106,7 @@ struct EspLcdDisplayConfig {
     lhal_if_v2_status_t (*set_brightness_cb)(void* user_ctx, uint16_t level) = nullptr;
 
     /// Optional cache-sync / present callback invoked on flush() or direct-FB unlock.
+    /// `dirty_rect` is in physical framebuffer coordinates (`nullptr` = full frame).
     lhal_if_v2_status_t (*present_cb)(void* user_ctx, const lhal_if_v2_image_rect_t* dirty_rect,
                                       uint32_t timeout_us) = nullptr;
 
@@ -163,6 +164,18 @@ struct EspLcdDisplayConfig {
     /// default `2`, values >= 2 clamp to `2`). Guard `1` is safe when using
     /// 3 frame buffers or when `on_refresh_done` fires after DMA buffer latch.
     uint8_t vsync_guard_edges = 2u;
+
+    /// Optional fixed panel mounting transform applied via `blitter` on
+    /// framebuffer-backed displays (bitmask of `LHAL_IF_V2_DISPLAY_TRANSFORM_*`).
+    /// `NONE`, `MIRROR_X`, `MIRROR_Y`, and 180-degree (`MIRROR_X | MIRROR_Y`)
+    /// are supported (`SWAP_XY` is rejected with `UNSUPPORTED`). Non-zero values
+    /// require framebuffer backing and a blitter advertising
+    /// `LHAL_IF_V2_BLITTER_CAP_TRANSFORM` (and capable of handling all
+    /// native-format `writeRect`/`readRect` calls, e.g. `FallbackBlitter` pairing
+    /// a hardware blitter with `CpuBlitter`), disable `EXT_DIRECT_FB` and
+    /// `EXT_SOURCE`, map `flush()` `present_cb` hints to physical framebuffer
+    /// coordinates, and lock runtime `set_transform()` to identity.
+    uint32_t panel_transform = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
 
     constexpr EspLcdDisplayConfig& setAlign(uint16_t x, uint16_t y) & noexcept
     {
@@ -309,6 +322,17 @@ struct EspLcdDisplayConfig {
         return *this;
     }
 
+    constexpr EspLcdDisplayConfig& setPanelTransform(uint32_t v) & noexcept
+    {
+        panel_transform = v;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setPanelTransform(uint32_t v) && noexcept
+    {
+        panel_transform = v;
+        return *this;
+    }
+
     constexpr EspLcdDisplayConfig& setWaitDoneCb(lhal_if_v2_status_t (*cb)(void*, uint32_t)) & noexcept
     {
         wait_done_cb = cb;
@@ -430,6 +454,15 @@ public:
         if (!lhal::v2::display::detail::isFormatConsistent(cfg.native_format)) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
+        constexpr uint32_t kAllTransform = LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY |
+                                           LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X |
+                                           LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y;
+        if ((cfg.panel_transform & ~kAllTransform) != 0u) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        if ((cfg.panel_transform & LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY) != 0u) {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
 
         end();
 
@@ -437,6 +470,8 @@ public:
         _cfg.align_x                 = (cfg.align_x == 0u) ? 1u : cfg.align_x;
         _cfg.align_y                 = (cfg.align_y == 0u) ? 1u : cfg.align_y;
         _transform                   = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+        _panel_blitter_flags         = 0u;
+        _blitter_transform           = false;
         _async_pending               = false;
         _has_direct_fb               = false;
         _has_fb_backing              = false;
@@ -463,7 +498,8 @@ public:
         if (_cfg.blitter.valid()) {
             lhal_if_v2_blitter_info_t binfo{};
             if (_cfg.blitter.getInfo(binfo) == LHAL_IF_V2_OK) {
-                _blitter_dma_vis = (binfo.caps & LHAL_IF_V2_BLITTER_CAP_DMA_VISIBLE) != 0u;
+                _blitter_dma_vis   = (binfo.caps & LHAL_IF_V2_BLITTER_CAP_DMA_VISIBLE) != 0u;
+                _blitter_transform = (binfo.caps & LHAL_IF_V2_BLITTER_CAP_TRANSFORM) != 0u;
             }
             _blitter_async = (_cfg.blitter.extAsync() != nullptr);
             if (_blitter_async) {
@@ -526,6 +562,23 @@ public:
             _has_direct_fb  = true;
         }
 
+        if (_cfg.panel_transform != LHAL_IF_V2_DISPLAY_TRANSFORM_NONE) {
+            if (!_has_fb_backing || !_blitter_transform) {
+                end();
+                return LHAL_IF_V2_UNSUPPORTED;
+            }
+            const bool flip_x = (_cfg.panel_transform & LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X) != 0u;
+            const bool flip_y = (_cfg.panel_transform & LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y) != 0u;
+            if (flip_x && flip_y) {
+                _panel_blitter_flags = LHAL_IF_V2_BLITTER_FLAG_ROT_180;
+            } else if (flip_x) {
+                _panel_blitter_flags = LHAL_IF_V2_BLITTER_FLAG_MIRROR_X;
+            } else {
+                _panel_blitter_flags = LHAL_IF_V2_BLITTER_FLAG_MIRROR_Y;
+            }
+            _has_direct_fb = false;
+        }
+
         _token = lhal::v2::display::detail::nextToken();
         return LHAL_IF_V2_OK;
     }
@@ -553,6 +606,8 @@ public:
         _draw_cpu_dirty              = false;
         _draw_blitter_dirty          = false;
         _blitter_dma_vis             = false;
+        _blitter_transform           = false;
+        _panel_blitter_flags         = 0u;
         _blitter_async               = false;
         _blitter_async_depth         = 1u;
         _ext_async_queue.max_pending = 1u;
@@ -622,6 +677,34 @@ private:
     uint16_t logicalHeight() const noexcept
     {
         return ((_transform & LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY) != 0u) ? _cfg.width : _cfg.height;
+    }
+
+    uint16_t mapPhysX(uint16_t x, uint16_t w) const noexcept
+    {
+        return ((_cfg.panel_transform & LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X) != 0u)
+                   ? static_cast<uint16_t>(_cfg.width - x - w)
+                   : x;
+    }
+
+    uint16_t mapPhysY(uint16_t y, uint16_t h) const noexcept
+    {
+        return ((_cfg.panel_transform & LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y) != 0u)
+                   ? static_cast<uint16_t>(_cfg.height - y - h)
+                   : y;
+    }
+
+    const lhal_if_v2_image_rect_t* mapPresentHint(const lhal_if_v2_image_rect_t* rect,
+                                                  lhal_if_v2_image_rect_t& mapped) const noexcept
+    {
+        if (rect == nullptr || _panel_blitter_flags == 0u) {
+            return rect;
+        }
+        if ((static_cast<uint32_t>(rect->x) + rect->w > _cfg.width) ||
+            (static_cast<uint32_t>(rect->y) + rect->h > _cfg.height)) {
+            return nullptr;
+        }
+        mapped = lhal_if_v2_image_rect_t{mapPhysX(rect->x, rect->w), mapPhysY(rect->y, rect->h), rect->w, rect->h};
+        return &mapped;
     }
 
     bool checkRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h) const noexcept
@@ -758,12 +841,15 @@ private:
                 self->_draw_cpu_dirty = false;
 #endif
             }
+            const uint16_t phys_x = self->mapPhysX(dst_x, src->width);
+            const uint16_t phys_y = self->mapPhysY(dst_y, src->height);
             lhal_if_v2_image_view_t dst_view{
-                draw_ptr, self->_cfg.native_format, self->_fb_stride, src->width, src->height, dst_x, dst_y};
+                draw_ptr, self->_cfg.native_format, self->_fb_stride, src->width, src->height, phys_x, phys_y};
             const lhal_if_v2_status_t st =
-                is_async
-                    ? self->_cfg.blitter.submitBlit(lhal_if::v2::ImageView{dst_view}, lhal_if::v2::ImageConstView{*src})
-                    : self->_cfg.blitter.blit(lhal_if::v2::ImageView{dst_view}, lhal_if::v2::ImageConstView{*src});
+                is_async ? self->_cfg.blitter.submitBlit(lhal_if::v2::ImageView{dst_view},
+                                                         lhal_if::v2::ImageConstView{*src}, self->_panel_blitter_flags)
+                         : self->_cfg.blitter.blit(lhal_if::v2::ImageView{dst_view}, lhal_if::v2::ImageConstView{*src},
+                                                   self->_panel_blitter_flags);
             if (st == LHAL_IF_V2_OK) {
                 if (is_async) {
                     self->_blitter_async_pending = true;
@@ -777,7 +863,8 @@ private:
                 }
                 return LHAL_IF_V2_OK;
             }
-            if (st == LHAL_IF_V2_UNSUPPORTED && lhal_if_v2_pixel_format_equals(src->format, self->_cfg.native_format)) {
+            if (st == LHAL_IF_V2_UNSUPPORTED && self->_panel_blitter_flags == 0u &&
+                lhal_if_v2_pixel_format_equals(src->format, self->_cfg.native_format)) {
                 const lhal_if_v2_status_t dst_drain = self->drainBlitterAsyncIfPending(UINT32_MAX);
                 if (dst_drain != LHAL_IF_V2_OK) {
                     return dst_drain;
@@ -970,6 +1057,43 @@ private:
         if (!self->_has_fb_backing) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
+        if (self->_panel_blitter_flags != 0u) {
+            if (dst->width == 0u || dst->height == 0u) {
+                return LHAL_IF_V2_OK;
+            }
+            if (dst->data == nullptr || dst->format == nullptr || dst->stride_bytes == 0) {
+                return LHAL_IF_V2_INVALID_ARGUMENT;
+            }
+            if (!lhal_if_v2_pixel_format_equals(dst->format, self->_cfg.native_format)) {
+                return LHAL_IF_V2_UNSUPPORTED;
+            }
+            if (!self->checkRect(src_x, src_y, dst->width, dst->height)) {
+                return LHAL_IF_V2_INVALID_ARGUMENT;
+            }
+            const lhal_if_v2_status_t adrain = self->drainAsyncIfPending();
+            if (adrain != LHAL_IF_V2_OK) {
+                return adrain;
+            }
+            const lhal_if_v2_status_t bdrain = self->drainBlitterAsyncIfPending(UINT32_MAX);
+            if (bdrain != LHAL_IF_V2_OK) {
+                return bdrain;
+            }
+            void* draw_ptr = self->currentDrawFbPtr();
+            if (self->_draw_cpu_dirty) {
+#if LHAL_V2_ESP_LCD_HAS_CACHE_MSYNC
+                const lhal_if_v2_status_t sst = self->syncDrawFbCpuCache(draw_ptr);
+                if (sst != LHAL_IF_V2_OK) {
+                    return sst;
+                }
+#endif
+            }
+            const uint16_t phys_x = self->mapPhysX(src_x, dst->width);
+            const uint16_t phys_y = self->mapPhysY(src_y, dst->height);
+            lhal_if_v2_image_const_view_t fb_src{
+                draw_ptr, self->_cfg.native_format, self->_fb_stride, dst->width, dst->height, phys_x, phys_y};
+            return self->_cfg.blitter.blit(lhal_if::v2::ImageView{*dst}, lhal_if::v2::ImageConstView{fb_src},
+                                           self->_panel_blitter_flags);
+        }
         const lhal_if_v2_status_t bdrain = self->drainBlitterAsyncIfPending(UINT32_MAX);
         if (bdrain != LHAL_IF_V2_OK) {
             return bdrain;
@@ -1007,10 +1131,16 @@ private:
             if (bdrain != LHAL_IF_V2_OK) {
                 return bdrain;
             }
+            const lhal_if_v2_image_rect_t phys_rect =
+                (self->_panel_blitter_flags != 0u)
+                    ? lhal_if_v2_image_rect_t{self->mapPhysX(rect->x, rect->w), self->mapPhysY(rect->y, rect->h),
+                                              rect->w, rect->h}
+                    : *rect;
             if (self->_cfg.blitter.valid()) {
                 void* draw_ptr = self->currentDrawFbPtr();
                 lhal_if_v2_image_view_t dst_view{
-                    draw_ptr, self->_cfg.native_format, self->_fb_stride, rect->w, rect->h, rect->x, rect->y};
+                    draw_ptr,   self->_cfg.native_format, self->_fb_stride, phys_rect.w, phys_rect.h, phys_rect.x,
+                    phys_rect.y};
                 const lhal_if_v2_status_t bst =
                     self->_cfg.blitter.fillRect(lhal_if::v2::ImageView{dst_view}, raw_color, 0u);
                 if (bst == LHAL_IF_V2_OK) {
@@ -1025,7 +1155,7 @@ private:
                     return bst;
                 }
             }
-            const lhal_if_v2_status_t fst = self->_fb.handle().fillRect(*rect, raw_color, 0u);
+            const lhal_if_v2_status_t fst = self->_fb.handle().fillRect(phys_rect, raw_color, 0u);
             if (fst == LHAL_IF_V2_OK) {
                 self->_draw_dirty     = true;
                 self->_draw_cpu_dirty = true;
@@ -1173,7 +1303,8 @@ private:
                 return LHAL_IF_V2_BUSY;
             }
             if (self->_cfg.present_cb != nullptr) {
-                const lhal_if_v2_image_rect_t* hint = rect;
+                lhal_if_v2_image_rect_t mapped_rect{};
+                const lhal_if_v2_image_rect_t* hint = self->mapPresentHint(rect, mapped_rect);
                 lhal_if_v2_image_rect_t fb_dirty{};
                 if (hint == nullptr && !self->_draw_blitter_dirty && self->_fb.hasDirtyRect()) {
                     fb_dirty = self->_fb.dirtyRect();
@@ -1215,7 +1346,8 @@ private:
             return self->waitForNextDrawFbFree(timeout_us);
         }
         if (self->_cfg.present_cb != nullptr) {
-            const lhal_if_v2_image_rect_t* hint = rect;
+            lhal_if_v2_image_rect_t mapped_rect{};
+            const lhal_if_v2_image_rect_t* hint = self->mapPresentHint(rect, mapped_rect);
             lhal_if_v2_image_rect_t fb_dirty{};
             if (hint == nullptr && self->_has_direct_fb && !self->_draw_blitter_dirty && self->_fb.hasDirtyRect()) {
                 fb_dirty = self->_fb.dirtyRect();
@@ -1259,7 +1391,8 @@ private:
         if (ext_id == LHAL_IF_V2_DISPLAY_EXT_DIRECT_FB && self->_has_direct_fb) {
             return &kExtDirectFb;
         }
-        if (ext_id == LHAL_IF_V2_DISPLAY_EXT_SOURCE && self->_cfg.write_from_cb != nullptr) {
+        if (ext_id == LHAL_IF_V2_DISPLAY_EXT_SOURCE && self->_cfg.write_from_cb != nullptr &&
+            self->_panel_blitter_flags == 0u) {
             return &kExtSource;
         }
         if (ext_id == lhal::v2::display::detail::kPrivateDisplayAsyncQueueExtId && self->_has_fb_backing &&
@@ -1323,6 +1456,9 @@ private:
         if (self->_async_pending || self->_blitter_async_pending || (self->_has_direct_fb && self->_fb.isLocked())) {
             return LHAL_IF_V2_BUSY;
         }
+        if (self->_panel_blitter_flags != 0u) {
+            return (transform_flags == 0u) ? LHAL_IF_V2_OK : LHAL_IF_V2_UNSUPPORTED;
+        }
         if (!self->_cfg.allow_transform && transform_flags != 0u) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
@@ -1369,6 +1505,9 @@ private:
         auto* self = static_cast<EspLcdDisplay*>(ctx);
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
+        }
+        if (self->_panel_blitter_flags != 0u) {
+            return LHAL_IF_V2_UNSUPPORTED;
         }
         if (rect == nullptr || reader == nullptr || reader->read == nullptr || flags != 0u) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
@@ -1562,14 +1701,15 @@ private:
 
     EspLcdDisplayConfig _cfg{nullptr, 0u, 0u, nullptr};
     lhal::v2::display::FramebufferDisplay _fb{};
-    uint64_t _token            = 0u;
-    uint32_t _transform        = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
-    int32_t _fb_stride         = 0;
-    uint8_t _num_fbs           = 0u;
-    uint8_t _presented_fb      = 0u;
-    uint8_t _draw_fb           = 0u;
-    uint8_t _pending_vsync_rem = 0u;
-    uint8_t _vsync_guard_edges = 2u;
+    uint64_t _token               = 0u;
+    uint32_t _transform           = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+    uint32_t _panel_blitter_flags = 0u;
+    int32_t _fb_stride            = 0;
+    uint8_t _num_fbs              = 0u;
+    uint8_t _presented_fb         = 0u;
+    uint8_t _draw_fb              = 0u;
+    uint8_t _pending_vsync_rem    = 0u;
+    uint8_t _vsync_guard_edges    = 2u;
     uint32_t _fb_released_seq[EspLcdDisplayConfig::kMaxFrameBuffers]{};
     bool _fb_has_released[EspLcdDisplayConfig::kMaxFrameBuffers]{};
     bool _async_pending           = false;
@@ -1579,6 +1719,7 @@ private:
     bool _draw_cpu_dirty          = false;
     bool _draw_blitter_dirty      = false;
     bool _blitter_dma_vis         = false;
+    bool _blitter_transform       = false;
     bool _blitter_async           = false;
     bool _blitter_async_pending   = false;
     bool _pending_vsync_wait      = false;
