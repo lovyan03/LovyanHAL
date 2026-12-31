@@ -153,18 +153,20 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_posix(const bus::Loca
 
 template <>
 struct NativeProvider<native::Borrowed<NativeFd>> {
-    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<NativeFd>);
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<NativeFd>,
+                                                 bool* created = nullptr);
 };
 
 template <>
 struct NativeProvider<native::Managed<NativePath>> {
-    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Managed<NativePath>);
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Managed<NativePath>,
+                                                 bool* created = nullptr);
 };
 
 template <>
 struct NativeProvider<native::Managed<NativePath, NativeOptions>> {
     static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&,
-                                                 native::Managed<NativePath, NativeOptions>);
+                                                 native::Managed<NativePath, NativeOptions>, bool* created = nullptr);
 };
 
 }  // namespace lhal::v2::uart

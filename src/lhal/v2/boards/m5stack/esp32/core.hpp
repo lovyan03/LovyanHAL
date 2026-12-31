@@ -3,6 +3,7 @@
 
 #include "../i2c_util.hpp"
 
+#include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
 #include <lhal/v2/drivers/display/ili9342e.hpp>
 #include <lhal/v2/hal/runtime/runtime.hpp>
@@ -33,8 +34,22 @@ public:
         return ips_panel_;
     }
 
+    /// Probing sequence: excludes AXP PMIC boards first, checks external pull-ups on
+    /// {SD_CS, SCLK, MOSI} when SPI is not already open, ensures LCD_RST (GPIO 33)
+    /// is released High (required on early TN panels without an external pull-up)
+    /// without issuing a reset pulse or 130 ms wait, and reads MIPI DCS RDDID
+    /// (0x04 == 0xE3) after a 1 ms settle. If the initial read succeeds with an
+    /// unexpected length or ID (not on SPI I/O error), it runs shared SD SPI
+    /// preparation, waits 10 ms for panel reset release settle, and retries RDDID
+    /// once. Fast-path Match does not run SD preparation (begin() handles
+    /// best-effort SD SPI preparation and full panel init). On NoMatch /
+    /// Indeterminate, probe-configured pins ({LCD_CS, SD_CS, SCLK, MOSI, LCD_RST})
+    /// are restored to Input; on Match they stay configured for begin().
     static ProbeResult probe(Hal& hal) noexcept
     {
+        if (!detail::requireLocalHal(hal).has_value()) {
+            return ProbeResult::Indeterminate;
+        }
         // Exclude Core2 / M5Tough / Station without touching shared SPI/LCD pins.
         const auto axp = probeAxpPmic(hal);
         if (axp == ProbeResult::Match) {
@@ -46,13 +61,13 @@ public:
 
         // Check whether an SPI bus on these pins is already open before probing pulls:
         // switching active CLK/MOSI pins to GPIO input would break the caller's bus.
-        bool spi_owned = false;
-        auto spi_res   = bus::detail::PoolBusAcquisition::acquire(
-            hal.SPI, spi::BusConfig{}.setPinClk(kPinSclk).setPinMosi(kPinMosi).setPinMiso(kPinMiso), spi_owned);
+        auto spi_res =
+            hal.SPI.acquireTracked(spi::BusConfig{}.setPinClk(kPinSclk).setPinMosi(kPinMosi).setPinMiso(kPinMiso));
         if (!spi_res.has_value()) {
             return ProbeResult::Indeterminate;
         }
-        auto spi_bus = spi_res.value();
+        auto spi_bus   = spi_res.value().handle;
+        bool spi_owned = spi_res.value().created;
 
         types::gpio_number_t touched[5]{};
         size_t touched_n = 0u;
@@ -119,16 +134,19 @@ public:
                 }
             }
 
-            spi_res = bus::detail::PoolBusAcquisition::acquire(
-                hal.SPI, spi::BusConfig{}.setPinClk(kPinSclk).setPinMosi(kPinMosi).setPinMiso(kPinMiso), spi_owned);
+            spi_res =
+                hal.SPI.acquireTracked(spi::BusConfig{}.setPinClk(kPinSclk).setPinMosi(kPinMosi).setPinMiso(kPinMiso));
             if (!spi_res.has_value()) {
                 restoreProbePins();
                 return ProbeResult::Indeterminate;
             }
-            spi_bus = spi_res.value();
+            spi_bus   = spi_res.value().handle;
+            spi_owned = spi_res.value().created;
         }
 
-        // Pulse LCD reset (GPIO 33) while leaving backlight (GPIO 32) untouched.
+        // Ensure LCD reset (GPIO 33) is High while leaving backlight (GPIO 32) untouched.
+        // Early TN panels lack an external pull-up on GPIO 33 and boot held in reset;
+        // driving High releases reset immediately without pulsing or waiting 130 ms.
         auto rst = hal.Gpio.tryGetPin(kPinRst);
         if (!rst.has_value()) {
             if (spi_owned) (void)hal.SPI.close(spi_bus);
@@ -144,27 +162,38 @@ public:
         }
         (void)rst->write(true);
         runtime::delayMs(1u);
-        (void)rst->write(false);
-        runtime::delayMs(2u);
-        (void)rst->write(true);
-        runtime::delayMs(130u);
-
-        markTouched(kPinSdCs);
-        markTouched(kPinCs);
-        prepareSharedSdSpi(hal, spi_bus, kPinSdCs, kPinCs);
 
         // MIPI DCS RDDID (0x04) on ILI9342 uses 1 dummy bit (unlike DDh/CBh).
+        markTouched(kPinCs);
         const auto id_cfg = spi::MasterAccessConfig{}
                                 .setupWithPinDc(kPinDc)
                                 .setPinCs(kPinCs)
                                 .setDataPath(spi::DataPath::HalfDuplexSharedMosi)
                                 .setFreq(drivers::display::kIli9342eProbeFreqHz)
                                 .setReadDummyCycles(1u);
-        uint8_t id04[1]{};
-        result_t<size_t> id_res = make_unexpected(error::error_t::IO_ERROR);
-        {
+        auto readRddid = [&](uint8_t& id_out) noexcept -> result_t<size_t> {
+            uint8_t buf[1]{};
             spi::MasterAccessor dev{spi_bus, id_cfg};
-            id_res = dev.readCommandData(0x04u, data::DataSpan{id04, 1u});
+            auto res = dev.readCommandData(0x04u, data::DataSpan{buf, 1u});
+            if (res.has_value() && res.value() == 1u) {
+                id_out = buf[0];
+            }
+            return res;
+        };
+
+        uint8_t id04            = 0u;
+        result_t<size_t> id_res = readRddid(id04);
+        bool matched            = (id_res.has_value() && id_res.value() == 1u && id04 == 0xE3u);
+        if (id_res.has_value() && !matched) {
+            // Fall back only when the immediate SPI read succeeded but did not
+            // yield 0xE3 (uninitialized SD card disturbing the bus, or an early
+            // TN panel still within its post-reset settle window).
+            markTouched(kPinSdCs);
+            prepareSharedSdSpi(hal, spi_bus, kPinSdCs, kPinCs);
+            runtime::delayMs(10u);
+            id04    = 0u;
+            id_res  = readRddid(id04);
+            matched = (id_res.has_value() && id_res.value() == 1u && id04 == 0xE3u);
         }
         if (spi_owned && !hal.SPI.close(spi_bus).has_value()) {
             restoreProbePins();
@@ -174,22 +203,36 @@ public:
             restoreProbePins();
             return ProbeResult::Indeterminate;
         }
-        const bool matched = (id_res.value() == 1u && id04[0] == 0xE3u);
         if (!matched) {
             restoreProbePins();
         }
         return matched ? ProbeResult::Match : ProbeResult::NoMatch;
     }
 
-    result_t<void> begin(Hal& hal = getDefaultHal())
+    result_t<void> begin()
     {
-        end();
-        hal_              = &hal;
-        const auto status = hal.begin();
+        auto& hal         = getDefaultHal();
+        const auto status = detail::ensureDefaultLocalHalResult(hal);
         if (!status.has_value()) {
-            std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
             return status;
         }
+        return begin(hal);
+    }
+
+    result_t<void> begin(Hal& hal)
+    {
+        const auto status = detail::requireLocalHal(hal);
+        if (!status.has_value()) {
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
+            return status;
+        }
+        end();
+        hal_                = &hal;
         const auto prepared = preparePowerAndIdentify(hal);
         if (!prepared.has_value()) {
             char saved_error[sizeof(last_error_)]{};
@@ -211,11 +254,7 @@ public:
         backlight_dev_.end();
         display_ = {};
         display_device_.end();
-        if (hal_ && spi_owned_) {
-            (void)hal_->SPI.close(spi_bus_);
-        }
-        spi_owned_          = false;
-        spi_bus_            = {};
+        (void)spi_bus_.close();
         hal_                = nullptr;
         board_id_           = kBoardIdUnknown;
         pmic_kind_          = PmicKind::Unknown;
@@ -246,10 +285,9 @@ private:
 #endif
 
     Hal* hal_                = nullptr;
-    bool spi_owned_          = false;
     bool panel_probe_failed_ = false;
     bool ips_panel_          = false;
-    spi::BusHandle spi_bus_{};
+    bus::OwnedBus<spi::BusHandle> spi_bus_{};
     BacklightProvider backlight_dev_{};
     display::PortableSpiDisplay display_device_{};
 
@@ -305,15 +343,14 @@ private:
         (void)rst->write(true);
         runtime::delayMs(130u);
 
-        auto spi = bus::detail::PoolBusAcquisition::acquire(
-            hal.SPI, spi::BusConfig{}.setPinClk(kPinSclk).setPinMosi(kPinMosi).setPinMiso(kPinMiso), spi_owned_);
+        auto spi =
+            spi_bus_.acquire(hal.SPI, spi::BusConfig{}.setPinClk(kPinSclk).setPinMosi(kPinMosi).setPinMiso(kPinMiso));
         if (!spi.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "SPI.acquire err=%d", static_cast<int>(spi.error()));
             panel_probe_failed_ = true;
         } else {
-            spi_bus_ = spi.value();
-            prepareSharedSdSpi(hal, spi_bus_, kPinSdCs, kPinCs);
-            auto is_e = drivers::display::probeIli9342e(spi_bus_, kPinCs, kPinDc);
+            prepareSharedSdSpi(hal, spi_bus_.handle(), kPinSdCs, kPinCs);
+            auto is_e = drivers::display::probeIli9342e(spi_bus_.handle(), kPinCs, kPinDc);
             if (!is_e.has_value()) {
                 std::snprintf(last_error_, sizeof(last_error_), "ILI9342 probe err=%d", static_cast<int>(is_e.error()));
                 panel_probe_failed_ = true;
@@ -351,7 +388,7 @@ private:
         cfg.window_cache         = display::WindowCache::PerAxis;
         cfg.brightness           = brightness_;
 
-        auto rc = display_device_.attach(spi_bus_, cfg);
+        auto rc = display_device_.attach(spi_bus_.handle(), cfg);
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "PortableSpiDisplay.attach err=%d", static_cast<int>(rc));
             return false;

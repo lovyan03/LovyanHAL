@@ -2,6 +2,8 @@
 #pragma once
 
 #include "../board.hpp"
+#include "../board_support.hpp"
+#include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/hal_core.hpp>
 #include <lhal/v2/hal/spi/spi.hpp>
 
@@ -26,15 +28,15 @@ template <size_t N>
 ProbeResult probeIds(Hal& hal, types::gpio_number_t sda, types::gpio_number_t scl, uint32_t freq,
                      const ChipId (&ids)[N]) noexcept
 {
-    if (!hal.begin().has_value()) return ProbeResult::Indeterminate;
+    if (!detail::requireLocalHal(hal).has_value()) return ProbeResult::Indeterminate;
     // Identical configurations may share a registry entry owned by another caller.
-    bool created = false;
-    auto bus     = lhal::v2::bus::detail::PoolBusAcquisition::acquireOpen(
-        hal.I2C, i2c::BusConfig{}.setPinSda(sda).setPinScl(scl), created);
-    if (!bus.has_value()) return ProbeResult::Indeterminate;
-    auto result = ProbeResult::Match;
+    auto acquired = hal.I2C.acquireOpen(i2c::BusConfig{}.setPinSda(sda).setPinScl(scl));
+    if (!acquired.has_value()) return ProbeResult::Indeterminate;
+    const auto bus     = acquired.value().handle;
+    const bool created = acquired.value().created;
+    auto result        = ProbeResult::Match;
     for (auto id : ids) {
-        i2c::MasterAccessor dev{bus.value(), i2c::MasterAccessConfig{}.setAddress(id.address).setFreq(freq)};
+        i2c::MasterAccessor dev{bus, i2c::MasterAccessConfig{}.setAddress(id.address).setFreq(freq)};
         // Some controllers distinguish an absent slave from a bus fault
         // only on an independent address probe.
         auto ack = dev.probe();
@@ -52,7 +54,7 @@ ProbeResult probeIds(Hal& hal, types::gpio_number_t sda, types::gpio_number_t sc
             break;
         }
     }
-    if (created && !hal.I2C.close(bus.value()).has_value()) return ProbeResult::Indeterminate;
+    if (created && !hal.I2C.close(bus).has_value()) return ProbeResult::Indeterminate;
     return result;
 }
 
@@ -86,17 +88,17 @@ inline ProbeOutcome classifyProbeResult(const result_t<void>& res) noexcept
 
 inline ProbeResult probeAxpPmic(Hal& hal) noexcept
 {
-    if (!hal.begin().has_value()) {
+    if (!detail::requireLocalHal(hal).has_value()) {
         return ProbeResult::Indeterminate;
     }
-    bool created = false;
-    auto bus =
-        bus::detail::PoolBusAcquisition::acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(21).setPinScl(22), created);
-    if (!bus.has_value()) {
+    auto acquired = hal.I2C.acquireOpen(i2c::BusConfig{}.setPinSda(21).setPinScl(22));
+    if (!acquired.has_value()) {
         return ProbeResult::Indeterminate;
     }
+    const auto bus     = acquired.value().handle;
+    const bool created = acquired.value().created;
     ProbeResult result = ProbeResult::NoMatch;
-    i2c::MasterAccessor axp{bus.value(), i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
+    i2c::MasterAccessor axp{bus, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
     auto ack = axp.probe();
     if (!ack.has_value()) {
         result = ack.error() == error::error_t::I2C_NO_ACK ? ProbeResult::NoMatch : ProbeResult::Indeterminate;
@@ -110,7 +112,7 @@ inline ProbeResult probeAxpPmic(Hal& hal) noexcept
             result = ProbeResult::Match;
         }
     }
-    if (created && !hal.I2C.close(bus.value()).has_value()) {
+    if (created && !hal.I2C.close(bus).has_value()) {
         return ProbeResult::Indeterminate;
     }
     return result;

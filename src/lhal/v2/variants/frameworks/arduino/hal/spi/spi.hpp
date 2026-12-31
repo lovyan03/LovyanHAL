@@ -110,7 +110,8 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_arduino(const bus::Lo
 
 template <>
 struct NativeProvider<native::Borrowed<::SPIClass>> {
-    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::SPIClass>);
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::SPIClass>,
+                                                 bool* created = nullptr);
 };
 
 }  // namespace lhal::v2::spi

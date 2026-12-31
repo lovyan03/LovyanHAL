@@ -579,7 +579,7 @@ public:
             _has_direct_fb = false;
         }
 
-        _token = lhal::v2::display::detail::nextToken();
+        _token = lhal::v2::display::nextToken();
         return LHAL_IF_V2_OK;
     }
 
@@ -805,7 +805,7 @@ private:
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         const uint32_t min_src_stride = lhal_if_v2_pixel_row_bytes(src->format, static_cast<uint16_t>(req_end));
-        if (lhal::v2::display::detail::absStride(src->stride_bytes) < min_src_stride) {
+        if (lhal::v2::display::absStride(src->stride_bytes) < min_src_stride) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         {
@@ -1193,7 +1193,7 @@ private:
         const size_t max_px = stage_bytes / bpx;
         const size_t total_px = static_cast<size_t>(rect->w) * rect->h;
         const size_t fill_px  = (total_px < max_px) ? total_px : max_px;
-        lhal::v2::display::detail::fillPixels(stage, c, bpx, fill_px);
+        lhal::v2::display::fillPixels(stage, c, bpx, fill_px);
 
         lhal_if_v2_status_t rv = LHAL_IF_V2_OK;
         if (self->_cfg.fill_from_cb != nullptr && rect->h <= SIZE_MAX / packed_row) {

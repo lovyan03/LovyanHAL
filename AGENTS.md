@@ -19,8 +19,11 @@ Do not look for these in this repository; handle them in your application or ano
 - **No application frame loop, networking stack, or filesystem.**
   Wi-Fi, HTTP, SNTP, NVS, and FAT/LittleFS come from the target SDK.
 - **No automatic global initialization.**
-  Call `lhal::v2::Lovyan_Hal.begin()` (or `AutoBoard::begin(Lovyan_Hal)`) before acquiring
-  buses or pins; acquisitions before `begin()` fail.
+  Call `lhal::v2::Lovyan_Hal.begin()` before acquiring buses or pins; acquisitions before
+  `begin()` fail. For boards, parameterless `board.begin()` starts the default local `Hal`
+  if not yet connected, while `board.begin(hal)` and candidate boards' static `probe(hal)`
+  borrow an already-connected local `Hal` and reject unbound, ending, or external bindings
+  before I/O.
 - **No standalone non-IDF host CMake build.**
   Supported build systems and C++17 requirements are in [README.md](README.md#supported-build-systems--packaging-notes).
 
@@ -73,11 +76,16 @@ Look at `examples/v2/` before writing boilerplate from scratch:
   bring-up (see `examples/v2/HowToUse/I2SAudio/`), and scope `ScopedAccess` / accessors tightly
   so other peripherals on a shared bus are not starved.
 - **Check `AutoBoard::begin()` vs individual board `begin()`**: `AutoBoard::begin()` returns
-  `AutoDetectStatus` (`Ok`, `NotFound`, `Ambiguous`, `Indeterminate`, or `InitFailed`; `NotRun`
-  before `begin()` / after `end()`), while concrete boards (e.g. `Core2::begin()`) return
-  `lhal::v2::result_t<void>` matching other LovyanHAL APIs. Inspect `lastError()` on failure, and
-  even on success check `panelState()`, `touchState()`, and handle `valid()` because display and
-  touch initialize independently (see `src/lhal/v2/boards/auto_detect.hpp`).
+  `AutoDetectStatus` (`Ok`, `NotFound`, `Ambiguous`, `Indeterminate`, `InitFailed`,
+  `NotConnected`, or `UnsupportedBinding`; `NotRun` before `begin()` / after `end()`), while
+  concrete boards (e.g. `Core2::begin()`) return `lhal::v2::result_t<void>` matching other
+  LovyanHAL APIs. Parameterless `begin()` ensures the default local `Hal` is connected;
+  `begin(hal)` borrows an already-connected local `Hal` without calling `hal.begin()`.
+  `AutoBoard` pins the detected type to the first local `Hal` instance (`UnsupportedBinding`
+  covers both external bindings and switching to a different `Hal`; inspect `lastError()`
+  for details). `end()` never calls `hal.end()`. Inspect `lastError()` on failure, and even
+  on success check `panelState()`, `touchState()`, and handle `valid()` because display and touch
+  initialize independently (see `src/lhal/v2/boards/auto_detect.hpp`).
 - **Share a board's internal I2C bus with ESP-IDF drivers** (camera SCCB, codecs): create it with
   `i2c_new_master_bus()` and `trans_queue_depth = 0`, keep the handle in an `i2c::NativeMasterBus`
   variable, and lend it before `begin()` with `I2C.acquire(cfg, native::borrowed(variable))`, where

@@ -12,6 +12,7 @@
 #endif
 
 #include <lhal/v2/boards/board.hpp>
+#include <lhal/v2/boards/board_support.hpp>
 #include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
 #include <lhal/v2/drivers/display/st7789.hpp>
@@ -123,22 +124,41 @@ public:
         return touch_;
     }
 
-    result_t<void> begin(Hal& hal = getDefaultHal())
+    result_t<void> begin()
+    {
+        return begin(Config{});
+    }
+
+    result_t<void> begin(const Config& cfg)
+    {
+        auto& hal         = getDefaultHal();
+        const auto status = detail::ensureDefaultLocalHalResult(hal);
+        if (!status.has_value()) {
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
+            return status;
+        }
+        return begin(hal, cfg);
+    }
+
+    result_t<void> begin(Hal& hal)
     {
         return begin(hal, Config{});
     }
 
     result_t<void> begin(Hal& hal, const Config& cfg)
     {
-        end();
-        hal_              = &hal;
-        cfg_              = cfg;
-        const auto status = hal.begin();
+        const auto status = detail::requireLocalHal(hal);
         if (!status.has_value()) {
-            std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
-            hal_ = nullptr;
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
             return status;
         }
+        end();
+        hal_             = &hal;
+        cfg_             = cfg;
         const auto bl_st = backlight_dev_.begin(hal.Gpio, kPinBl, true, 0u);
         if (bl_st != LHAL_IF_V2_OK) {
             end();
@@ -168,14 +188,9 @@ public:
         display_      = {};
         display_device_.end();
         // A bus that another user still holds stays open and keeps its MISO.
-        const bool lcd_closed = hal_ != nullptr && lcd_spi_owned_ && hal_->SPI.close(lcd_spi_bus_).has_value();
-        lcd_spi_owned_        = false;
-        lcd_spi_bus_          = {};
-        if (hal_ != nullptr && touch_spi_owned_) {
-            (void)hal_->SPI.close(touch_spi_bus_);
-        }
-        touch_spi_owned_ = false;
-        touch_spi_bus_   = {};
+        const auto lcd_close  = lcd_spi_bus_.close();
+        const bool lcd_closed = lcd_close.has_value() && lcd_close.value();
+        (void)touch_spi_bus_.close();
         if (hal_ != nullptr) {
             // Restore only pins configured by this instance; leave backlight driven low.
             if (lcd_pins_used_) {
@@ -247,13 +262,11 @@ private:
     Hal* hal_ = nullptr;
     Config cfg_{};
     Panel detected_panel_ = Panel::Auto;
-    bool lcd_spi_owned_   = false;
-    bool touch_spi_owned_ = false;
     bool lcd_pins_used_   = false;
     bool touch_pins_used_ = false;
     bool touch_irq_ok_    = false;
-    spi::BusHandle lcd_spi_bus_{};
-    spi::BusHandle touch_spi_bus_{};
+    bus::OwnedBus<spi::BusHandle> lcd_spi_bus_{};
+    bus::OwnedBus<spi::BusHandle> touch_spi_bus_{};
     gpio::Pin touch_irq_{};
     display::GpioBacklight backlight_dev_{};
     display::PortableSpiDisplay display_device_{};
@@ -261,17 +274,15 @@ private:
 
     bool initDisplay(Hal& hal)
     {
-        auto spi = bus::detail::PoolBusAcquisition::acquire(
-            hal.SPI, spi::BusConfig{}.setPinClk(kPinLcdSclk).setPinMosi(kPinLcdMosi).setPinMiso(kPinLcdMiso),
-            lcd_spi_owned_);
+        auto spi = lcd_spi_bus_.acquire(
+            hal.SPI, spi::BusConfig{}.setPinClk(kPinLcdSclk).setPinMosi(kPinLcdMosi).setPinMiso(kPinLcdMiso));
         if (!spi.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "LCD SPI.acquire err=%d", static_cast<int>(spi.error()));
             return false;
         }
-        lcd_spi_bus_   = spi.value();
         lcd_pins_used_ = true;
 
-        detected_panel_      = (cfg_.panel == Panel::Auto) ? probePanel(lcd_spi_bus_) : cfg_.panel;
+        detected_panel_      = (cfg_.panel == Panel::Auto) ? probePanel(lcd_spi_bus_.handle()) : cfg_.panel;
         const auto panel_def = panelDefaults(detected_panel_);
 
         auto pcfg                 = display::SpiPanelConfig::withDcPin(kPinLcdDc, kScreenW, kScreenH);
@@ -285,13 +296,11 @@ private:
         pcfg.window_cache         = display::WindowCache::PerAxis;
         pcfg.brightness           = brightness_;
 
-        auto rc = display_device_.attach(lcd_spi_bus_, pcfg);
+        auto rc = display_device_.attach(lcd_spi_bus_.handle(), pcfg);
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "SpiDisplay.attach err=%d", static_cast<int>(rc));
-            const bool closed = lcd_spi_owned_ && hal.SPI.close(lcd_spi_bus_).has_value();
-            lcd_spi_owned_    = false;
-            lcd_spi_bus_      = {};
-            releaseLcdPins(hal, closed);
+            const auto close_res = lcd_spi_bus_.close();
+            releaseLcdPins(hal, close_res.has_value() && close_res.value());
             lcd_pins_used_  = false;
             detected_panel_ = Panel::Auto;
             return false;
@@ -330,10 +339,8 @@ private:
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "CYD panel init err=%d", static_cast<int>(rc));
             display_device_.end();
-            const bool closed = lcd_spi_owned_ && hal.SPI.close(lcd_spi_bus_).has_value();
-            lcd_spi_owned_    = false;
-            lcd_spi_bus_      = {};
-            releaseLcdPins(hal, closed);
+            const auto close_res = lcd_spi_bus_.close();
+            releaseLcdPins(hal, close_res.has_value() && close_res.value());
             lcd_pins_used_  = false;
             detected_panel_ = Panel::Auto;
             return false;
@@ -345,14 +352,12 @@ private:
 
     bool initTouch(Hal& hal)
     {
-        auto spi = bus::detail::PoolBusAcquisition::acquire(
-            hal.SPI, spi::BusConfig{}.setPinClk(kPinTouchSclk).setPinMosi(kPinTouchMosi).setPinMiso(kPinTouchMiso),
-            touch_spi_owned_);
+        auto spi = touch_spi_bus_.acquire(
+            hal.SPI, spi::BusConfig{}.setPinClk(kPinTouchSclk).setPinMosi(kPinTouchMosi).setPinMiso(kPinTouchMiso));
         if (!spi.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "Touch SPI.acquire err=%d", static_cast<int>(spi.error()));
             return false;
         }
-        touch_spi_bus_   = spi.value();
         touch_pins_used_ = true;
 
         auto irq = hal.Gpio.tryGetPin(kPinTouchIrq);
@@ -373,14 +378,10 @@ private:
         tcfg.swap_xy         = cfg_.swap_xy;
         tcfg.read_irq_active = touch_irq_ok_ ? &readTouchIrqActive : nullptr;
         tcfg.gpio_ctx        = this;
-        const auto rc        = touch_.begin(touch_spi_bus_, tcfg);
+        const auto rc        = touch_.begin(touch_spi_bus_.handle(), tcfg);
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "Xpt2046Touch.begin err=%d", static_cast<int>(rc));
-            if (touch_spi_owned_) {
-                (void)hal.SPI.close(touch_spi_bus_);
-                touch_spi_owned_ = false;
-                touch_spi_bus_   = {};
-            }
+            (void)touch_spi_bus_.close();
             releaseTouchPins(hal);
             touch_pins_used_ = false;
             touch_irq_ok_    = false;

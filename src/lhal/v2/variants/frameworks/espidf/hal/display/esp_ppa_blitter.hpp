@@ -101,7 +101,7 @@ inline lhal_if_v2_status_t espPpaFallbackCacheSync(void* /*user_ctx*/, const lha
         static_cast<int64_t>(dst->stride_bytes);
     const int64_t lo_off  = (first_row_off <= last_row_off) ? first_row_off : last_row_off;
     const int64_t hi_off  = (first_row_off <= last_row_off) ? last_row_off : first_row_off;
-    const size_t row_span = static_cast<size_t>(lhal::v2::display::detail::absStride(dst->stride_bytes));
+    const size_t row_span = static_cast<size_t>(lhal::v2::display::absStride(dst->stride_bytes));
     uint8_t* start        = static_cast<uint8_t*>(dst->data) + static_cast<ptrdiff_t>(lo_off);
     const size_t len      = static_cast<size_t>(hi_off - lo_off) + row_span;
     const esp_err_t err   = esp_cache_msync(start, len, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
@@ -174,7 +174,7 @@ public:
             }
         }
 
-        _token = lhal::v2::display::detail::nextToken();
+        _token = lhal::v2::display::nextToken();
         return LHAL_IF_V2_OK;
     }
 

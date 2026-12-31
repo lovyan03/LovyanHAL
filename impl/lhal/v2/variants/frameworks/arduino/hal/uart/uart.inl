@@ -176,7 +176,8 @@ result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::St
 }
 
 result_t<bus::BusHandleToken> Bus_arduino::acquireBorrowed(bus::IHalBackend& backend, const IBusConfig& cfg,
-                                                           ::Stream& stream, bool hardware_serial, uint16_t provider)
+                                                           ::Stream& stream, bool hardware_serial, uint16_t provider,
+                                                           bool* created)
 {
     const auto* domain = backend.localResourceDomain();
     if (domain == nullptr) {
@@ -214,7 +215,8 @@ result_t<bus::BusHandleToken> Bus_arduino::acquireBorrowed(bus::IHalBackend& bac
             return bus::makeNativeFacade<Bus, Bus_arduino, IBus, IBusConfig>(
                 backend.localResources(), cfg,
                 [&](Bus_arduino& concrete) { return concrete.adoptBorrowedNative(stream, hardware_serial, cfg); });
-        });
+        },
+        created);
     if (!acquired.has_value()) {
         return lhal::v2::make_unexpected(acquired.error());
     }
@@ -222,17 +224,19 @@ result_t<bus::BusHandleToken> Bus_arduino::acquireBorrowed(bus::IHalBackend& bac
 }
 
 result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<::HardwareSerial>>::acquire(
-    bus::IHalBackend& backend, const IBusConfig& cfg, native::Borrowed<::HardwareSerial> policy)
+    bus::IHalBackend& backend, const IBusConfig& cfg, native::Borrowed<::HardwareSerial> policy, bool* created)
 {
     return Bus_arduino::acquireBorrowed(backend, cfg, policy.resource(), true,
-                                        impl_arduino::kNativeHardwareSerialProvider);
+                                        impl_arduino::kNativeHardwareSerialProvider, created);
 }
 
 result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<::Stream>>::acquire(bus::IHalBackend& backend,
                                                                                   const IBusConfig& cfg,
-                                                                                  native::Borrowed<::Stream> policy)
+                                                                                  native::Borrowed<::Stream> policy,
+                                                                                  bool* created)
 {
-    return Bus_arduino::acquireBorrowed(backend, cfg, policy.resource(), false, impl_arduino::kNativeStreamProvider);
+    return Bus_arduino::acquireBorrowed(backend, cfg, policy.resource(), false, impl_arduino::kNativeStreamProvider,
+                                        created);
 }
 
 result_t<void> Bus_arduino::beginOperationBackend(bus::OperationContext<uart::AccessConfig>&)

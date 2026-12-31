@@ -42,6 +42,15 @@ result_t<bus::ResourceKey> RemoteBackend::sessionResourceKey(types::bus_kind_t k
 result_t<bus::BusHandleToken> RemoteBackend::acquireBusPortable(types::bus_kind_t kind, const bus::ResourceKey& id,
                                                                 const bus::IBusConfig& cfg)
 {
+    bool created = false;
+    return acquireBusPortableTracked(kind, id, cfg, created);
+}
+
+result_t<bus::BusHandleToken> RemoteBackend::acquireBusPortableTracked(types::bus_kind_t kind,
+                                                                       const bus::ResourceKey& id,
+                                                                       const bus::IBusConfig& cfg, bool& created)
+{
+    created = false;
     if (!id.isValid() || id.kind != kind || cfg.getBusKind() != kind) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
@@ -50,25 +59,40 @@ result_t<bus::BusHandleToken> RemoteBackend::acquireBusPortable(types::bus_kind_
     if (!pin_r.has_value()) {
         return lhal::v2::make_unexpected(pin_r.error());
     }
-    auto negotiated = ensureNegotiated();
-    if (!negotiated.has_value()) return lhal::v2::make_unexpected(negotiated.error());
+    if (_domain_id == 0) {
+        return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+    }
+    if (!_session) {
+        return lhal::v2::make_unexpected(error::error_t::CLOSED);
+    }
     auto session_key = sessionResourceKey(kind, id);
     if (!session_key.has_value()) {
         return lhal::v2::make_unexpected(session_key.error());
     }
-    if (_domain_id == 0) {
-        return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-    }
+    auto negotiated = ensureNegotiated();
+    if (!negotiated.has_value()) return lhal::v2::make_unexpected(negotiated.error());
     data::ConstDataSpan pin_config{pin_buf, pin_r.value()};
+    bus::NativeClaim none;
     return bus::GlobalBusRegistry::instance().acquireOrFind(
-        _domain_id, kind, bus::BusRole::Master, session_key.value(), bus::BindingDescriptor{},
+        _domain_id, kind, bus::BusRole::Master, session_key.value(), bus::BindingDescriptor{}, none,
         [&](bus::IBus& existing) -> result_t<void> {
             if (!sameBaseConfig(kind, existing.getConfig(), cfg)) {
                 return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
             }
             return {};
         },
-        [&]() -> result_t<std::unique_ptr<bus::IBus>> { return createRemoteBus(kind, pin_config, cfg); });
+        [&]() -> result_t<std::unique_ptr<bus::IBus>> { return createRemoteBus(kind, pin_config, cfg); }, &created);
+}
+
+result_t<bus::ResourceKey> RemoteBackend::portableRegistryKey(types::bus_kind_t kind, const bus::ResourceKey& id) const
+{
+    return sessionResourceKey(kind, id);
+}
+
+bool RemoteBackend::portableConfigCompatible(types::bus_kind_t kind, const bus::IBusConfig& current,
+                                             const bus::IBusConfig& requested) const
+{
+    return sameBaseConfig(kind, current, requested);
 }
 
 result_t<bus::BusHandleToken> RemoteBackend::acquireBusLogical(types::bus_kind_t kind, const bus::ResourceKey& id,

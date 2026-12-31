@@ -399,7 +399,7 @@ inline bus::LocalKindAdapter<i2c::BusTraits>::Topology controllerTopologyForI2C(
 template <>
 struct NativeProvider<native::Borrowed<NativeMasterBus>> {
     static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&,
-                                                 native::Borrowed<NativeMasterBus>);
+                                                 native::Borrowed<NativeMasterBus>, bool* created = nullptr);
 };
 #endif
 

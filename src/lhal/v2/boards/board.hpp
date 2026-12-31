@@ -10,8 +10,25 @@ namespace lhal::v2::boards {
 enum class ProbeResult : uint8_t { NoMatch, Match, Indeterminate };
 // Ok and a succeeded board begin() indicate platform initialization only.
 // Check displayCount(), panelState() and touchState() for device availability.
-// The supplied Hal must outlive the board or remain alive until end().
-enum class AutoDetectStatus : uint8_t { NotRun, Ok, NotFound, Ambiguous, Indeterminate, InitFailed };
+// Parameterless begin() starts the default local Hal if unbound; begin(Hal&) and
+// candidate boards' probe(Hal&) borrow an already-connected local Hal and reject
+// unbound, ending, or external bindings before I/O without stopping an active board.
+// end() never closes the Hal. If a board-created bus cannot be closed during end()
+// (e.g. another caller still holds an active Access), a concrete board retries closing
+// it on a subsequent end(), begin(), or destruction; any bus still busy at destruction
+// (or on AutoBoard::end(), which destroys the concrete board) must be recovered by
+// Hal::end() or by closing a retained handle. At most one board may be active
+// on a given Hal at a time, and the Hal must outlive the board or remain alive until end().
+enum class AutoDetectStatus : uint8_t {
+    NotRun,
+    Ok,
+    NotFound,
+    Ambiguous,
+    Indeterminate,
+    InitFailed,
+    NotConnected,
+    UnsupportedBinding,
+};
 
 template <class... Boards>
 struct BoardList {};

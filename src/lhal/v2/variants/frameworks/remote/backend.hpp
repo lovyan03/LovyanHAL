@@ -84,6 +84,11 @@ public:
 
     result_t<bus::BusHandleToken> acquireBusPortable(types::bus_kind_t kind, const bus::ResourceKey& id,
                                                      const bus::IBusConfig& cfg) override;
+    result_t<bus::BusHandleToken> acquireBusPortableTracked(types::bus_kind_t kind, const bus::ResourceKey& id,
+                                                            const bus::IBusConfig& cfg, bool& created) override;
+    result_t<bus::ResourceKey> portableRegistryKey(types::bus_kind_t kind, const bus::ResourceKey& id) const override;
+    bool portableConfigCompatible(types::bus_kind_t kind, const bus::IBusConfig& current,
+                                  const bus::IBusConfig& requested) const override;
     result_t<bus::BusHandleToken> acquireBusLogical(types::bus_kind_t kind, const bus::ResourceKey& id,
                                                     const bus::AllocationRequest& req) override;
     result_t<void> commitBuses(types::bus_kind_t kind, bus::Wait wait) override;

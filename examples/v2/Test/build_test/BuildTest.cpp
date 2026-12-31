@@ -358,6 +358,7 @@ static void checkDisplayBoardsAndTouch()
         // Exercises the board definitions of the target chip (see m5stack/candidates.hpp),
         // including EspLcdDisplay and EspPpaBlitter on esp32p4.
         lhal_bt::boards::m5stack::AutoBoard board;
+        (void)board.begin();
         if (board.begin(lhal_bt::Lovyan_Hal) == lhal_bt::boards::AutoDetectStatus::Ok) {
             auto panel = board.display(0);
             auto touch = board.touchForDisplay(0);
@@ -381,6 +382,8 @@ static void checkDisplayBoardsAndTouch()
 
 #if defined(CONFIG_IDF_TARGET_ESP32) && CONFIG_IDF_TARGET_ESP32
         lhal_bt::boards::cyd::Esp32_2432S028 cyd;
+        (void)cyd.begin();
+        (void)cyd.begin(lhal_bt::boards::cyd::Esp32_2432S028::Config{});
         if (cyd.begin(lhal_bt::Lovyan_Hal).has_value()) {
             (void)cyd.name();
             (void)cyd.detectedPanel();
@@ -392,6 +395,7 @@ static void checkDisplayBoardsAndTouch()
 #endif
 #if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
         lhal_bt::boards::m5stack::Tab5 tab5;
+        (void)tab5.begin();
         if (tab5.begin(lhal_bt::Lovyan_Hal).has_value()) {
             (void)tab5.name();
             (void)tab5.detectedPanel();

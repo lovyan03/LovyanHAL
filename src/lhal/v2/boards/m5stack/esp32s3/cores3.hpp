@@ -3,6 +3,7 @@
 
 #include "../i2c_util.hpp"
 
+#include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
 #include <lhal/v2/drivers/display/ili9342e.hpp>
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
@@ -34,15 +35,30 @@ public:
         return probeIds(hal, 12, 11, 400000, {{0x58, 0x10, 0x23}, {0x34, 0x03, 0x4A}});
     }
 
-    result_t<void> begin(Hal& hal = getDefaultHal())
+    result_t<void> begin()
     {
-        end();
-        hal_              = &hal;
-        const auto status = hal.begin();
+        auto& hal         = getDefaultHal();
+        const auto status = detail::ensureDefaultLocalHalResult(hal);
         if (!status.has_value()) {
-            std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
             return status;
         }
+        return begin(hal);
+    }
+
+    result_t<void> begin(Hal& hal)
+    {
+        const auto status = detail::requireLocalHal(hal);
+        if (!status.has_value()) {
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
+            return status;
+        }
+        end();
+        hal_                = &hal;
         const auto prepared = preparePowerAndIdentify(hal);
         if (!prepared.has_value()) {
             char saved_error[sizeof(last_error_)]{};
@@ -68,12 +84,8 @@ public:
         touch_.end();
         touch_int_ok_ = false;
         display_device_.end();
-        if (hal_ && spi_owned_) (void)hal_->SPI.close(spi_bus_);
-        spi_owned_ = false;
-        spi_bus_   = {};
-        if (hal_ && i2c_owned_) (void)hal_->I2C.close(i2c_bus_);
-        i2c_owned_          = false;
-        i2c_bus_            = {};
+        (void)spi_bus_.close();
+        (void)i2c_bus_.close();
         hal_                = nullptr;
         board_id_           = kBoardIdUnknown;
         pmic_kind_          = PmicKind::Unknown;
@@ -85,8 +97,6 @@ public:
 
 private:
     Hal* hal_                 = nullptr;
-    bool spi_owned_           = false;
-    bool i2c_owned_           = false;
     bool panel_probe_failed_  = false;
     uint64_t backlight_token_ = 0u;
     uint16_t backlight_level_ = 0u;
@@ -94,11 +104,11 @@ private:
     static constexpr int kScreenW                    = 320;
     static constexpr int kScreenH                    = 240;
     static constexpr uint16_t kDefaultBacklightLevel = 51400u;  // ~200 / 255
-    i2c::BusHandle i2c_bus_{};
+    bus::OwnedBus<i2c::BusHandle> i2c_bus_{};
     drivers::touch::Ft6336uTouch touch_{};
     gpio::Pin touch_int_{};
     bool touch_int_ok_ = false;
-    spi::BusHandle spi_bus_{};
+    bus::OwnedBus<spi::BusHandle> spi_bus_{};
     display::PortableSpiDisplay display_device_{};
 
     static lhal_if_v2_status_t opSetBacklightLevel(void* ctx, uint64_t token, uint16_t level) noexcept
@@ -108,7 +118,7 @@ private:
             !self->i2c_bus_.valid()) {
             return LHAL_IF_V2_CLOSED;
         }
-        i2c::MasterAccessor axp{self->i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
+        i2c::MasterAccessor axp{self->i2c_bus_.handle(), i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
         const uint8_t b = scaleLevelToByte(level);
         result_t<void> res{};
         if (b > 0u) {
@@ -148,16 +158,14 @@ private:
     // probe ILI9342E, and bind the backlight handle.
     result_t<void> preparePowerAndIdentify(Hal& hal)
     {
-        auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(12).setPinScl(11),
-                                                                i2c_owned_);
+        auto i2c = i2c_bus_.acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(12).setPinScl(11));
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
             return make_unexpected(i2c.error());
         }
-        i2c_bus_ = i2c.value();
 
-        i2c::MasterAccessor aw{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x58).setFreq(400000)};
-        i2c::MasterAccessor axp{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
+        i2c::MasterAccessor aw{i2c_bus_.handle(), i2c::MasterAccessConfig{}.setAddress(0x58).setFreq(400000)};
+        i2c::MasterAccessor axp{i2c_bus_.handle(), i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
 
         // Verify expander and PMIC IDs before issuing any writes.
         auto aw_id = aw.readRegister8(0x10);
@@ -219,15 +227,13 @@ private:
         // Keep MISO wired (GPIO 35, shared with LCD D/C): SPI2 is shared with microSD
         // and M-Bus on CoreS3. The SPI backend restores the shared pin to High-Z MISO
         // input on endAccess() so SD and external libraries can coexist on the same bus.
-        auto spi = bus::detail::PoolBusAcquisition::acquire(
-            hal.SPI, spi::BusConfig{}.setPinClk(36).setPinMosi(37).setPinMiso(35), spi_owned_);
+        auto spi = spi_bus_.acquire(hal.SPI, spi::BusConfig{}.setPinClk(36).setPinMosi(37).setPinMiso(35));
         if (!spi.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "SPI.acquire err=%d", static_cast<int>(spi.error()));
             panel_probe_failed_ = true;
         } else {
-            spi_bus_ = spi.value();
-            prepareSharedSdSpi(hal, spi_bus_, 4, 3);
-            auto is_e = drivers::display::probeIli9342e(spi_bus_, 3, 35);
+            prepareSharedSdSpi(hal, spi_bus_.handle(), 4, 3);
+            auto is_e = drivers::display::probeIli9342e(spi_bus_.handle(), 3, 35);
             if (!is_e.has_value()) {
                 std::snprintf(last_error_, sizeof(last_error_), "ILI9342 probe err=%d", static_cast<int>(is_e.error()));
                 panel_probe_failed_ = true;
@@ -238,7 +244,7 @@ private:
 
         board_id_        = board_id::kM5StackCoreS3;
         pmic_kind_       = PmicKind::Axp2101;
-        backlight_token_ = display::detail::nextToken();
+        backlight_token_ = display::nextToken();
         backlight_level_ = 0u;
         brightness_      = display::BrightnessHandle{this, &kBrightnessOps, backlight_token_};
         return {};
@@ -258,7 +264,7 @@ private:
 
     void clearAw9523Int()
     {
-        i2c::MasterAccessor aw{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x58).setFreq(400000)};
+        i2c::MasterAccessor aw{i2c_bus_.handle(), i2c::MasterAccessConfig{}.setAddress(0x58).setFreq(400000)};
         (void)aw.readRegister8(0x00);
         (void)aw.readRegister8(0x01);
     }
@@ -329,13 +335,13 @@ private:
         cfg.max_points      = 2u;
         cfg.read_int_active = touch_int_ok_ ? &readTouchIntActive : nullptr;
         cfg.gpio_ctx        = this;
-        const auto rc       = touch_.begin(i2c_bus_, cfg);
+        const auto rc       = touch_.begin(i2c_bus_.handle(), cfg);
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "Ft6336uTouch.begin err=%d", static_cast<int>(rc));
             return false;
         }
         static constexpr lhal_if_v2_touch_ops_t ops{getInfo, read, queryExt};
-        touch_handle_ = lhal_if_v2_touch_handle_t{this, &ops, input::detail::nextTouchToken()};
+        touch_handle_ = lhal_if_v2_touch_handle_t{this, &ops, input::nextTouchToken()};
         clearAw9523Int();
         return true;
     }
@@ -355,7 +361,7 @@ private:
         cfg.window_cache         = display::WindowCache::PerAxis;
         cfg.brightness           = brightness_;
 
-        auto rc = display_device_.attach(spi_bus_, cfg);
+        auto rc = display_device_.attach(spi_bus_.handle(), cfg);
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "PortableSpiDisplay.attach err=%d", static_cast<int>(rc));
             return false;

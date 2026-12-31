@@ -56,14 +56,13 @@ void renderStrip(const lhal_if::v2::ImageView& view, uint16_t strip_y, int box_x
 
 int main()
 {
-    auto& hal = lhal::v2::getDefaultHal();
 #if LHAL_DEMO_IS_PICOSYSTEM
     lhal::v2::boards::pimoroni::PicoSystem board{};
 #else
     lhal::v2::boards::waveshare::Rp2350TouchLcd2 board{};
 #endif
 
-    if (!board.begin(hal).has_value() || board.displayCount() == 0u) {
+    if (!board.begin().has_value() || board.displayCount() == 0u) {
         for (;;) {
             lhal::v2::runtime::delayMs(100u);
         }

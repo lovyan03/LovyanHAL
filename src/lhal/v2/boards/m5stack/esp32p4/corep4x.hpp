@@ -3,6 +3,7 @@
 
 #include "../i2c_util.hpp"
 
+#include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
 #include <lhal/v2/hal/i2c/c_abi_adapter.hpp>
 #include <lhal/v2/drivers/touch/cst3530.hpp>
@@ -43,15 +44,30 @@ public:
         return probeIds(hal, 11, 9, 100000, {{0x6E, 0x00, 0x50}});
     }
 
-    result_t<void> begin(Hal& hal = getDefaultHal())
+    result_t<void> begin()
     {
-        end();
-        hal_              = &hal;
-        const auto status = hal.begin();
+        auto& hal         = getDefaultHal();
+        const auto status = detail::ensureDefaultLocalHalResult(hal);
         if (!status.has_value()) {
-            std::snprintf(last_error_, sizeof(last_error_), "Hal.begin err=%d", static_cast<int>(status.error()));
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
             return status;
         }
+        return begin(hal);
+    }
+
+    result_t<void> begin(Hal& hal)
+    {
+        const auto status = detail::requireLocalHal(hal);
+        if (!status.has_value()) {
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
+            }
+            return status;
+        }
+        end();
+        hal_             = &hal;
         const auto power = initCoreP4XPowerAndBacklight(hal);
         if (!power.has_value()) {
             char saved_error[sizeof(last_error_)]{};
@@ -90,9 +106,7 @@ public:
         dsi_bus_     = nullptr;
         phy_power_   = nullptr;
         framebuffer_ = nullptr;
-        if (hal_ && i2c_owned_) (void)hal_->I2C.close(i2c_bus_);
-        i2c_owned_   = false;
-        i2c_bus_     = {};
+        (void)i2c_bus_.close();
         hal_         = nullptr;
         board_id_    = kBoardIdUnknown;
         pmic_kind_   = PmicKind::Unknown;
@@ -103,7 +117,6 @@ public:
 
 private:
     Hal* hal_                 = nullptr;
-    bool i2c_owned_           = false;
     uint64_t backlight_token_ = 0u;
     uint16_t backlight_level_ = 0u;
 
@@ -115,7 +128,7 @@ private:
     static constexpr int kScreenW                    = 480;
     static constexpr int kScreenH                    = 480;
     static constexpr uint16_t kDefaultBacklightLevel = 23130u;  // ~90 / 255
-    i2c::BusHandle i2c_bus_{};
+    bus::OwnedBus<i2c::BusHandle> i2c_bus_{};
     drivers::touch::Cst3530Touch touch_{};
     gpio::Pin touch_int_{};
     bool touch_int_ok_                  = false;
@@ -148,7 +161,7 @@ private:
             !self->i2c_bus_.valid()) {
             return LHAL_IF_V2_CLOSED;
         }
-        i2c::MasterAccessor ioe1{self->i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x4F).setFreq(100000)};
+        i2c::MasterAccessor ioe1{self->i2c_bus_.handle(), i2c::MasterAccessConfig{}.setAddress(0x4F).setFreq(100000)};
         const uint8_t b       = scaleLevelToByte(level);
         const uint16_t duty   = static_cast<uint16_t>(0x8000u | (b << 4) | (b >> 4));
         const uint8_t bytes[] = {0x1Bu, static_cast<uint8_t>(duty), static_cast<uint8_t>(duty >> 8)};
@@ -180,16 +193,14 @@ private:
 
     result_t<void> initCoreP4XPowerAndBacklight(Hal& hal)
     {
-        auto i2c = bus::detail::PoolBusAcquisition::acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(11).setPinScl(9),
-                                                                i2c_owned_);
+        auto i2c = i2c_bus_.acquireOpen(hal.I2C, i2c::BusConfig{}.setPinSda(11).setPinScl(9));
         if (!i2c.has_value()) {
             std::snprintf(last_error_, sizeof(last_error_), "I2C.acquire err=%d", static_cast<int>(i2c.error()));
             return make_unexpected(i2c.error());
         }
-        i2c_bus_ = i2c.value();
 
-        i2c::MasterAccessor pm1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x6E).setFreq(100000)};
-        i2c::MasterAccessor ioe1{i2c_bus_, i2c::MasterAccessConfig{}.setAddress(0x4F).setFreq(100000)};
+        i2c::MasterAccessor pm1{i2c_bus_.handle(), i2c::MasterAccessConfig{}.setAddress(0x6E).setFreq(100000)};
+        i2c::MasterAccessor ioe1{i2c_bus_.handle(), i2c::MasterAccessConfig{}.setAddress(0x4F).setFreq(100000)};
 
         // Verify PM1 ID before issuing any power writes.
         auto pm1_id = pm1.readRegister8(0x00);
@@ -235,7 +246,7 @@ private:
         board_id_        = board_id::kM5CoreP4X;
         pmic_kind_       = PmicKind::Pm1;
         panel_kind_      = PanelKind::St7102;
-        backlight_token_ = display::detail::nextToken();
+        backlight_token_ = display::nextToken();
         backlight_level_ = 0u;
         brightness_      = display::BrightnessHandle{this, &kBrightnessOps, backlight_token_};
         return res;
@@ -265,7 +276,7 @@ private:
         cfg.axis = {false, false, false};  // ST7102 MADCTL=0x01 + display MIRROR_Y aligns panel and CST3530 upright
         cfg.read_int_active = touch_int_ok_ ? &readTouchIntActive : nullptr;
         cfg.gpio_ctx        = this;
-        const auto rc       = touch_.begin(i2c_bus_, cfg);
+        const auto rc       = touch_.begin(i2c_bus_.handle(), cfg);
         if (rc != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "Cst3530Touch.begin err=%d", static_cast<int>(rc));
             return false;

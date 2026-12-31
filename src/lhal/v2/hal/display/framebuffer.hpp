@@ -38,7 +38,7 @@ public:
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         const int32_t resolved_stride = (stride_bytes != 0) ? stride_bytes : static_cast<int32_t>(min_row);
-        if (detail::absStride(resolved_stride) < min_row) {
+        if (absStride(resolved_stride) < min_row) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         // Only power-of-two sub-byte depths (1/2/4) or byte-multiple depths (8/16/24/32) are supported.
@@ -62,7 +62,7 @@ public:
         _locked           = false;
         _has_dirty        = false;
         _dirty_rect       = {0u, 0u, 0u, 0u};
-        _token            = detail::nextToken();
+        _token            = nextToken();
         return LHAL_IF_V2_OK;
     }
 
@@ -270,7 +270,7 @@ private:
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         const uint32_t min_src_stride = lhal_if_v2_pixel_row_bytes(src->format, static_cast<uint16_t>(req_end));
-        if (detail::absStride(src->stride_bytes) < min_src_stride) {
+        if (absStride(src->stride_bytes) < min_src_stride) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
 
@@ -317,7 +317,7 @@ private:
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         const uint32_t min_dst_stride = lhal_if_v2_pixel_row_bytes(dst->format, static_cast<uint16_t>(req_end));
-        if (detail::absStride(dst->stride_bytes) < min_dst_stride) {
+        if (absStride(dst->stride_bytes) < min_dst_stride) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
 
@@ -359,10 +359,9 @@ private:
 
         if (bpp != 0u && bpp <= 32u && bpp % 8u == 0u) {
             const size_t bpx = bpp / 8u;
-            detail::fillPixelRows(self->_data +
-                                      static_cast<intptr_t>(rect->y) * static_cast<intptr_t>(self->_stride_bytes) +
-                                      static_cast<size_t>(rect->x) * bpx,
-                                  self->_stride_bytes, rect->h, c, bpx, rect->w);
+            fillPixelRows(self->_data + static_cast<intptr_t>(rect->y) * static_cast<intptr_t>(self->_stride_bytes) +
+                              static_cast<size_t>(rect->x) * bpx,
+                          self->_stride_bytes, rect->h, c, bpx, rect->w);
         } else {
             const uint8_t order   = self->_format->bit_order;
             const uint8_t val     = static_cast<uint8_t>(raw_color & ((1u << bpp) - 1u));

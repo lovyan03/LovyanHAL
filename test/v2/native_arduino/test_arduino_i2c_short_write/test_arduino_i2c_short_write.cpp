@@ -646,6 +646,22 @@ TEST(ArduinoI2CNative, DefaultWireBelongsToOneBusWhicheverPathComesFirst)
     ASSERT_TRUE(f.view.close(portable.value()).has_value());
     EXPECT_EQ(trace.wire_end_calls, 1u);
 
+    // acquireTracked(cfg, native::borrowed(...)) reports created=true on first publish,
+    // created=false on hit, and acquireOpen reuses the borrowed bus with created=false.
+    auto tracked_first = f.view.acquireTracked(wiring(22, 21), native::borrowed(Wire));
+    ASSERT_TRUE(tracked_first.has_value()) << error::toString(tracked_first.error());
+    EXPECT_TRUE(tracked_first.value().created);
+    auto tracked_hit = f.view.acquireTracked(wiring(22, 21), native::borrowed(Wire));
+    ASSERT_TRUE(tracked_hit.has_value()) << error::toString(tracked_hit.error());
+    EXPECT_FALSE(tracked_hit.value().created);
+    EXPECT_EQ(tracked_hit.value().handle, tracked_first.value().handle);
+    auto opened = f.view.acquireOpen(wiring(22, 21));
+    ASSERT_TRUE(opened.has_value()) << error::toString(opened.error());
+    EXPECT_FALSE(opened.value().created);
+    EXPECT_EQ(opened.value().handle, tracked_first.value().handle);
+    ASSERT_TRUE(f.view.close(tracked_first.value().handle).has_value());
+    EXPECT_EQ(trace.wire_end_calls, 1u);  // borrowed Wire is never ended by HAL close
+
     // The other order: the borrowed bus holds the Wire, the portable path is refused
     // before it begins the Wire again.
     auto borrowed = f.view.acquire(i2c::BusConfig{}, native::borrowed(Wire));

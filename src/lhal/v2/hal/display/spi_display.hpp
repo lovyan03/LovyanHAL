@@ -12,6 +12,7 @@
 
 #include "detail.hpp"
 #include "deferred_stream.hpp"
+#include "provider_support.hpp"
 #include "../../../../lhal_if/v2/image/display.hpp"
 #include "../../../../lhal_if/v2/image/display_source.h"
 #if !defined(LHAL_IF_V2_DISPLAY_SOURCE_ABI_ID) || (LHAL_IF_V2_DISPLAY_SOURCE_ABI_ID != 0x02000001u)
@@ -35,67 +36,6 @@
 namespace lhal::v2::display {
 
 namespace detail {
-
-/// GPIO group and allocator a panel on `bus` uses: the ones `SpiPanelConfig`
-/// names, and for each it leaves NULL, the one of the resource domain the bus
-/// belongs to. `lifetime` keeps that domain's resources alive while the panel
-/// holds them.
-struct PanelResources {
-    gpio::GPIOGroup* gpio        = nullptr;
-    memory::Allocator* allocator = nullptr;
-    bool is_local_hw             = false;
-    std::shared_ptr<void> lifetime;
-};
-
-inline lhal_if_v2_status_t resolvePanelResources(spi::BusHandle bus, const SpiPanelConfig& cfg,
-                                                 PanelResources& out) noexcept
-{
-    out           = PanelResources{};
-    out.gpio      = cfg.gpio;
-    out.allocator = cfg.allocator;
-    auto& reg     = bus::GlobalBusRegistry::instance();
-    auto entered  = reg.enterAccess(bus.token(), types::bus_kind_t::SPI, bus::BusRole::Master);
-    if (!entered.has_value()) {
-        return (entered.error() == error::error_t::INVALID_ARGUMENT) ? LHAL_IF_V2_INVALID_ARGUMENT : LHAL_IF_V2_CLOSED;
-    }
-    bus::IBus* ibus = entered.value();
-    // A bus without bound resources (a remote proxy) would report the
-    // default Hal's, whose pins are not on the bus's device: leave unset
-    // ones unset (RST / BL then need an explicit group, as before).
-    if (ibus->hasBoundLocalResources()) {
-        out.is_local_hw                      = (ibus->backendKind() == types::backend_kind_t::Hardware);
-        const bus::LocalResourceContext& res = ibus->localResourceContext();
-        if (out.gpio == nullptr) {
-            out.gpio = res.gpio;
-        }
-        if (out.allocator == nullptr) {
-            out.allocator = res.memory;
-        }
-        if (cfg.gpio == nullptr || cfg.allocator == nullptr) {
-            out.lifetime = res.lifetime;
-        }
-    }
-    (void)reg.leaveAccess(bus.token());
-    return LHAL_IF_V2_OK;
-}
-
-// Explicit RST and BL pins must be usable outputs on either backend.
-// Pre-loads the latch before enabling output (and writes again afterwards)
-// so active-low BL or active-low RST pins do not glitch during mode switch.
-inline result_t<gpio::Pin> panelOutput(gpio::GPIOGroup& group, types::gpio_number_t number, bool initial_level) noexcept
-{
-    auto pin = group.tryGetPin(number);
-    if (!pin.has_value()) {
-        return pin;
-    }
-    (void)pin->write(initial_level);
-    auto mode = pin->setMode(types::gpio_mode_t::Output);
-    if (!mode.has_value()) {
-        return make_unexpected(mode.error());
-    }
-    (void)pin->write(initial_level);
-    return pin;
-}
 
 /// Source that stages the pixels of a lhal_if_v2_display_pixel_reader_t in up
 /// to two faces: while DMA sends one, the reader fills the other. It serves
@@ -376,8 +316,8 @@ public:
         // Unset GPIO group / allocator come from the bus's resource domain,
         // never from the default Hal: RST / BL then resolve on the same
         // device as the SPI pins, also for a bus of another domain.
-        detail::PanelResources resources;
-        const lhal_if_v2_status_t rst = detail::resolvePanelResources(bus, cfg, resources);
+        BusResources resources;
+        const lhal_if_v2_status_t rst = resolveBusResources(bus, cfg.gpio, cfg.allocator, resources);
         if (rst != LHAL_IF_V2_OK) {
             return rst;
         }
@@ -401,7 +341,7 @@ public:
         // backlight off through reset, initialization, and initial clear.
         _has_rst = false;
         if (_cfg.pin_rst >= 0 && _gpio != nullptr) {
-            auto pin = detail::panelOutput(*_gpio, _cfg.pin_rst, true);
+            auto pin = panelOutput(*_gpio, _cfg.pin_rst, true);
             if (!pin.has_value()) {
                 end();
                 return static_cast<lhal_if_v2_status_t>(pin.error());
@@ -411,7 +351,7 @@ public:
         }
         _has_bl = false;
         if (_cfg.pin_bl >= 0 && _gpio != nullptr) {
-            auto pin = detail::panelOutput(*_gpio, _cfg.pin_bl, !_cfg.bl_active_high);
+            auto pin = panelOutput(*_gpio, _cfg.pin_bl, !_cfg.bl_active_high);
             if (!pin.has_value()) {
                 end();
                 return static_cast<lhal_if_v2_status_t>(pin.error());
@@ -431,7 +371,7 @@ public:
             .setSpiMode(static_cast<spi::Mode>(_cfg.spi_mode & 0x03u));
         _dev.emplace(_bus, _access_cfg);
 
-        _token = detail::nextToken();
+        _token = nextToken();
         return LHAL_IF_V2_OK;
     }
 
@@ -1231,7 +1171,7 @@ private:
             return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
         const uint32_t min_src_stride = lhal_if_v2_pixel_row_bytes(src->format, static_cast<uint16_t>(req_end));
-        if (detail::absStride(src->stride_bytes) < min_src_stride) {
+        if (absStride(src->stride_bytes) < min_src_stride) {
             return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
         }
 
@@ -1394,7 +1334,7 @@ private:
                                 static_cast<uint8_t>((raw_color >> 24) & 0xFFu)};
         const size_t max_px  = stage_bytes / bpx;
         const size_t fill_px = (total_px_u64 < max_px) ? static_cast<size_t>(total_px_u64) : max_px;
-        detail::fillPixels(stage, c, bpx, fill_px);
+        fillPixels(stage, c, bpx, fill_px);
 
         const size_t period_bytes = fill_px * bpx;
         bool end_failed           = false;

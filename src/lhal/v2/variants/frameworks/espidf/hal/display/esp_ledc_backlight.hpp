@@ -92,7 +92,7 @@ public:
         _channel     = ch_num;
         _active_high = active_high;
         _level       = 0u;
-        _token       = lhal::v2::display::detail::nextToken();
+        _token       = lhal::v2::display::nextToken();
 
         const auto st = applyLevel(initial_level);
         if (st != LHAL_IF_V2_OK) {

@@ -284,7 +284,8 @@ struct PendingFd {
 };
 
 result_t<bus::BusHandleToken> acquireBoundFd(bus::IHalBackend& hal_backend, const IBusConfig& cfg, int owned_fd,
-                                             bus::Ownership ownership, const NativeOptions& options)
+                                             bus::Ownership ownership, const NativeOptions& options,
+                                             bool* created = nullptr)
 {
     PendingFd pending;
     pending.fd = owned_fd;
@@ -336,7 +337,8 @@ result_t<bus::BusHandleToken> acquireBoundFd(bus::IHalBackend& hal_backend, cons
                     }
                     return adopted;
                 });
-        });
+        },
+        created);
     if (!acquired.has_value()) {
         return lhal::v2::make_unexpected(acquired.error());
     }
@@ -516,7 +518,8 @@ result_t<void> Bus_posix::adoptOwnedNative(int fd, const IBusConfig& config, siz
 
 result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<NativeFd>>::acquire(bus::IHalBackend& backend,
                                                                                   const IBusConfig& cfg,
-                                                                                  native::Borrowed<NativeFd> policy)
+                                                                                  native::Borrowed<NativeFd> policy,
+                                                                                  bool* created)
 {
     if (backend.localResourceDomain() == nullptr) {
         return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
@@ -525,20 +528,21 @@ result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<NativeFd>>::acquir
     if (duplicate < 0) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    return impl_posix::acquireBoundFd(backend, cfg, duplicate, bus::Ownership::Borrowed, NativeOptions{});
+    return impl_posix::acquireBoundFd(backend, cfg, duplicate, bus::Ownership::Borrowed, NativeOptions{}, created);
 }
 
 result_t<bus::BusHandleToken> NativeProvider<native::Managed<NativePath>>::acquire(bus::IHalBackend& backend,
                                                                                    const IBusConfig& cfg,
-                                                                                   native::Managed<NativePath> policy)
+                                                                                   native::Managed<NativePath> policy,
+                                                                                   bool* created)
 {
     auto arguments = std::move(policy).arguments();
     return NativeProvider<native::Managed<NativePath, NativeOptions>>::acquire(
-        backend, cfg, native::managed(std::get<0>(arguments), NativeOptions{}));
+        backend, cfg, native::managed(std::get<0>(arguments), NativeOptions{}), created);
 }
 
 result_t<bus::BusHandleToken> NativeProvider<native::Managed<NativePath, NativeOptions>>::acquire(
-    bus::IHalBackend& backend, const IBusConfig& cfg, native::Managed<NativePath, NativeOptions> policy)
+    bus::IHalBackend& backend, const IBusConfig& cfg, native::Managed<NativePath, NativeOptions> policy, bool* created)
 {
     if (backend.localResourceDomain() == nullptr) {
         return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
@@ -558,7 +562,7 @@ result_t<bus::BusHandleToken> NativeProvider<native::Managed<NativePath, NativeO
         LHAL_LOGE("uart", "open for managed NativePath failed: errno=%d", errno);
         return lhal::v2::make_unexpected(impl_posix::posixIOError());
     }
-    return impl_posix::acquireBoundFd(backend, cfg, fd, bus::Ownership::Managed, opt);
+    return impl_posix::acquireBoundFd(backend, cfg, fd, bus::Ownership::Managed, opt, created);
 }
 
 uint32_t Bus_posix::reconfigSkips()

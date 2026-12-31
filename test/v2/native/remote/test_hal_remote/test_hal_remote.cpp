@@ -1141,12 +1141,106 @@ TEST(HalBinding, StreamBeginLifecycleAndI2cRpc)
         };
 
         verify_i2c_probe();
+
+        // RemoteBackend tracked / open acquire and OwnedBus must report created=true
+        // on initial proxy creation, false on reuse, and close the remote proxy on OwnedBus::close().
+        {
+            const auto i2c_cfg = i2c::BusConfig{}.setPinScl(25).setPinSda(26);
+            auto first         = remote_hal.I2C.acquireTracked(i2c_cfg);
+            expectOkValue(first);
+            EXPECT_TRUE(first.value().created);
+
+            auto second = remote_hal.I2C.acquireTracked(i2c_cfg);
+            expectOkValue(second);
+            EXPECT_FALSE(second.value().created);
+            EXPECT_EQ(second.value().handle, first.value().handle);
+
+            auto opened = remote_hal.I2C.acquireOpen(i2c_cfg);
+            expectOkValue(opened);
+            EXPECT_FALSE(opened.value().created);
+            EXPECT_EQ(opened.value().handle, first.value().handle);
+            expectOk(remote_hal.I2C.close(first.value().handle));
+
+            // OwnedBus on remote: creates proxy, retains across BUSY, re-acquires via session key, then closes.
+            bus::OwnedBus<i2c::BusHandle> slot;
+            auto owned = slot.acquireOpen(remote_hal.I2C, i2c_cfg);
+            expectOkValue(owned);
+            EXPECT_TRUE(slot.owned());
+
+            i2c::MasterAccessConfig acc_cfg{};
+            acc_cfg.address = 0x3C;
+            acc_cfg.freq    = 100000;
+            i2c::MasterAccessor holder{owned.value(), acc_cfg};
+            expectOk(holder.beginAccess());
+            auto busy_close = slot.close();
+            expectError(busy_close, error::error_t::BUSY);
+            EXPECT_TRUE(slot.owned());
+
+            auto reacquired = slot.acquireOpen(remote_hal.I2C, i2c_cfg);
+            expectOkValue(reacquired);
+            EXPECT_EQ(reacquired.value(), owned.value());
+            EXPECT_TRUE(slot.owned());
+
+            expectOk(holder.endAccess());
+            auto closed = slot.close();
+            expectOkValue(closed);
+            EXPECT_TRUE(closed.value());
+            EXPECT_FALSE(slot.owned());
+        }
+
         expectOk(remote_hal.end());
         EXPECT_EQ(client_domain.binding(), DomainBinding::Unbound);
 
         // After end() succeeds, the same Hal can re-bind over streams and run RPC again.
         expectOk(remote::connect(remote_hal, s2c, c2s, dcfg));
         verify_i2c_probe();
+
+        // RemoteBackend tracked / open acquire and OwnedBus must report created=true
+        // on initial proxy creation, false on reuse, and close the remote proxy on OwnedBus::close().
+        {
+            const auto i2c_cfg = i2c::BusConfig{}.setPinScl(25).setPinSda(26);
+            auto first         = remote_hal.I2C.acquireTracked(i2c_cfg);
+            expectOkValue(first);
+            EXPECT_TRUE(first.value().created);
+
+            auto second = remote_hal.I2C.acquireTracked(i2c_cfg);
+            expectOkValue(second);
+            EXPECT_FALSE(second.value().created);
+            EXPECT_EQ(second.value().handle, first.value().handle);
+
+            auto opened = remote_hal.I2C.acquireOpen(i2c_cfg);
+            expectOkValue(opened);
+            EXPECT_FALSE(opened.value().created);
+            EXPECT_EQ(opened.value().handle, first.value().handle);
+            expectOk(remote_hal.I2C.close(first.value().handle));
+
+            // OwnedBus on remote: creates proxy, retains across BUSY, re-acquires via session key, then closes.
+            bus::OwnedBus<i2c::BusHandle> slot;
+            auto owned = slot.acquireOpen(remote_hal.I2C, i2c_cfg);
+            expectOkValue(owned);
+            EXPECT_TRUE(slot.owned());
+
+            i2c::MasterAccessConfig acc_cfg{};
+            acc_cfg.address = 0x3C;
+            acc_cfg.freq    = 100000;
+            i2c::MasterAccessor holder{owned.value(), acc_cfg};
+            expectOk(holder.beginAccess());
+            auto busy_close = slot.close();
+            expectError(busy_close, error::error_t::BUSY);
+            EXPECT_TRUE(slot.owned());
+
+            auto reacquired = slot.acquireOpen(remote_hal.I2C, i2c_cfg);
+            expectOkValue(reacquired);
+            EXPECT_EQ(reacquired.value(), owned.value());
+            EXPECT_TRUE(slot.owned());
+
+            expectOk(holder.endAccess());
+            auto closed = slot.close();
+            expectOkValue(closed);
+            EXPECT_TRUE(closed.value());
+            EXPECT_FALSE(slot.owned());
+        }
+
         expectOk(remote_hal.end());
     }
 
