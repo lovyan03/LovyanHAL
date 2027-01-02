@@ -55,7 +55,8 @@ esp_err_t esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t panel, int x_start, i
     const auto* src      = static_cast<const uint8_t*>(color_data);
     const size_t row_len = static_cast<size_t>(w) * 2u;
     for (int y = 0; y < h; ++y) {
-        uint8_t* dst = panel->vram.data() + (static_cast<size_t>(y_start + y) * panel->width + x_start) * 2u;
+        uint8_t* dst =
+            panel->vram.data() + (static_cast<size_t>(y_start + y) * panel->width + static_cast<size_t>(x_start)) * 2u;
         std::memcpy(dst, src + static_cast<size_t>(y) * row_len, row_len);
     }
     return ESP_OK;

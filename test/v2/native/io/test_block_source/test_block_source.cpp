@@ -636,9 +636,9 @@ TEST_F(BlockRunPack, DetachedRunOutlivesItsAllocator)
     // The receive queue and its allocator go away while DMA still holds a
     // detached run. The run and the pool behind it stay valid until the
     // backend reclaims it.
-    auto own     = std::make_unique<mem::Allocator>();
-    auto decoder = std::make_unique<data::MuxFrameDecoder>(*own);
-    auto* queue  = static_cast<data::BlockSource*>(decoder->createBlockStream(3));
+    auto own           = std::make_unique<mem::Allocator>();
+    auto local_decoder = std::make_unique<data::MuxFrameDecoder>(*own);
+    auto* queue        = static_cast<data::BlockSource*>(local_decoder->createBlockStream(3));
     ASSERT_NE(queue, nullptr);
     uint8_t payload[200];
     std::memset(payload, 0x6b, sizeof(payload));
@@ -646,13 +646,13 @@ TEST_F(BlockRunPack, DetachedRunOutlivesItsAllocator)
     auto encoded = frame::encodeData({wire, sizeof(wire)}, 3, {payload, sizeof(payload)});
     ASSERT_TRUE(encoded.has_value());
     data::MemorySource input{wire, encoded.value()};
-    ASSERT_TRUE(decoder->pump(input).has_value());
+    ASSERT_TRUE(local_decoder->pump(input).has_value());
 
     auto lease = data::detail::SourceZeroCopy::acquireDmaLease(*queue, 200);
     ASSERT_EQ(lease.len, 200u);
     auto storage = data::detail::SourceZeroCopy::detachDmaLease(*queue, lease);
     ASSERT_NE(storage.base, nullptr);
-    decoder.reset();
+    local_decoder.reset();
     own.reset();
 
     EXPECT_EQ(lease.ptr[0], 0x6b);

@@ -637,7 +637,9 @@ TEST(BlitterTest, ComposeOntoRgb565IsExactForEveryAlpha)
         std::vector<uint8_t> bg(kCount * 2u);
         const ImageView dst(bg.data(), format, 256u, 64u);
         const auto load = [&](uint32_t i) -> uint32_t {
-            return big_endian ? (bg[i * 2u] << 8) | bg[i * 2u + 1u] : bg[i * 2u] | (bg[i * 2u + 1u] << 8);
+            const uint32_t b0 = bg[i * 2u];
+            const uint32_t b1 = bg[i * 2u + 1u];
+            return big_endian ? ((b0 << 8) | b1) : (b0 | (b1 << 8));
         };
         for (uint32_t a = 0u; a < 256u; ++a) {
             std::vector<uint32_t> before(kCount);

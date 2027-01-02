@@ -1039,13 +1039,18 @@ private:
     // the gate has no short lock).
     class ManagingFlag {
     public:
-        explicit ManagingFlag(const GlobalBusRegistry& registry) : _registry{registry}
+        explicit ManagingFlag(const GlobalBusRegistry& registry)
+#if LHAL_REGISTRY_GATE_SHORTLOCK
+            : _registry{registry}
+#endif
         {
 #if LHAL_REGISTRY_GATE_SHORTLOCK
             LHAL_REGISTRY_GATE_TEST_POINT_(ManageRaise);
             _registry._gate.lock();
             _registry._managing = true;
             _registry._gate.unlock();
+#else
+            (void)registry;
 #endif
         }
         ~ManagingFlag()
@@ -1060,8 +1065,10 @@ private:
         ManagingFlag(const ManagingFlag&)            = delete;
         ManagingFlag& operator=(const ManagingFlag&) = delete;
 
+#if LHAL_REGISTRY_GATE_SHORTLOCK
     private:
-        [[maybe_unused]] const GlobalBusRegistry& _registry;
+        const GlobalBusRegistry& _registry;
+#endif
     };
 
     // Held by every registry operation other than the Access gate itself.

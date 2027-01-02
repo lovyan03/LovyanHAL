@@ -64,9 +64,9 @@ public:
             if (span.size == 0) {
                 break;
             }
-            auto appended = append(span);
-            if (!appended.has_value()) {
-                return lhal::v2::make_unexpected(appended.error());
+            auto chunk_appended = append(span);
+            if (!chunk_appended.has_value()) {
+                return lhal::v2::make_unexpected(chunk_appended.error());
             }
             auto adv = src->advance(span.size);
             if (!adv.has_value()) {

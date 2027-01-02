@@ -35,6 +35,7 @@ public:
           _wire_src{reader, rx_scratch},
           _wire_snk{writer, tx_scratch}
     {
+        (void)_transport_name;
     }
 
     ~RemoteConnectionCore()
@@ -220,7 +221,7 @@ private:
     }
 
     RemoteConnectionState& _owner;
-    [[maybe_unused]] const char* _transport_name;
+    const char* _transport_name;
     data::DataSpan _rx_scratch;
     data::DataSpan _tx_scratch;
     data::StreamSource _wire_src;

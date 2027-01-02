@@ -249,7 +249,7 @@ TEST_F(ServerBusPoolPhysicalSharing, IndependentConnectionsCanCreateSixI2CBuses)
     ServerCtx a{phys};
     ServerCtx b{phys};
     for (uint8_t i = 0; i < 6; ++i) {
-        const auto cfg = i2cConfig(2 * i, 2 * i + 1);
+        const auto cfg = i2cConfig(static_cast<int16_t>(2 * i), static_cast<int16_t>(2 * i + 1));
         EXPECT_OK_RESULT(createI2C(i < 3 ? a : b, i % 3, spanOf(cfg)));
     }
     EXPECT_EQ(usedI2CSlots(phys), 6u);

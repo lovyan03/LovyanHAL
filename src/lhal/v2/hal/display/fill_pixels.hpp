@@ -65,7 +65,9 @@ inline void fillPixels(uint8_t* dst, const uint8_t* pixel, size_t pixel_bytes, s
             break;
         default:
             for (size_t p = 0u; p < first; ++p) {
-                std::memcpy(dst + p * pixel_bytes, pixel, pixel_bytes);
+                for (size_t i = 0u; i < pixel_bytes; ++i) {
+                    dst[p * pixel_bytes + i] = pixel[i];
+                }
             }
             break;
     }

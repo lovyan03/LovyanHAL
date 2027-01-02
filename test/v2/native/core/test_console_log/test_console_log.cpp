@@ -146,8 +146,8 @@ TEST_F(ConsoleLog, UserCallbacksCanChangeTheirOwnRegistration)
         [](const log::Record&, void* context) {
             log::setRecordHandler(nullptr);
             console::setOutput(
-                [](const uint8_t* bytes, size_t size, void* output) {
-                    capture(bytes, size, output);
+                [](const uint8_t* bytes, size_t size, void* out_ctx) {
+                    capture(bytes, size, out_ctx);
                     console::end();
                 },
                 context);

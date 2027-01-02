@@ -923,7 +923,9 @@ TEST(TypedIoWait, UnrepresentableWindowRejectsBeforeBackendAndLockIsReusable)
     const uint8_t value = 0x42;
     auto rejected       = tx.write(&value, 1);
     EXPECT_FALSE(rejected.has_value());
-    if (!rejected.has_value()) EXPECT_EQ(rejected.error(), v2::error::error_t::UNSUPPORTED);
+    if (!rejected.has_value()) {
+        EXPECT_EQ(rejected.error(), v2::error::error_t::UNSUPPORTED);
+    }
     EXPECT_TRUE(backend.tx_recorded.empty());
     EXPECT_FALSE(tx.inAccess());
     cfg.write_timeout = v2::bus::WaitFor::us(0);

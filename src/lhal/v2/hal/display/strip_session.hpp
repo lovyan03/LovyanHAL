@@ -936,8 +936,8 @@ private:
     lhal_if_v2_status_t recordError(lhal_if_v2_status_t st) noexcept
     {
         if (st != LHAL_IF_V2_OK) {
-            uint32_t expected = static_cast<uint32_t>(LHAL_IF_V2_OK);
-            if (_sticky_error.compare_exchange_strong(expected, static_cast<uint32_t>(st), std::memory_order_acq_rel,
+            int32_t expected = LHAL_IF_V2_OK;
+            if (_sticky_error.compare_exchange_strong(expected, static_cast<int32_t>(st), std::memory_order_acq_rel,
                                                       std::memory_order_acquire)) {
                 if (_fifo.has_value()) {
                     _fifo->abort();
@@ -1168,7 +1168,7 @@ private:
     bool _valid               = false;
     bool _access_open         = false;
     bool _tx_active           = false;
-    std::atomic<uint32_t> _sticky_error{static_cast<uint32_t>(LHAL_IF_V2_OK)};
+    std::atomic<int32_t> _sticky_error{LHAL_IF_V2_OK};
     std::atomic<bool> _in_frame{false};
     std::atomic<uint32_t> _in_flight{0u};
     std::atomic<uint32_t> _frame_borrowed{0u};

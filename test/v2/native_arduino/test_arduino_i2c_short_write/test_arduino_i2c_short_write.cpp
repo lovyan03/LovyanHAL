@@ -878,7 +878,7 @@ TEST(ArduinoI2cShortWrite, ObservableOwnedNoAckDoesNotRebuildOrStuck)
     cfg.pin_sda = 21;
     cfg.pin_scl = 22;
     ASSERT_TRUE(bus.init(cfg).has_value());
-    const int begin_after_init = trace.wire_begin_calls;
+    const size_t begin_after_init = trace.wire_begin_calls;
 
     InspectableMasterAccessor accessor;
     ASSERT_TRUE(accessor.bind(bus).has_value());
@@ -893,7 +893,7 @@ TEST(ArduinoI2cShortWrite, ObservableOwnedNoAckDoesNotRebuildOrStuck)
     auto nack = accessor.write(tx, sizeof(tx));
     EXPECT_EQ(lhal_test_support::resultOperation(nack), error::error_t::I2C_NO_ACK);
     EXPECT_EQ(accessor.accessEnding().ending(), ::lhal::v2::bus::EndState::Released);
-    EXPECT_EQ(trace.wire_end_calls, 0);
+    EXPECT_EQ(trace.wire_end_calls, 0u);
     EXPECT_EQ(trace.wire_begin_calls, begin_after_init);
     ASSERT_TRUE(accessor.endAccess().has_value());
 }

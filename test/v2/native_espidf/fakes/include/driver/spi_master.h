@@ -204,7 +204,7 @@ inline esp_err_t spi_bus_initialize(spi_host_device_t, const spi_bus_config_t* c
         return ESP_ERR_INVALID_STATE;
     }
     state.bus_initialized   = true;
-    state.bus_max_transfer  = config->max_transfer_sz;
+    state.bus_max_transfer  = static_cast<size_t>(config->max_transfer_sz);
     state.bus_flags         = config->flags;
     state.bus_quadwp_io_num = config->quadwp_io_num;
     state.bus_quadhd_io_num = config->quadhd_io_num;

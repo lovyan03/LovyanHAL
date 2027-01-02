@@ -51,7 +51,7 @@ inline esp_err_t i2c_del_master_bus(i2c_master_bus_handle_t handle)
 #if !defined(LHAL_TEST_ESPIDF_I2C_MASTER_NO_QUERY)
 inline esp_err_t i2c_master_get_bus_handle(i2c_port_t port, i2c_master_bus_handle_t* out)
 {
-    if (port < 0 || port >= 2) return ESP_ERR_INVALID_ARG;
+    if (static_cast<int>(port) < 0 || static_cast<int>(port) >= 2) return ESP_ERR_INVALID_ARG;
     *out = fakeActiveI2cBus[port];
     return *out ? ESP_OK : ESP_ERR_INVALID_STATE;
 }

@@ -62,8 +62,8 @@ TEST(FramebufferDisplayTest, PackedRowsPreserveNeighbors)
         const uint16_t unit  = fmt->pixels_per_unit;
         const uint16_t width = unit * 4;
         for (uint16_t inset = 0; inset <= 1; ++inset) {
-            const uint16_t x = unit + inset;
-            const uint16_t w = unit * 3 - 2 * inset;
+            const uint16_t x = static_cast<uint16_t>(unit + inset);
+            const uint16_t w = static_cast<uint16_t>(unit * 3 - 2 * inset);
             std::array<uint8_t, 4> pixels{}, expected{}, out{};
             const std::array<uint8_t, 4> src{0x31, 0x92, 0xAB, 0x7D};
             FramebufferDisplay fb;

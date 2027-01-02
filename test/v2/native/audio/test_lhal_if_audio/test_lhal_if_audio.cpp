@@ -821,14 +821,12 @@ TEST(AudioReviewFixes, MemoryUnalignedRestartGpioPaOrderAndPdmOddByteCarry)
 
 TEST(AudioReviewFixes, HalfDuplexOnDemandRejectsPreOpenedBusAndFencesUnlockFault)
 {
-    static FakeI2sBus* g_last_bus = nullptr;
-    auto factory                  = [](const bus::LocalResourceContext&,
+    auto factory = [](const bus::LocalResourceContext&,
                       const i2s::IBusConfig& cfg) -> result_t<std::unique_ptr<i2s::IBus>> {
         auto b = std::unique_ptr<FakeI2sBus>(new (std::nothrow) FakeI2sBus());
         if (!b) return make_unexpected(error::error_t::OUT_OF_RESOURCE);
         b->_config_override = cfg;
         b->applyConfigOverride();
-        g_last_bus = b.get();
         return std::unique_ptr<i2s::IBus>(std::move(b));
     };
 

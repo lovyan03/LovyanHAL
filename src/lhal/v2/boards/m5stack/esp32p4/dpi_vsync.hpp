@@ -3,7 +3,6 @@
 
 #include <lhal_if/v2/common.h>
 #include <esp_attr.h>
-#include <esp_idf_version.h>
 #include <esp_lcd_mipi_dsi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -11,8 +10,27 @@
 
 #include <atomic>
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 namespace lhal::v2::boards::detail {
+
+template <typename Cbs, typename = void>
+struct HasOnFrameBufComplete : std::false_type {};
+
+template <typename Cbs>
+struct HasOnFrameBufComplete<Cbs, std::void_t<decltype(std::declval<Cbs&>().on_frame_buf_complete)>> : std::true_type {
+};
+
+template <typename Cbs, typename Cb>
+inline void setDpiRefreshCb(Cbs& cbs, Cb cb) noexcept
+{
+    if constexpr (HasOnFrameBufComplete<Cbs>::value) {
+        cbs.on_frame_buf_complete = cb;
+    } else {
+        cbs.on_refresh_done = cb;
+    }
+}
 
 /// Shared MIPI-DSI DPI VSYNC sequence + semaphore helper for ESP32-P4 boards.
 /// Lifecycle contract: callers MUST delete the DPI panel (`esp_lcd_panel_del`)
@@ -43,11 +61,7 @@ public:
         seq_.store(0u, std::memory_order_relaxed);
 
         esp_lcd_dpi_panel_event_callbacks_t cbs{};
-#if defined(ESP_IDF_VERSION) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
-        cbs.on_frame_buf_complete = &DpiVsyncHelper::onRefreshDone;
-#else
-        cbs.on_refresh_done = &DpiVsyncHelper::onRefreshDone;
-#endif
+        setDpiRefreshCb(cbs, &DpiVsyncHelper::onRefreshDone);
         if (esp_lcd_dpi_panel_register_event_callbacks(dpi_panel, &cbs, this) != ESP_OK) {
             end();
             return false;

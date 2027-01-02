@@ -375,10 +375,10 @@ private:
                 while (x < end && x % unit != 0u) {
                     writeSubBytePixel(dst_row, x++, val, bpp, order);
                 }
-                const size_t bytes = (end - x) / unit;
+                const size_t bytes = static_cast<size_t>(static_cast<uint16_t>(end - x) / unit);
                 if (bytes != 0u) {
                     std::memset(dst_row + x / unit, pattern, bytes);
-                    x += bytes * unit;
+                    x = static_cast<uint16_t>(x + bytes * unit);
                 }
                 while (x < end) {
                     writeSubBytePixel(dst_row, x++, val, bpp, order);

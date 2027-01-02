@@ -146,7 +146,9 @@ protected:
             }
         }
         const uint32_t now = static_cast<uint32_t>(lhal::v2::runtime::millis());
-        if (live) EXPECT_GT(pings, 0u);
+        if (live) {
+            EXPECT_GT(pings, 0u);
+        }
         if (drop_pong) {
             EXPECT_GT(dst.written(), 0u);
             EXPECT_LT(dst.written(), bytes);
@@ -1788,8 +1790,8 @@ public:
             [&](auto& encoder) -> result_t<void> {
                 const uint8_t meta[bytecode::detail::kSPIMetaSize] = {0,    0,    1, 1, 0x2c, 0, 0, 0,
                                                                       0x12, 0x34, 0, 0, 1,    2, 3, 0};
-                return encoder.streamTransfer(types::bus_kind_t::SPI, bus_id, stream_id, count, 0,
-                                              {meta, sizeof(meta)});
+                return encoder.streamTransfer(types::bus_kind_t::SPI, bus_id, stream_id, static_cast<uint32_t>(count),
+                                              0, {meta, sizeof(meta)});
             },
             wait_us);
     }
@@ -1835,7 +1837,9 @@ public:
             EXPECT_EQ(response.reportedOutcome().operation(), expected);
             EXPECT_EQ(response.reportedOutcome().ending(), *ending);
             EXPECT_EQ(response.reportedOutcome().endingError(), ending_error);
-            if (stage.has_value()) EXPECT_EQ(response.reportedOutcome().stage(), *stage);
+            if (stage.has_value()) {
+                EXPECT_EQ(response.reportedOutcome().stage(), *stage);
+            }
         }
         responses.frames.clear();
     }
@@ -2286,16 +2290,16 @@ TEST(RemoteServerStreamTransfer, SPIProxyFencesDataWhenTerminalResponseIsLost)
     adapter.setHandler(
         [](void* ctx, frame::Kind kind, uint8_t seq, data::ConstDataSpan payload, data::MuxFrameEncoder& enc,
            data::MuxFrameDecoder& dec) {
-            auto& peer = *static_cast<Peer*>(ctx);
-            if (kind == frame::Kind::Request) ++peer.requests;
-            return remote::RemoteServerHandler::handler(&peer.handler, kind, seq, payload, enc, dec);
+            auto& p = *static_cast<Peer*>(ctx);
+            if (kind == frame::Kind::Request) ++p.requests;
+            return remote::RemoteServerHandler::handler(&p.handler, kind, seq, payload, enc, dec);
         },
         &peer);
     session.setPeerPoll(
         [](void* ctx) {
-            auto& peer = *static_cast<Peer*>(ctx);
-            (void)peer.adapter.service();
-            if (peer.drop) (void)peer.discard.pump(peer.response_wire);
+            auto& p = *static_cast<Peer*>(ctx);
+            (void)p.adapter.service();
+            if (p.drop) (void)p.discard.pump(p.response_wire);
         },
         &peer);
 

@@ -40,12 +40,22 @@ void operator delete(void* ptr) noexcept
     std::free(ptr);
 }
 
+void operator delete(void* ptr, std::size_t) noexcept
+{
+    std::free(ptr);
+}
+
 void* operator new[](std::size_t size)
 {
     return ::operator new(size);
 }
 
 void operator delete[](void* ptr) noexcept
+{
+    ::operator delete(ptr);
+}
+
+void operator delete[](void* ptr, std::size_t) noexcept
 {
     ::operator delete(ptr);
 }
@@ -447,7 +457,9 @@ TEST(I2CMasterAccessor, ModifyRegisterBorrowsOrOwnsOneAccess)
         FakeI2cBus bus;
         bus.register_io = true;
         i2c::MasterAccessor accessor{bus, i2c::MasterAccessConfig{}};
-        if (borrowed) ASSERT_TRUE(accessor.beginAccess().has_value());
+        if (borrowed) {
+            ASSERT_TRUE(accessor.beginAccess().has_value());
+        }
         ASSERT_TRUE(accessor.modifyRegister8(0x12, 0x0F, 0x42).has_value());
         for (const auto& desc : {bus.read_desc, bus.write_desc}) {
             EXPECT_EQ(desc.prefix_len, 1u);
@@ -458,7 +470,9 @@ TEST(I2CMasterAccessor, ModifyRegisterBorrowsOrOwnsOneAccess)
         EXPECT_EQ(bus.begin_calls, 1u);
         EXPECT_EQ(bus.end_calls, borrowed ? 0u : 1u);
         EXPECT_EQ(accessor.inAccess(), borrowed);
-        if (borrowed) EXPECT_TRUE(accessor.endAccess().has_value());
+        if (borrowed) {
+            EXPECT_TRUE(accessor.endAccess().has_value());
+        }
     }
 }
 

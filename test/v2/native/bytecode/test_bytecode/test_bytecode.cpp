@@ -704,7 +704,9 @@ TEST(BytecodeRunner, I2cWireConfigPreservesAbsentZeroAndMicrosecondsAboveU32)
         ASSERT_TRUE(run.has_value()) << error::toString(run.error());
         const auto& decoded = rig.i2c_acc.getConfig().stall_limit;
         ASSERT_EQ(decoded.has_value(), stall.has_value());
-        if (stall) EXPECT_EQ(decoded->microseconds(), stall->microseconds());
+        if (stall) {
+            EXPECT_EQ(decoded->microseconds(), stall->microseconds());
+        }
     }
 }
 
@@ -1544,7 +1546,6 @@ TEST(BytecodeEncoderDeathTest, RejectsWireLengthNarrowing)
     uint8_t buf[32] = {};
     data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
     bytecode::BytecodeEncoder enc{sink};
-    uint8_t byte          = 0;
     const size_t too_wide = static_cast<size_t>(UINT32_MAX) + 1u;
 
     EXPECT_DEATH({ (void)enc.uartTransfer(0, {}, too_wide, bytecode::kDiscardStoreId); }, "rx_len exceeds the u32");
@@ -1741,18 +1742,24 @@ TEST(BytecodeEncoder, TypedIoWaitsRoundUpAndRejectUnrepresentableFiniteValuesBef
     uart_cfg.write_timeout = bus::WaitFor::ms(uint64_t{UINT32_MAX});
     auto invalid_uart      = encoder.configure(0, uart_cfg);
     EXPECT_FALSE(invalid_uart.has_value());
-    if (!invalid_uart.has_value()) EXPECT_EQ(invalid_uart.error(), error::error_t::UNSUPPORTED);
+    if (!invalid_uart.has_value()) {
+        EXPECT_EQ(invalid_uart.error(), error::error_t::UNSUPPORTED);
+    }
     EXPECT_EQ(sink.written(), written);
     lhal::v2::i2s::AccessConfig i2s_cfg{};
     i2s_cfg.read_timeout = bus::WaitFor::ms(UINT64_MAX);
     auto invalid_i2s     = encoder.i2sConfig(0, i2s_cfg);
     EXPECT_FALSE(invalid_i2s.has_value());
-    if (!invalid_i2s.has_value()) EXPECT_EQ(invalid_i2s.error(), error::error_t::UNSUPPORTED);
+    if (!invalid_i2s.has_value()) {
+        EXPECT_EQ(invalid_i2s.error(), error::error_t::UNSUPPORTED);
+    }
     lhal::v2::pdm::AccessConfig pdm_cfg{};
     pdm_cfg.read_timeout = bus::WaitFor::ms(uint64_t{UINT32_MAX});
     auto invalid_pdm     = encoder.pdmConfig(0, pdm_cfg);
     EXPECT_FALSE(invalid_pdm.has_value());
-    if (!invalid_pdm.has_value()) EXPECT_EQ(invalid_pdm.error(), error::error_t::UNSUPPORTED);
+    if (!invalid_pdm.has_value()) {
+        EXPECT_EQ(invalid_pdm.error(), error::error_t::UNSUPPORTED);
+    }
     EXPECT_EQ(sink.written(), written);
 }
 
@@ -1833,7 +1840,7 @@ TEST(BytecodeRunner, I2cDataSuccessPreservesEndingForTemporaryAndBorrowedAccess)
             EXPECT_EQ(rig.runner.storedData(0).data[0], 0xA5);
             EXPECT_EQ(rig.i2c_acc.inAccess(), borrowed);
             if (borrowed) {
-                auto ended = rig.i2c_acc.endAccess();
+                (void)rig.i2c_acc.endAccess();
             }
         }
     }

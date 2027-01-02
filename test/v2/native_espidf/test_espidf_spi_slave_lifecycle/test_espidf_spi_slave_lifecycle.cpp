@@ -78,6 +78,7 @@ struct Harness {
 
 void expectBegin(Harness& harness, uint32_t timeout_ms = 1000)
 {
+    (void)timeout_ms;
     auto begun = harness.accessor.startListening();
     ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
     ASSERT_TRUE(lhal_hostharness::waitForQueuedTransaction());

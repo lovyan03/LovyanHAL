@@ -68,15 +68,15 @@ auto spiDataMode(Mode mode)
 void setPinLevel(types::gpio_number_t pin, bool level)
 {
     if (pin >= 0) {
-        digitalWrite(static_cast<int>(pin), level ? HIGH : LOW);
+        digitalWrite(static_cast<uint8_t>(pin), level ? HIGH : LOW);
     }
 }
 
 void setPinOutput(types::gpio_number_t pin, bool level)
 {
     if (pin >= 0) {
-        pinMode(static_cast<int>(pin), OUTPUT);
-        digitalWrite(static_cast<int>(pin), level ? HIGH : LOW);
+        pinMode(static_cast<uint8_t>(pin), OUTPUT);
+        digitalWrite(static_cast<uint8_t>(pin), level ? HIGH : LOW);
     }
 }
 
