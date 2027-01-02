@@ -1995,6 +1995,103 @@ TEST(BoardHelpers, CoreStackProbeOwnedSpiPullUpPaths)
     }
     EXPECT_TRUE(hal.end().has_value());
 }
+
+struct OptionsAwareFake : BoardDevices {
+    inline static Result probe_result = Result::NoMatch;
+    inline static int begins          = 0;
+    inline static BoardOptions last_opts{};
+
+    static Result probe(Hal&) noexcept
+    {
+        return probe_result;
+    }
+    const char* name() const noexcept
+    {
+        return "OptBoard";
+    }
+    lhal::v2::result_t<void> begin(Hal& hal)
+    {
+        return begin(hal, BoardOptions{});
+    }
+    lhal::v2::result_t<void> begin(Hal&, const BoardOptions& opts)
+    {
+        ++begins;
+        last_opts = opts;
+        if (opts.frame_buffer_count > 3u) {
+            std::snprintf(last_error_, sizeof(last_error_), "frame_buffer_count=%u exceeds max 3",
+                          static_cast<unsigned>(opts.frame_buffer_count));
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
+        }
+        panel_state_ = SlotState::Ready;
+        return {};
+    }
+    void end() noexcept
+    {
+    }
+};
+
+TEST_F(Detection, BoardOptionsDefaultsAndForwarding)
+{
+    constexpr BoardOptions def{};
+    static_assert(def.frame_buffer_count == 1u);
+    static_assert(!def.vsync_wait);
+
+    constexpr auto built = BoardOptions{}.setFrameBufferCount(3u).setVsyncWait(true);
+    static_assert(built.frame_buffer_count == 3u);
+    static_assert(built.vsync_wait);
+
+    BoardOptions mut{};
+    mut.setFrameBufferCount(2u).setVsyncWait(true);
+    EXPECT_EQ(mut.frame_buffer_count, 2u);
+    EXPECT_TRUE(mut.vsync_wait);
+
+    Hal hal;
+    ASSERT_TRUE(hal.begin().has_value());
+
+    // 1) Board without begin(Hal&, BoardOptions) ignores options and starts normally.
+    A::calls.result = Result::Match;
+    AutoBoard<BoardList<A, OptionsAwareFake>> legacy_board;
+    OptionsAwareFake::probe_result = Result::NoMatch;
+    EXPECT_EQ(legacy_board.begin(hal, built), Status::Ok);
+    EXPECT_EQ(A::calls.begins, 1);
+    legacy_board.end();
+
+    // 2) Board with begin(Hal&, BoardOptions) receives options on initial start and restart.
+    A::calls.result                = Result::NoMatch;
+    OptionsAwareFake::probe_result = Result::Match;
+    OptionsAwareFake::begins       = 0;
+    OptionsAwareFake::last_opts    = BoardOptions{};
+    AutoBoard<BoardList<A, OptionsAwareFake>> opt_board;
+    EXPECT_EQ(opt_board.begin(hal), Status::Ok);
+    EXPECT_EQ(OptionsAwareFake::begins, 1);
+    EXPECT_EQ(OptionsAwareFake::last_opts.frame_buffer_count, 1u);
+    EXPECT_FALSE(OptionsAwareFake::last_opts.vsync_wait);
+
+    EXPECT_EQ(opt_board.begin(hal, built), Status::Ok);
+    EXPECT_EQ(OptionsAwareFake::begins, 2);
+    EXPECT_EQ(OptionsAwareFake::last_opts.frame_buffer_count, 3u);
+    EXPECT_TRUE(OptionsAwareFake::last_opts.vsync_wait);
+
+    // 3) Invalid options propagate InitFailed and lastError().
+    EXPECT_EQ(opt_board.begin(hal, BoardOptions{}.setFrameBufferCount(4u)), Status::InitFailed);
+    EXPECT_STREQ(opt_board.lastError(), "frame_buffer_count=4 exceeds max 3");
+    opt_board.end();
+
+    // 4) probeIds rejects lines held Low under pull-up as NoMatch without leaving a bus open.
+    lhal_test_support::MockGpio stuck_gpio{40u};
+    {
+        lhal_test_support::ScopedDeviceGpio gpio_guard{hal.Gpio, stuck_gpio};
+        ASSERT_TRUE(gpio_guard.attached());
+        stuck_gpio.setExternalPull(11, lhal_test_support::ExternalPull::Down);
+        stuck_gpio.setExternalPull(9, lhal_test_support::ExternalPull::None);
+        EXPECT_EQ(m5stack::probeIds(hal, 11, 9, 100000, {{0x6E, 0x00, 0x50}}), Result::NoMatch);
+        EXPECT_EQ(stuck_gpio.mode(11), v2::types::gpio_mode_t::Input);
+        EXPECT_EQ(stuck_gpio.mode(9), v2::types::gpio_mode_t::Input);
+        EXPECT_EQ(v2::bus::GlobalBusRegistry::instance().occupiedCount(hal.resourceDomain().ownerDomainId()), 0u);
+    }
+
+    EXPECT_TRUE(hal.end().has_value());
+}
 }  // namespace
 int main(int argc, char** argv)
 {

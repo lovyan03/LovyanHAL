@@ -359,6 +359,7 @@ static void checkDisplayBoardsAndTouch()
         // including EspLcdDisplay and EspPpaBlitter on esp32p4.
         lhal_bt::boards::m5stack::AutoBoard board;
         (void)board.begin();
+        (void)board.begin(lhal_bt::boards::BoardOptions{}.setFrameBufferCount(3u).setVsyncWait(true));
         if (board.begin(lhal_bt::Lovyan_Hal) == lhal_bt::boards::AutoDetectStatus::Ok) {
             auto panel = board.display(0);
             auto touch = board.touchPanelForDisplay(0);

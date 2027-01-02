@@ -47,6 +47,44 @@ using ConcatBoardLists = typename detail::Join<BoardList<>, Lists...>::type;
 
 enum class SlotState : uint8_t { NotStarted, Failed, Ready };
 
+/// Optional startup preferences passed to `AutoBoard::begin(...)` or concrete boards.
+/// Boards that do not support a preference (for example, SPI panels without
+/// multi-framebuffer support) ignore it and use their normal configuration.
+struct BoardOptions {
+    /// Requested display frame buffer count for multi-framebuffer panels (e.g. MIPI-DSI).
+    /// `0` or `1` selects the default single-buffer mode (writes persist across frames).
+    /// `2` or `3` selects double/triple buffering (callers must redraw the full frame or
+    /// track dirty regions across frames). Values above a panel's hardware limit are
+    /// rejected with `INVALID_ARGUMENT`.
+    uint8_t frame_buffer_count = 1u;
+
+    /// Enable VSYNC pacing for multi-framebuffer displays (`frame_buffer_count >= 2`).
+    /// Ignored when `frame_buffer_count <= 1`.
+    bool vsync_wait = false;
+
+    constexpr BoardOptions& setFrameBufferCount(uint8_t count) & noexcept
+    {
+        frame_buffer_count = count;
+        return *this;
+    }
+    constexpr BoardOptions setFrameBufferCount(uint8_t count) && noexcept
+    {
+        frame_buffer_count = count;
+        return *this;
+    }
+
+    constexpr BoardOptions& setVsyncWait(bool enable) & noexcept
+    {
+        vsync_wait = enable;
+        return *this;
+    }
+    constexpr BoardOptions setVsyncWait(bool enable) && noexcept
+    {
+        vsync_wait = enable;
+        return *this;
+    }
+};
+
 /// Numeric board identifier matching canonical M5Stack board IDs (0 = unknown).
 using BoardId                            = uint16_t;
 inline constexpr BoardId kBoardIdUnknown = 0u;

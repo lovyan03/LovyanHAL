@@ -5,6 +5,7 @@
 #pragma once
 
 #include "../i2c_util.hpp"
+#include "dpi_vsync.hpp"
 #include "tab5_panels.hpp"
 
 #include <lhal/v2/hal/bus/bus_view.hpp>
@@ -82,6 +83,9 @@ public:
     static ProbeResult probe(Hal& hal) noexcept
     {
         if (!detail::requireLocalHal(hal).has_value()) return ProbeResult::Indeterminate;
+        const auto line_check = checkI2cLinesIdleBeforeProbe(hal, kPinI2cSda, kPinI2cScl);
+        if (line_check != ProbeResult::Match) return line_check;
+
         auto acquired = hal.I2C.acquireOpen(i2c::BusConfig{}.setPinSda(kPinI2cSda).setPinScl(kPinI2cScl));
         if (!acquired.has_value()) return ProbeResult::Indeterminate;
         const auto bus     = acquired.value().handle;
@@ -112,6 +116,11 @@ public:
 
     result_t<void> begin()
     {
+        return begin(BoardOptions{});
+    }
+
+    result_t<void> begin(const BoardOptions& options)
+    {
         auto& hal         = getDefaultHal();
         const auto status = detail::ensureDefaultLocalHalResult(hal);
         if (!status.has_value()) {
@@ -120,10 +129,15 @@ public:
             }
             return status;
         }
-        return begin(hal);
+        return begin(hal, options);
     }
 
     result_t<void> begin(Hal& hal)
+    {
+        return begin(hal, BoardOptions{});
+    }
+
+    result_t<void> begin(Hal& hal, const BoardOptions& options)
     {
         const auto status = detail::requireLocalHal(hal);
         if (!status.has_value()) {
@@ -131,6 +145,14 @@ public:
                 std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
             }
             return status;
+        }
+        if (options.frame_buffer_count > detail::DpiVsyncHelper::kMaxFrameBuffers) {
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "frame_buffer_count=%u exceeds max %u",
+                              static_cast<unsigned>(options.frame_buffer_count),
+                              static_cast<unsigned>(detail::DpiVsyncHelper::kMaxFrameBuffers));
+            }
+            return make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
         end();
         hal_            = &hal;
@@ -147,7 +169,7 @@ public:
             touch_state_ = SlotState::Failed;
             return {};
         }
-        panel_state_ = initDisplay() ? SlotState::Ready : SlotState::Failed;
+        panel_state_ = initDisplay(options) ? SlotState::Ready : SlotState::Failed;
         if (panel_state_ == SlotState::Ready) {
             display_ = display_device_.handle();
         }
@@ -242,7 +264,8 @@ private:
     esp_lcd_dsi_bus_handle_t dsi_bus_   = nullptr;
     esp_lcd_panel_io_handle_t dbi_io_   = nullptr;
     esp_lcd_panel_handle_t dpi_panel_   = nullptr;
-    void* framebuffer_                  = nullptr;
+    void* framebuffers_[detail::DpiVsyncHelper::kMaxFrameBuffers]{};
+    detail::DpiVsyncHelper dpi_vsync_{};
     EspPpaBlitter ppa_{};
     display::CpuBlitter cpu_blitter_{};
     std::optional<display::FallbackBlitter> blitter_{};
@@ -253,9 +276,15 @@ private:
         display_device_.end();
         blitter_.reset();
         ppa_.end();
+        bool panel_deleted = true;
         if (dpi_panel_ != nullptr) {
-            (void)esp_lcd_panel_del(dpi_panel_);
-            dpi_panel_ = nullptr;
+            panel_deleted = (esp_lcd_panel_del(dpi_panel_) == ESP_OK);
+            dpi_panel_    = nullptr;
+        }
+        if (panel_deleted) {
+            dpi_vsync_.end();
+        } else {
+            dpi_vsync_.detach();
         }
         if (dbi_io_ != nullptr) {
             (void)esp_lcd_panel_io_del(dbi_io_);
@@ -269,7 +298,9 @@ private:
             (void)esp_ldo_release_channel(phy_power_);
             phy_power_ = nullptr;
         }
-        framebuffer_ = nullptr;
+        for (auto& fb : framebuffers_) {
+            fb = nullptr;
+        }
     }
 
     result_t<void> preparePowerAndDetectPanel(Hal& hal)
@@ -441,15 +472,17 @@ private:
         return false;
     }
 
-    bool initDisplay()
+    bool initDisplay(const BoardOptions& options)
     {
 #if !defined(CONFIG_SPIRAM) || !CONFIG_SPIRAM
+        (void)options;
         std::snprintf(last_error_, sizeof(last_error_), "Tab5 requires PSRAM enabled");
         return false;
 #else
 #if defined(CONFIG_SPIRAM_SPEED) && CONFIG_SPIRAM_SPEED <= 80
         LHAL_LOGE("tab5", "set the PSRAM speed to 200 MHz: the display cannot be refreshed from a slower one");
 #endif
+        const uint8_t fb_count = (options.frame_buffer_count == 0u) ? 1u : options.frame_buffer_count;
         const DsiTiming timing = timingFor(detected_panel_);
 
         esp_ldo_channel_config_t ldo_cfg{};
@@ -490,7 +523,7 @@ private:
 #else
         dpi_cfg.pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565;
 #endif
-        dpi_cfg.num_fbs                        = 1;
+        dpi_cfg.num_fbs                        = fb_count;
         dpi_cfg.video_timing.h_size            = kScreenW;
         dpi_cfg.video_timing.v_size            = kScreenH;
         dpi_cfg.video_timing.hsync_back_porch  = timing.hbp;
@@ -513,17 +546,21 @@ private:
             return false;
         }
 
-        if (esp_lcd_dpi_panel_get_frame_buffer(dpi_panel_, 1, &framebuffer_) != ESP_OK || framebuffer_ == nullptr) {
-            std::snprintf(last_error_, sizeof(last_error_), "get_frame_buffer(1) failed");
+        if (!detail::DpiVsyncHelper::getFrameBuffers(dpi_panel_, fb_count, framebuffers_)) {
+            std::snprintf(last_error_, sizeof(last_error_), "get_frame_buffer(%u) failed",
+                          static_cast<unsigned>(fb_count));
             releaseDisplayResources();
             return false;
         }
         constexpr size_t kFbBytes = static_cast<size_t>(kScreenW) * kScreenH * 2u;
-        std::memset(framebuffer_, 0, kFbBytes);
-        (void)esp_cache_msync(framebuffer_, kFbBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
-
         EspPpaBlitterConfig ppa_cfg{};
-        ppa_cfg.addDstRegion(framebuffer_, kFbBytes);
+        for (uint8_t i = 0u; i < fb_count; ++i) {
+            std::memset(framebuffers_[i], 0, kFbBytes);
+            (void)esp_cache_msync(framebuffers_[i], kFbBytes,
+                                  ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+            ppa_cfg.addDstRegion(framebuffers_[i], kFbBytes);
+        }
+
         const lhal_if_v2_status_t pst = ppa_.begin(ppa_cfg);
         if (pst != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "EspPpaBlitter::begin err=%d", static_cast<int>(pst));
@@ -535,7 +572,23 @@ private:
                          &variants::frameworks::espidf::display::espPpaFallbackCacheSync);
 
         EspLcdDisplayConfig disp_cfg(dpi_panel_, kScreenW, kScreenH, lhal_if_v2_pixel_format_rgb565_le());
-        disp_cfg.setDirectFb(framebuffer_).setBlitter(blitter_->handle()).setBrightness(brightness_);
+        if (fb_count >= 2u) {
+            disp_cfg.setFrameBuffers(framebuffers_, fb_count);
+            if (options.vsync_wait) {
+                if (!dpi_vsync_.begin(dpi_panel_)) {
+                    std::snprintf(last_error_, sizeof(last_error_), "DPI VSYNC callback registration failed");
+                    releaseDisplayResources();
+                    return false;
+                }
+                disp_cfg.setUserCtx(&dpi_vsync_)
+                    .setWaitVsyncCb(&detail::DpiVsyncHelper::waitVsync)
+                    .setGetVsyncSeqCb(&detail::DpiVsyncHelper::getVsyncSeq)
+                    .setVsyncGuardEdges((fb_count >= 3u) ? 1u : 2u);
+            }
+        } else {
+            disp_cfg.setDirectFb(framebuffers_[0]);
+        }
+        disp_cfg.setBlitter(blitter_->handle()).setBrightness(brightness_);
         const lhal_if_v2_status_t dst = display_device_.begin(disp_cfg);
         if (dst != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "EspLcdDisplay::begin err=%d", static_cast<int>(dst));

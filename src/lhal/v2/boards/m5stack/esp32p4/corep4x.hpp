@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../i2c_util.hpp"
+#include "dpi_vsync.hpp"
 
 #include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
@@ -46,6 +47,11 @@ public:
 
     result_t<void> begin()
     {
+        return begin(BoardOptions{});
+    }
+
+    result_t<void> begin(const BoardOptions& options)
+    {
         auto& hal         = getDefaultHal();
         const auto status = detail::ensureDefaultLocalHalResult(hal);
         if (!status.has_value()) {
@@ -54,10 +60,15 @@ public:
             }
             return status;
         }
-        return begin(hal);
+        return begin(hal, options);
     }
 
     result_t<void> begin(Hal& hal)
+    {
+        return begin(hal, BoardOptions{});
+    }
+
+    result_t<void> begin(Hal& hal, const BoardOptions& options)
     {
         const auto status = detail::requireLocalHal(hal);
         if (!status.has_value()) {
@@ -65,6 +76,14 @@ public:
                 std::snprintf(last_error_, sizeof(last_error_), "%s", detail::localHalErrorText(status.error()));
             }
             return status;
+        }
+        if (options.frame_buffer_count > detail::DpiVsyncHelper::kMaxFrameBuffers) {
+            if (hal_ == nullptr) {
+                std::snprintf(last_error_, sizeof(last_error_), "frame_buffer_count=%u exceeds max %u",
+                              static_cast<unsigned>(options.frame_buffer_count),
+                              static_cast<unsigned>(detail::DpiVsyncHelper::kMaxFrameBuffers));
+            }
+            return make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
         end();
         hal_             = &hal;
@@ -77,7 +96,7 @@ public:
             return power;
         }
         touch_state_ = initTouch(hal) ? SlotState::Ready : SlotState::Failed;
-        panel_state_ = initDisplay() ? SlotState::Ready : SlotState::Failed;
+        panel_state_ = initDisplay(options) ? SlotState::Ready : SlotState::Failed;
         if (panel_state_ == SlotState::Ready) display_ = display_device_.handle();
         return {};
     }
@@ -94,18 +113,7 @@ public:
         display_         = {};
         touch_.end();
         touch_int_ok_ = false;
-        display_device_.end();
-        blitter_.reset();
-        ppa_.end();
-        if (dpi_panel_) esp_lcd_panel_del(dpi_panel_);
-        if (dbi_io_) esp_lcd_panel_io_del(dbi_io_);
-        if (dsi_bus_) esp_lcd_del_dsi_bus(dsi_bus_);
-        if (phy_power_) esp_ldo_release_channel(phy_power_);
-        dpi_panel_   = nullptr;
-        dbi_io_      = nullptr;
-        dsi_bus_     = nullptr;
-        phy_power_   = nullptr;
-        framebuffer_ = nullptr;
+        releaseDisplayResources();
         (void)i2c_bus_.close();
         hal_         = nullptr;
         board_id_    = kBoardIdUnknown;
@@ -136,11 +144,44 @@ private:
     esp_lcd_dsi_bus_handle_t dsi_bus_   = nullptr;
     esp_lcd_panel_io_handle_t dbi_io_   = nullptr;
     esp_lcd_panel_handle_t dpi_panel_   = nullptr;
-    void* framebuffer_                  = nullptr;
+    void* framebuffers_[detail::DpiVsyncHelper::kMaxFrameBuffers]{};
+    detail::DpiVsyncHelper dpi_vsync_{};
     EspPpaBlitter ppa_{};
     display::CpuBlitter cpu_blitter_{};
     std::optional<display::FallbackBlitter> blitter_{};
     EspLcdDisplay display_device_{};
+
+    void releaseDisplayResources() noexcept
+    {
+        display_device_.end();
+        blitter_.reset();
+        ppa_.end();
+        bool panel_deleted = true;
+        if (dpi_panel_ != nullptr) {
+            panel_deleted = (esp_lcd_panel_del(dpi_panel_) == ESP_OK);
+            dpi_panel_    = nullptr;
+        }
+        if (panel_deleted) {
+            dpi_vsync_.end();
+        } else {
+            dpi_vsync_.detach();
+        }
+        if (dbi_io_ != nullptr) {
+            (void)esp_lcd_panel_io_del(dbi_io_);
+            dbi_io_ = nullptr;
+        }
+        if (dsi_bus_ != nullptr) {
+            (void)esp_lcd_del_dsi_bus(dsi_bus_);
+            dsi_bus_ = nullptr;
+        }
+        if (phy_power_ != nullptr) {
+            (void)esp_ldo_release_channel(phy_power_);
+            phy_power_ = nullptr;
+        }
+        for (auto& fb : framebuffers_) {
+            fb = nullptr;
+        }
+    }
 
     result_t<void> i2cWrite16Le(i2c::MasterAccessor& device, uint8_t reg, uint16_t value)
     {
@@ -300,8 +341,10 @@ private:
         return true;
     }
 
-    bool initDisplay()
+    bool initDisplay(const BoardOptions& options)
     {
+        const uint8_t fb_count = (options.frame_buffer_count == 0u) ? 1u : options.frame_buffer_count;
+
         esp_ldo_channel_config_t ldo_cfg{};
         ldo_cfg.chan_id    = 3;
         ldo_cfg.voltage_mv = 2500;
@@ -316,6 +359,7 @@ private:
         bus_cfg.lane_bit_rate_mbps = 600;
         if (esp_lcd_new_dsi_bus(&bus_cfg, &dsi_bus_) != ESP_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_new_dsi_bus failed");
+            releaseDisplayResources();
             return false;
         }
 
@@ -325,6 +369,7 @@ private:
         dbi_cfg.lcd_param_bits  = 8;
         if (esp_lcd_new_panel_io_dbi(dsi_bus_, &dbi_cfg, &dbi_io_) != ESP_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_new_panel_io_dbi failed");
+            releaseDisplayResources();
             return false;
         }
 
@@ -338,7 +383,7 @@ private:
 #else
         dpi_cfg.pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565;
 #endif
-        dpi_cfg.num_fbs                        = 1;
+        dpi_cfg.num_fbs                        = fb_count;
         dpi_cfg.video_timing.h_size            = kScreenW;
         dpi_cfg.video_timing.v_size            = kScreenH;
         dpi_cfg.video_timing.hsync_back_porch  = 40;
@@ -352,6 +397,7 @@ private:
 #endif
         if (esp_lcd_new_panel_dpi(dsi_bus_, &dpi_cfg, &dpi_panel_) != ESP_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_new_panel_dpi failed");
+            releaseDisplayResources();
             return false;
         }
 
@@ -386,30 +432,45 @@ private:
         static constexpr uint8_t list2[] = {2, 0x36, 0x01, 1, 0x29, 0};
         static constexpr uint8_t list3[] = {2, 0x35, 0x00, 1, 0x29, 0};
 
-        if (!sendSt7102InitList(list0)) return false;
-        if (!sendSt7102InitList(list1)) return false;
+        if (!sendSt7102InitList(list0) || !sendSt7102InitList(list1)) {
+            releaseDisplayResources();
+            return false;
+        }
         vTaskDelay(pdMS_TO_TICKS(20));
-        if (!sendSt7102InitList(list2)) return false;
+        if (!sendSt7102InitList(list2)) {
+            releaseDisplayResources();
+            return false;
+        }
         vTaskDelay(pdMS_TO_TICKS(20));
-        if (!sendSt7102InitList(list3)) return false;
+        if (!sendSt7102InitList(list3)) {
+            releaseDisplayResources();
+            return false;
+        }
         if (esp_lcd_panel_init(dpi_panel_) != ESP_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "esp_lcd_panel_init failed");
+            releaseDisplayResources();
             return false;
         }
 
-        if (esp_lcd_dpi_panel_get_frame_buffer(dpi_panel_, 1, &framebuffer_) != ESP_OK || framebuffer_ == nullptr) {
-            std::snprintf(last_error_, sizeof(last_error_), "get_frame_buffer(1) failed");
+        if (!detail::DpiVsyncHelper::getFrameBuffers(dpi_panel_, fb_count, framebuffers_)) {
+            std::snprintf(last_error_, sizeof(last_error_), "get_frame_buffer(%u) failed",
+                          static_cast<unsigned>(fb_count));
+            releaseDisplayResources();
             return false;
         }
         constexpr size_t kFbBytes = static_cast<size_t>(kScreenW) * kScreenH * 2u;
-        std::memset(framebuffer_, 0, kFbBytes);
-        (void)esp_cache_msync(framebuffer_, kFbBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
-
         EspPpaBlitterConfig ppa_cfg{};
-        ppa_cfg.addDstRegion(framebuffer_, kFbBytes);
+        for (uint8_t i = 0u; i < fb_count; ++i) {
+            std::memset(framebuffers_[i], 0, kFbBytes);
+            (void)esp_cache_msync(framebuffers_[i], kFbBytes,
+                                  ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+            ppa_cfg.addDstRegion(framebuffers_[i], kFbBytes);
+        }
+
         const lhal_if_v2_status_t pst = ppa_.begin(ppa_cfg);
         if (pst != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "EspPpaBlitter::begin err=%d", static_cast<int>(pst));
+            releaseDisplayResources();
             return false;
         }
 
@@ -417,14 +478,30 @@ private:
                          &variants::frameworks::espidf::display::espPpaFallbackCacheSync);
 
         EspLcdDisplayConfig disp_cfg(dpi_panel_, kScreenW, kScreenH, lhal_if_v2_pixel_format_rgb565_le());
-        disp_cfg.setDirectFb(framebuffer_)
-            .setBlitter(blitter_->handle())
+        if (fb_count >= 2u) {
+            disp_cfg.setFrameBuffers(framebuffers_, fb_count);
+            if (options.vsync_wait) {
+                if (!dpi_vsync_.begin(dpi_panel_)) {
+                    std::snprintf(last_error_, sizeof(last_error_), "DPI VSYNC callback registration failed");
+                    releaseDisplayResources();
+                    return false;
+                }
+                disp_cfg.setUserCtx(&dpi_vsync_)
+                    .setWaitVsyncCb(&detail::DpiVsyncHelper::waitVsync)
+                    .setGetVsyncSeqCb(&detail::DpiVsyncHelper::getVsyncSeq)
+                    .setVsyncGuardEdges((fb_count >= 3u) ? 1u : 2u);
+            }
+        } else {
+            disp_cfg.setDirectFb(framebuffers_[0]);
+        }
+        disp_cfg.setBlitter(blitter_->handle())
             .setBrightness(brightness_)
             .setPanelTransform(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y);
         disp_cfg.allow_transform      = false;
         const lhal_if_v2_status_t dst = display_device_.begin(disp_cfg);
         if (dst != LHAL_IF_V2_OK) {
             std::snprintf(last_error_, sizeof(last_error_), "EspLcdDisplay::begin err=%d", static_cast<int>(dst));
+            releaseDisplayResources();
             return false;
         }
         const auto bl_rc = brightness_.setLevel(kDefaultBacklightLevel);
