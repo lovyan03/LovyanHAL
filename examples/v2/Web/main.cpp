@@ -26,7 +26,7 @@ class WebTouchDevice final : public lhal::v2::input::TouchDevice<WebTouchDevice,
 public:
     lhal_if_v2_status_t begin(uint16_t width, uint16_t height) noexcept
     {
-        lhal_if_v2_touch_info_t info{};
+        lhal_if_v2_touch_panel_info_t info{};
         info.max_x        = static_cast<int32_t>(width - 1u);
         info.max_y        = static_cast<int32_t>(height - 1u);
         info.max_points   = 1u;

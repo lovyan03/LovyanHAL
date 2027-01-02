@@ -65,8 +65,8 @@ public:
         if (status != LHAL_IF_V2_OK) return status;
         delayMs(5u);
 
-        uint32_t caps = LHAL_IF_V2_TOUCH_CAP_TRACKING_ID;
-        if (cfg.max_points > 1u) caps |= LHAL_IF_V2_TOUCH_CAP_MULTI_TOUCH;
+        uint32_t caps = LHAL_IF_V2_TOUCH_PANEL_CAP_TRACKING_ID;
+        if (cfg.max_points > 1u) caps |= LHAL_IF_V2_TOUCH_PANEL_CAP_MULTI_TOUCH;
         return TouchDevice::begin({cfg.min_x, cfg.max_x, cfg.min_y, cfg.max_y, caps, cfg.max_points, 1u, 1u, 0u},
                                   cfg.axis);
     }

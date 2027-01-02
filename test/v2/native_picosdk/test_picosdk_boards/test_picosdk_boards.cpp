@@ -390,10 +390,10 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2InitOrderPinsTouchAndEnd)
     EXPECT_STREQ(board.name(), "Waveshare RP2350-Touch-LCD-2");
     EXPECT_EQ(board.boardId(), lhal::v2::boards::kBoardIdUnknown);
     EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Ready);
-    EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::Ready);
+    EXPECT_EQ(board.touchPanelState(), lhal::v2::boards::SlotState::Ready);
     EXPECT_EQ(board.displayCount(), 1u);
     EXPECT_EQ(board.brightnessCount(), 1u);
-    EXPECT_EQ(board.touchCount(), 1u);
+    EXPECT_EQ(board.touchPanelCount(), 1u);
     EXPECT_EQ(claimedDmaChannelCount(), 1u);
 
     // Pin assignments verified on fake GPIO against schematic literals.
@@ -460,7 +460,7 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2InitOrderPinsTouchAndEnd)
     g_tl.i2c_slave.ty         = 200u;
     lhal_if_v2_touch_point_t pt{};
     lhal_if_v2_touch_frame_t frame{};
-    ASSERT_EQ(board.touch(0u).read(&pt, 1u, frame), LHAL_IF_V2_OK);
+    ASSERT_EQ(board.touchPanel(0u).read(&pt, 1u, frame), LHAL_IF_V2_OK);
     ASSERT_EQ(frame.count, 1u);
     EXPECT_EQ(pt.x, 120);
     EXPECT_EQ(pt.y, 200);
@@ -468,9 +468,9 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2InitOrderPinsTouchAndEnd)
     // end() turns backlight off and releases pins + DMA.
     board.end();
     EXPECT_EQ(board.displayCount(), 0u);
-    EXPECT_EQ(board.touchCount(), 0u);
+    EXPECT_EQ(board.touchPanelCount(), 0u);
     EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::NotStarted);
-    EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::NotStarted);
+    EXPECT_EQ(board.touchPanelState(), lhal::v2::boards::SlotState::NotStarted);
     EXPECT_EQ(claimedDmaChannelCount(), 0u);
     EXPECT_FALSE(pins[Board::kPinBl].out_level);
     EXPECT_TRUE(pins[Board::kPinBl].dir_out);  // driven off, not floating
@@ -485,7 +485,7 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2FailureHandling)
 {
     using Board = lhal::v2::boards::waveshare::Rp2350TouchLcd2;
 
-    // 1) Touch NACK: display stays Ready and usable, touchState is Failed.
+    // 1) Touch NACK: display stays Ready and usable, touchPanelState is Failed.
     resetAll(Board::kPinDc, Board::kPinRst, Board::kPinBl, /*enable_i2c_slave=*/false);
     {
         lhal::v2::Hal hal{};
@@ -494,8 +494,8 @@ TEST(PicoSdkBoards, Rp2350TouchLcd2FailureHandling)
         ASSERT_TRUE(board.begin(hal).has_value());
         EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Ready);
         EXPECT_EQ(board.displayCount(), 1u);
-        EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::Failed);
-        EXPECT_EQ(board.touchCount(), 0u);
+        EXPECT_EQ(board.touchPanelState(), lhal::v2::boards::SlotState::Failed);
+        EXPECT_EQ(board.touchPanelCount(), 0u);
         const lhal_if_v2_image_rect_t r{0, 0, 8, 8};
         EXPECT_EQ(board.display(0u).fillRect(r, 0x00F8u), LHAL_IF_V2_OK);
         board.end();
@@ -555,7 +555,7 @@ TEST(PicoSdkBoards, PicoSystemInitOrderPinsButtonsAndEnd)
     EXPECT_STREQ(board.name(), "Pimoroni PicoSystem");
     EXPECT_EQ(board.boardId(), lhal::v2::boards::kBoardIdUnknown);
     EXPECT_EQ(board.panelState(), lhal::v2::boards::SlotState::Ready);
-    EXPECT_EQ(board.touchState(), lhal::v2::boards::SlotState::NotStarted);
+    EXPECT_EQ(board.touchPanelState(), lhal::v2::boards::SlotState::NotStarted);
     EXPECT_EQ(board.displayCount(), 1u);
     EXPECT_EQ(board.brightnessCount(), 1u);
     EXPECT_EQ(claimedDmaChannelCount(), 1u);

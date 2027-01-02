@@ -56,8 +56,9 @@ public:
         _observed        = false;
         _last_had_active = false;
 
-        uint32_t caps = LHAL_IF_V2_TOUCH_CAP_TRACKING_ID | LHAL_IF_V2_TOUCH_CAP_SIZE | LHAL_IF_V2_TOUCH_CAP_PRESSURE;
-        if (cfg.max_points > 1u) caps |= LHAL_IF_V2_TOUCH_CAP_MULTI_TOUCH;
+        uint32_t caps = LHAL_IF_V2_TOUCH_PANEL_CAP_TRACKING_ID | LHAL_IF_V2_TOUCH_PANEL_CAP_SIZE |
+                        LHAL_IF_V2_TOUCH_PANEL_CAP_PRESSURE;
+        if (cfg.max_points > 1u) caps |= LHAL_IF_V2_TOUCH_PANEL_CAP_MULTI_TOUCH;
         return TouchDevice::begin({cfg.min_x, cfg.max_x, cfg.min_y, cfg.max_y, caps, cfg.max_points, 255u, 255u, 0u},
                                   cfg.axis);
     }

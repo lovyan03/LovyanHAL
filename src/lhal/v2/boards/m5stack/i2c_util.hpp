@@ -5,6 +5,7 @@
 #include "../board_support.hpp"
 #include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/hal_core.hpp>
+#include <lhal/v2/hal/runtime/runtime.hpp>
 #include <lhal/v2/hal/spi/spi.hpp>
 
 #include <cstdio>
@@ -24,11 +25,56 @@ struct ChipId {
     uint8_t address, reg, expected;
 };
 
+/// If no caller already owns the I2C bus on `(sda, scl)`, verify that both lines
+/// can idle High under internal pull-up before starting the hardware I2C master.
+/// On other boards sharing the same MCU (e.g. CoreP4X vs Tab5 on ESP32-P4), the
+/// candidate's I2C pins may be held Low by unpowered or non-I2C circuits, causing
+/// hardware I2C probes to time out (`Indeterminate`) instead of returning `I2C_NO_ACK`.
+/// Returns `Match` to proceed with I2C probing, `NoMatch` if either line is stuck Low,
+/// or `Indeterminate` on HAL/GPIO error.
+inline ProbeResult checkI2cLinesIdleBeforeProbe(Hal& hal, types::gpio_number_t sda_pin,
+                                                types::gpio_number_t scl_pin) noexcept
+{
+    const auto bus_cfg = i2c::BusConfig{}.setPinSda(sda_pin).setPinScl(scl_pin);
+    auto tracked       = hal.I2C.acquireTracked(bus_cfg);
+    if (!tracked.has_value()) {
+        // INVALID_STATE means the caller already owns an open bus on these pins;
+        // do not touch GPIO and let acquireOpen() borrow it.
+        return (tracked.error() == error::error_t::INVALID_STATE) ? ProbeResult::Match : ProbeResult::Indeterminate;
+    }
+    if (!tracked.value().created) {
+        return ProbeResult::Match;
+    }
+    if (!hal.I2C.close(tracked.value().handle).has_value()) {
+        return ProbeResult::Indeterminate;
+    }
+    auto sda = hal.Gpio.tryGetPin(sda_pin);
+    auto scl = hal.Gpio.tryGetPin(scl_pin);
+    if (!sda.has_value() || !scl.has_value()) {
+        return ProbeResult::Indeterminate;
+    }
+    const bool cfg_ok = sda->setMode(types::gpio_mode_t::InputPullup).has_value() &&
+                        scl->setMode(types::gpio_mode_t::InputPullup).has_value();
+    bool idle_high = false;
+    if (cfg_ok) {
+        runtime::delayMs(1u);
+        idle_high = sda->read() && scl->read();
+    }
+    (void)sda->setMode(types::gpio_mode_t::Input);
+    (void)scl->setMode(types::gpio_mode_t::Input);
+    if (!cfg_ok) {
+        return ProbeResult::Indeterminate;
+    }
+    return idle_high ? ProbeResult::Match : ProbeResult::NoMatch;
+}
+
 template <size_t N>
 ProbeResult probeIds(Hal& hal, types::gpio_number_t sda, types::gpio_number_t scl, uint32_t freq,
                      const ChipId (&ids)[N]) noexcept
 {
     if (!detail::requireLocalHal(hal).has_value()) return ProbeResult::Indeterminate;
+    const auto line_check = checkI2cLinesIdleBeforeProbe(hal, sda, scl);
+    if (line_check != ProbeResult::Match) return line_check;
     // Identical configurations may share a registry entry owned by another caller.
     auto acquired = hal.I2C.acquireOpen(i2c::BusConfig{}.setPinSda(sda).setPinScl(scl));
     if (!acquired.has_value()) return ProbeResult::Indeterminate;

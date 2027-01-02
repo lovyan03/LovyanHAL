@@ -240,7 +240,7 @@ inline bool enterHwFast(StateT* st, const spi::MasterAccessConfig& cfg)
         SPI_USR_MOSI | ((cfg.spi_mode == Mode::Mode1 || cfg.spi_mode == Mode::Mode2) ? SPI_CK_OUT_EDGE : 0u);
     const uint32_t pin =
         ((static_cast<uint8_t>(cfg.spi_mode) & 2u) ? SPI_CK_IDLE_EDGE : 0u) | SPI_CS0_DIS | SPI_CS1_DIS | SPI_CS2_DIS;
-    const uint32_t clkdiv = freqToClockDiv(cfg.freq);
+    const uint32_t clkdiv = cachedFreqToClockDiv(st, cfg.freq);
     *st->user_reg         = user;
     *st->hw.user1_reg     = 0u;
     *st->hw.user2_reg     = 0u;

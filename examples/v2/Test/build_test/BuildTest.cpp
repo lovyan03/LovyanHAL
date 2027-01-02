@@ -331,7 +331,7 @@ static void checkDisplayBoardsAndTouch()
     (void)sizeof(lhal_bt::display::StripSession);
     (void)sizeof(lhal_bt::display::StripSessionConfig);
     (void)sizeof(lhal_bt::boards::m5stack::AutoBoard);
-    (void)sizeof(lhal_bt::input::TouchHandle);
+    (void)sizeof(lhal_bt::input::TouchPanelHandle);
 
     if (kExecuteChecks) {
         auto cfg    = lhal_bt::display::SpiPanelConfig::withDcPin(27, 320u, 240u).setPinBl(32).setBgrOrder(true);
@@ -359,9 +359,10 @@ static void checkDisplayBoardsAndTouch()
         // including EspLcdDisplay and EspPpaBlitter on esp32p4.
         lhal_bt::boards::m5stack::AutoBoard board;
         (void)board.begin();
+        (void)board.begin(lhal_bt::boards::BoardOptions{}.setFrameBufferCount(3u).setVsyncWait(true));
         if (board.begin(lhal_bt::Lovyan_Hal) == lhal_bt::boards::AutoDetectStatus::Ok) {
             auto panel = board.display(0);
-            auto touch = board.touchForDisplay(0);
+            auto touch = board.touchPanelForDisplay(0);
             if (panel.valid()) {
                 (void)panel.fillRect({0, 0, 8, 8}, 0u, 0u);
                 (void)panel.flush();

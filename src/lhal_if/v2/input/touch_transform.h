@@ -82,6 +82,64 @@ static inline lhal_if_v2_status_t lhal_if_v2_touch_rotate(lhal_if_v2_touch_point
     p->y = (int32_t)y;
     return LHAL_IF_V2_OK;
 }
+
+/* Transform flag bits matching LHAL_IF_V2_DISPLAY_TRANSFORM_* (without
+ * depending on image/display.h). The bit layout matches, while the fixed
+ * application order of lhal_if_v2_touch_apply_transform() is defined below. */
+enum {
+    LHAL_IF_V2_TOUCH_TRANSFORM_NONE     = 0x00u,
+    LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY  = (1u << 0),
+    LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X = (1u << 1),
+    LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y = (1u << 2)
+};
+
+/* Apply swap/mirror transform flags to natural integer point (x, y) using
+ * natural display dimensions (width, height).
+ *
+ * Order: SWAP_XY first (swapping x/y and width/height), then MIRROR_X and
+ * MIRROR_Y against the resulting logical dimensions. This matches
+ * lhal_if_v2_touch_rotate() for:
+ *   - 0 deg   = NONE
+ *   - 90 deg  = SWAP_XY | MIRROR_X
+ *   - 180 deg = MIRROR_X | MIRROR_Y
+ *   - 270 deg = SWAP_XY | MIRROR_Y
+ *
+ * When combining SWAP_XY with a single MIRROR bit against a display backend
+ * whose hardware mirroring operates on natural axes instead of logical axes,
+ * adjust the MIRROR_X / MIRROR_Y mapping at the call site.
+ *
+ * LHAL_IF_V2_OK updates the point in place. LHAL_IF_V2_INVALID_ARGUMENT
+ * (null point, nonpositive dimensions, or unknown transform bits) and
+ * LHAL_IF_V2_BUFFER_OVERFLOW (result outside int32_t) leave it unchanged. */
+static inline lhal_if_v2_status_t lhal_if_v2_touch_apply_transform(lhal_if_v2_touch_point_t* p, int32_t width,
+                                                                   int32_t height, uint32_t transform_flags)
+{
+    const uint32_t kAll =
+        LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY | LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X | LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y;
+    if (!p || width <= 0 || height <= 0 || (transform_flags & ~kAll) != 0u) return LHAL_IF_V2_INVALID_ARGUMENT;
+    int64_t x     = p->x;
+    int64_t y     = p->y;
+    int64_t out_w = width;
+    int64_t out_h = height;
+    if ((transform_flags & LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY) != 0u) {
+        const int64_t tmp_xy = x;
+        x                    = y;
+        y                    = tmp_xy;
+        const int64_t tmp_wh = out_w;
+        out_w                = out_h;
+        out_h                = tmp_wh;
+    }
+    if ((transform_flags & LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X) != 0u) {
+        x = out_w - 1 - x;
+    }
+    if ((transform_flags & LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y) != 0u) {
+        y = out_h - 1 - y;
+    }
+    if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX) return LHAL_IF_V2_BUFFER_OVERFLOW;
+    p->x = (int32_t)x;
+    p->y = (int32_t)y;
+    return LHAL_IF_V2_OK;
+}
 #ifdef __cplusplus
 }
 #endif

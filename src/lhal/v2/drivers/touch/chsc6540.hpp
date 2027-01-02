@@ -53,7 +53,7 @@ public:
         }
         _observed           = false;
         _last_had_active    = false;
-        const uint32_t caps = (cfg.max_points > 1u) ? LHAL_IF_V2_TOUCH_CAP_MULTI_TOUCH : 0u;
+        const uint32_t caps = (cfg.max_points > 1u) ? LHAL_IF_V2_TOUCH_PANEL_CAP_MULTI_TOUCH : 0u;
         return TouchDevice::begin({cfg.min_x, cfg.max_x, cfg.min_y, cfg.max_y, caps, cfg.max_points, 1u, 1u, 0u},
                                   cfg.axis);
     }

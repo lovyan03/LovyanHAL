@@ -47,8 +47,8 @@ public:
                     runtime::delayMs(20);
             }
         }
-        uint32_t caps = LHAL_IF_V2_TOUCH_CAP_TRACKING_ID | LHAL_IF_V2_TOUCH_CAP_RELEASE_POINT;
-        if (cfg.max_points > 1) caps |= LHAL_IF_V2_TOUCH_CAP_MULTI_TOUCH;
+        uint32_t caps = LHAL_IF_V2_TOUCH_PANEL_CAP_TRACKING_ID | LHAL_IF_V2_TOUCH_PANEL_CAP_RELEASE_POINT;
+        if (cfg.max_points > 1) caps |= LHAL_IF_V2_TOUCH_PANEL_CAP_MULTI_TOUCH;
         return TouchDevice::begin({cfg.min_x, cfg.max_x, cfg.min_y, cfg.max_y, caps, cfg.max_points, 1, 1, 0},
                                   cfg.axis);
     }

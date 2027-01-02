@@ -35,6 +35,11 @@ public:
 
     AutoDetectStatus begin()
     {
+        return begin(BoardOptions{});
+    }
+
+    AutoDetectStatus begin(const BoardOptions& options)
+    {
         auto& hal = getDefaultHal();
         if (start_ && bound_hal_ != &hal) {
             return rejectBeforeRestart(AutoDetectStatus::UnsupportedBinding, "Board cannot switch to a different HAL");
@@ -44,10 +49,15 @@ public:
             return rejectHalBinding(status.error());
         }
         end();
-        return beginBound(hal);
+        return beginBound(hal, options);
     }
 
     AutoDetectStatus begin(Hal& hal)
+    {
+        return begin(hal, BoardOptions{});
+    }
+
+    AutoDetectStatus begin(Hal& hal, const BoardOptions& options)
     {
         const auto status = detail::requireLocalHal(hal);
         if (!status.has_value()) {
@@ -57,7 +67,7 @@ public:
             return rejectBeforeRestart(AutoDetectStatus::UnsupportedBinding, "Board cannot switch to a different HAL");
         }
         end();
-        return beginBound(hal);
+        return beginBound(hal, options);
     }
 
     void end() noexcept
@@ -106,25 +116,25 @@ public:
     {
         return devices_ ? devices_->brightnessForDisplay(i) : display::BrightnessHandle{};
     }
-    size_t touchCount() const noexcept
+    size_t touchPanelCount() const noexcept
     {
-        return devices_ ? devices_->touchCount() : 0;
+        return devices_ ? devices_->touchPanelCount() : 0;
     }
-    auto touch(size_t i) const noexcept
+    auto touchPanel(size_t i) const noexcept
     {
-        return devices_ ? devices_->touch(i) : lhal_if::v2::TouchHandle{};
+        return devices_ ? devices_->touchPanel(i) : lhal_if::v2::TouchPanelHandle{};
     }
-    auto touchForDisplay(size_t i) const noexcept
+    auto touchPanelForDisplay(size_t i) const noexcept
     {
-        return devices_ ? devices_->touchForDisplay(i) : lhal_if::v2::TouchHandle{};
+        return devices_ ? devices_->touchPanelForDisplay(i) : lhal_if::v2::TouchPanelHandle{};
     }
     SlotState panelState() const noexcept
     {
         return devices_ ? devices_->panelState() : SlotState::NotStarted;
     }
-    SlotState touchState() const noexcept
+    SlotState touchPanelState() const noexcept
     {
-        return devices_ ? devices_->touchState() : SlotState::NotStarted;
+        return devices_ ? devices_->touchPanelState() : SlotState::NotStarted;
     }
     const char* lastError() const noexcept
     {
@@ -151,7 +161,15 @@ public:
     }
 
 private:
-    using Start = bool (*)(AutoBoard&, Hal&);
+    template <class B, class = void>
+    struct HasBeginWithOptions : std::false_type {};
+
+    template <class B>
+    struct HasBeginWithOptions<
+        B, std::void_t<decltype(std::declval<B&>().begin(std::declval<Hal&>(), std::declval<const BoardOptions&>()))>>
+        : std::true_type {};
+
+    using Start = bool (*)(AutoBoard&, Hal&, const BoardOptions&);
     AutoDetectStatus rejectBeforeRestart(AutoDetectStatus st, const char* reason) noexcept
     {
         error_reason_ = reason;
@@ -166,7 +184,7 @@ private:
                                                              : AutoDetectStatus::NotConnected;
         return rejectBeforeRestart(st, detail::localHalErrorText(err));
     }
-    AutoDetectStatus beginBound(Hal& hal)
+    AutoDetectStatus beginBound(Hal& hal, const BoardOptions& options)
     {
         error_reason_ = nullptr;
         if (!start_) {
@@ -180,7 +198,7 @@ private:
             start_     = selected;
             bound_hal_ = &hal;
         }
-        return status_ = start_(*this, hal) ? AutoDetectStatus::Ok : AutoDetectStatus::InitFailed;
+        return status_ = start_(*this, hal, options) ? AutoDetectStatus::Ok : AutoDetectStatus::InitFailed;
     }
     template <class B>
     static void probe(Hal& hal, size_t& matches, bool& uncertain, Start& selected)
@@ -189,7 +207,7 @@ private:
         if (result == ProbeResult::Indeterminate) uncertain = true;
         if (result != ProbeResult::Match) return;
         ++matches;
-        selected = [](AutoBoard& self, Hal& h) {
+        selected = [](AutoBoard& self, Hal& h, const BoardOptions& options) {
             auto* board   = ::new (self.storage_) B{};
             self.devices_ = board;
             self.destroy_ = [](BoardDevices* p) {
@@ -197,8 +215,14 @@ private:
                 b->end();
                 b->~B();
             };
-            const bool ok = board->begin(h).has_value();
-            self.name_    = board->name();
+            bool ok = false;
+            if constexpr (HasBeginWithOptions<B>::value) {
+                ok = board->begin(h, options).has_value();
+            } else {
+                (void)options;
+                ok = board->begin(h).has_value();
+            }
+            self.name_ = board->name();
             return ok;
         };
     }

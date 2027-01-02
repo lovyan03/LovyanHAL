@@ -131,8 +131,10 @@ public:
                 end();
                 return static_cast<lhal_if_v2_status_t>(pin.error());
             }
-            _bl_pin = *pin;
-            _has_bl = true;
+            _bl_pin   = *pin;
+            _has_bl   = true;
+            _bl_level = 65535u;
+            _bl_token = lhal::v2::display::nextToken();
             (void)_bl_pin.write(_bl_active_high);
         }
 
@@ -192,15 +194,17 @@ public:
         ecfg.temp_alloc_max_bytes = cfg.temp_alloc_max_bytes;
         ecfg.allow_transform      = lhal::v2::display::detail::supportsPanelTransform(cfg);
         ecfg.wait_done_cb         = &EspLcdSpiDisplay::waitDone;
-        ecfg.set_brightness_cb    = _has_bl ? &EspLcdSpiDisplay::setBrightness : nullptr;
-        ecfg.write_from_cb        = &EspLcdSpiDisplay::writeFrom;
-        ecfg.fill_from_cb         = &EspLcdSpiDisplay::fillFrom;
-        ecfg.user_ctx             = this;
-        _allocator                = resources.allocator;
-        _max_face_bytes           = (cfg.temp_alloc_max_bytes < max_transfer) ? cfg.temp_alloc_max_bytes : max_transfer;
-        _offset_x                 = cfg.offset_x;
-        _offset_y                 = cfg.offset_y;
-        _pixel_bytes              = cfg.native_format->bytes_per_pixel;
+        if (_has_bl) {
+            ecfg.setBrightness(lhal::v2::display::BrightnessHandle{this, &kBlOps, _bl_token});
+        }
+        ecfg.write_from_cb = &EspLcdSpiDisplay::writeFrom;
+        ecfg.fill_from_cb  = &EspLcdSpiDisplay::fillFrom;
+        ecfg.user_ctx      = this;
+        _allocator         = resources.allocator;
+        _max_face_bytes    = (cfg.temp_alloc_max_bytes < max_transfer) ? cfg.temp_alloc_max_bytes : max_transfer;
+        _offset_x          = cfg.offset_x;
+        _offset_y          = cfg.offset_y;
+        _pixel_bytes       = cfg.native_format->bytes_per_pixel;
 
         const lhal_if_v2_status_t st = _esp_disp.begin(ecfg);
         if (st != LHAL_IF_V2_OK) {
@@ -248,6 +252,8 @@ public:
         if (_has_bl) {
             (void)_bl_pin.write(!_bl_active_high);
         }
+        _bl_token  = 0u;
+        _bl_level  = 0u;
         _has_bl    = false;
         _allocator = nullptr;
         _resources_lifetime.reset();
@@ -456,36 +462,57 @@ private:
         return (xSemaphoreTake(self->_done_sem, ticks) == pdTRUE) ? LHAL_IF_V2_OK : LHAL_IF_V2_TIMEOUT_ERROR;
     }
 
-    static lhal_if_v2_status_t setBrightness(void* user_ctx, uint16_t level) noexcept
+    static lhal_if_v2_status_t blSetLevel(void* ctx, uint64_t token, uint16_t level) noexcept
     {
-        auto* self = static_cast<EspLcdSpiDisplay*>(user_ctx);
-        if (self == nullptr || !self->_has_bl) {
-            return LHAL_IF_V2_UNSUPPORTED;
+        auto* self = static_cast<EspLcdSpiDisplay*>(ctx);
+        if (self == nullptr || !self->_has_bl || self->_bl_token == 0u || self->_bl_token != token) {
+            return LHAL_IF_V2_CLOSED;
         }
         const bool on = (level > 0u) ? self->_bl_active_high : !self->_bl_active_high;
         self->_bl_pin.write(on);
+        self->_bl_level = level;
         return LHAL_IF_V2_OK;
     }
 
-    Mode _mode = Mode::None;
+    static lhal_if_v2_status_t blGetLevel(void* ctx, uint64_t token, uint16_t* out_level) noexcept
+    {
+        auto* self = static_cast<EspLcdSpiDisplay*>(ctx);
+        if (self == nullptr || !self->_has_bl || self->_bl_token == 0u || self->_bl_token != token) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (out_level == nullptr) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        *out_level = self->_bl_level;
+        return LHAL_IF_V2_OK;
+    }
+
+    static constexpr lhal::v2::display::BrightnessOps kBlOps = {
+        &EspLcdSpiDisplay::blSetLevel,
+        &EspLcdSpiDisplay::blGetLevel,
+    };
+
     EspLcdDisplay _esp_disp{};
     lhal::v2::display::PortableSpiDisplay _portable{};
+    bus::BusHandleToken _wire_token{};
+    uint64_t _bl_token                   = 0u;
     esp_lcd_panel_io_handle_t _io_handle = nullptr;
     esp_lcd_panel_handle_t _panel_handle = nullptr;
     SemaphoreHandle_t _done_sem          = nullptr;
     gpio::Pin _bl_pin{};
-    bool _has_bl         = false;
-    bool _bl_active_high = true;
-    bus::BusHandleToken _wire_token{};
-    bool _wire_retained           = false;
     memory::Allocator* _allocator = nullptr;
     size_t _max_face_bytes        = 0u;
-    uint16_t _offset_x            = 0u;
-    uint16_t _offset_y            = 0u;
-    uint8_t _pixel_bytes          = 0u;
-    types::gpio_number_t _pin_cs  = -1;
-    types::gpio_number_t _pin_dc  = -1;
     std::shared_ptr<void> _resources_lifetime;  // the bus domain's resources, while held
+    uint16_t _offset_x           = 0u;
+    uint16_t _offset_y           = 0u;
+    uint16_t _bl_level           = 0u;
+    types::gpio_number_t _pin_cs = -1;
+    types::gpio_number_t _pin_dc = -1;
+    Mode _mode                   = Mode::None;
+    bool _has_bl                 = false;
+    bool _bl_active_high         = true;
+    bool _wire_retained          = false;
+    uint8_t _pixel_bytes         = 0u;
 };
 
 }  // namespace lhal::v2::variants::frameworks::espidf::display

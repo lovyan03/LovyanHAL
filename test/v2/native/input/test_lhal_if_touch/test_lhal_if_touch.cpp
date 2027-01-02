@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MIT
 #include <gtest/gtest.h>
 #include <lhal/v2/hal/input/touch.hpp>
+#include <lhal_if/v2/image/display.h>
 #include <lhal_if/v2/input/touch_transform.h>
 #include "support/gtest_watchdog.hpp"
 
-extern "C" lhal_if_v2_status_t touch_c11_probe(lhal_if_v2_touch_handle_t);
+extern "C" lhal_if_v2_status_t touch_c11_probe(lhal_if_v2_touch_panel_handle_t);
 
 namespace {
 using namespace lhal::v2::input;
-constexpr lhal_if_v2_touch_info_t info{-10, 30, 100, 199, LHAL_IF_V2_TOUCH_CAP_MULTI_TOUCH, 2, 1, 1, 0};
+constexpr lhal_if_v2_touch_panel_info_t info{-10, 30, 100, 199, LHAL_IF_V2_TOUCH_PANEL_CAP_MULTI_TOUCH, 2, 1, 1, 0};
 
 struct Panel : TouchDevice<Panel, 2> {
-    lhal_if_v2_touch_info_t _info{};  // Deliberately hide the base member.
+    lhal_if_v2_touch_panel_info_t _info{};  // Deliberately hide the base member.
     uint16_t size              = 1;
     uint16_t flags             = 0;
     uint16_t last_capacity     = 0;
@@ -56,15 +57,15 @@ struct Powered : TouchDevice<Powered, 1> {
     }
     const void* queryExtRaw(uint32_t id) noexcept
     {
-        static constexpr lhal_if_v2_touch_ext_power_t power{setPower, sleep};
-        return id == LHAL_IF_V2_TOUCH_EXT_POWER ? &power : nullptr;
+        static constexpr lhal_if_v2_touch_panel_ext_power_t power{setPower, sleep};
+        return id == LHAL_IF_V2_TOUCH_PANEL_EXT_POWER ? &power : nullptr;
     }
 };
 
 class Touch : public testing::Test {
 protected:
     Panel a;
-    TouchHandle h;
+    TouchPanelHandle h;
     lhal_if_v2_touch_point_t p[2]{};
     lhal_if_v2_touch_frame_t f{};
     void SetUp() override
@@ -97,7 +98,7 @@ TEST_F(Touch, Lifecycle)
 {
     Panel b;
     EXPECT_FALSE(b.handle());
-    EXPECT_FALSE(TouchHandle{});
+    EXPECT_FALSE(TouchPanelHandle{});
     for (auto bad : {0, 3, 4, 5}) {
         auto i = info;
         if (bad == 4)
@@ -131,7 +132,7 @@ TEST_F(Touch, Lifecycle)
 
 TEST_F(Touch, ScaleReferences)
 {
-    constexpr uint32_t size = LHAL_IF_V2_TOUCH_CAP_SIZE, pressure = LHAL_IF_V2_TOUCH_CAP_PRESSURE;
+    constexpr uint32_t size = LHAL_IF_V2_TOUCH_PANEL_CAP_SIZE, pressure = LHAL_IF_V2_TOUCH_PANEL_CAP_PRESSURE;
     struct Case {
         uint32_t caps;
         uint16_t max_size, max_pressure;
@@ -153,7 +154,7 @@ TEST_F(Touch, ScaleReferences)
         EXPECT_EQ(static_cast<bool>(b.handle()), c.ok);
         if (!c.ok) continue;
         // The declared scale is reported as given, never normalized.
-        lhal_if_v2_touch_info_t out{};
+        lhal_if_v2_touch_panel_info_t out{};
         ASSERT_EQ(b.handle().getInfo(out), LHAL_IF_V2_OK);
         EXPECT_EQ(out.max_size, c.max_size);
         EXPECT_EQ(out.max_pressure, c.max_pressure);
@@ -170,7 +171,7 @@ TEST_F(Touch, Extensions)
     Powered b;
     auto i       = info;
     i.max_points = 1;
-    i.caps       = LHAL_IF_V2_TOUCH_CAP_POWER;
+    i.caps       = LHAL_IF_V2_TOUCH_PANEL_CAP_POWER;
     ASSERT_EQ(b.begin(i), LHAL_IF_V2_OK);
     auto handle       = b.handle();
     const auto* power = handle.extPower();
@@ -211,10 +212,10 @@ TEST_F(Touch, Extensions)
     ops.query_ext = nullptr;
     auto raw      = h.raw();
     raw.ops       = &ops;
-    EXPECT_TRUE(TouchHandle{raw});
-    EXPECT_EQ(TouchHandle{raw}.extPower(), nullptr);
+    EXPECT_TRUE(TouchPanelHandle{raw});
+    EXPECT_EQ(TouchPanelHandle{raw}.extPower(), nullptr);
     ops.read = nullptr;
-    EXPECT_FALSE(TouchHandle{raw});
+    EXPECT_FALSE(TouchPanelHandle{raw});
 }
 
 TEST_F(Touch, ConfiguredCapacity)
@@ -255,7 +256,7 @@ TEST_F(Touch, InvalidBackendStatus)
 TEST_F(Touch, ShrinkAndReplay)
 {
     auto i = info;
-    i.caps |= LHAL_IF_V2_TOUCH_CAP_HOVER | LHAL_IF_V2_TOUCH_CAP_RELEASE_POINT;
+    i.caps |= LHAL_IF_V2_TOUCH_PANEL_CAP_HOVER | LHAL_IF_V2_TOUCH_PANEL_CAP_RELEASE_POINT;
     ASSERT_EQ(a.begin(i), LHAL_IF_V2_OK);
     h = a.handle();
     ASSERT_EQ(h.read(p, 2, f), LHAL_IF_V2_OK);
@@ -426,6 +427,88 @@ TEST(TouchTransform, Overflow)
     EXPECT_EQ(point.x, INT32_MIN);
     m.shift = 32;
     EXPECT_EQ(lhal_if_v2_touch_apply_affine(&m, &point), LHAL_IF_V2_INVALID_ARGUMENT);
+}
+TEST(TouchTransform, ApplyTransformFlags)
+{
+    static_assert(LHAL_IF_V2_TOUCH_TRANSFORM_NONE == LHAL_IF_V2_DISPLAY_TRANSFORM_NONE);
+    static_assert(LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY == LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY);
+    static_assert(LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X == LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X);
+    static_assert(LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y == LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y);
+
+    constexpr int32_t w = 20;
+    constexpr int32_t h = 10;
+    const lhal_if_v2_touch_point_t base{3, 2, 7, 1, 1, 0};
+    struct Case {
+        uint32_t flags;
+        int32_t x;
+        int32_t y;
+    };
+    for (auto c : {
+             Case{LHAL_IF_V2_TOUCH_TRANSFORM_NONE, 3, 2},
+             Case{LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY, 2, 3},
+             Case{LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X, 16, 2},
+             Case{LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y, 3, 7},
+             Case{LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY | LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X, 7, 3},
+             Case{LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY | LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y, 2, 16},
+             Case{LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X | LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y, 16, 7},
+             Case{LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY | LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X |
+                      LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y,
+                  7, 16},
+         }) {
+        auto q = base;
+        ASSERT_EQ(lhal_if_v2_touch_apply_transform(&q, w, h, c.flags), LHAL_IF_V2_OK);
+        EXPECT_EQ(q.x, c.x);
+        EXPECT_EQ(q.y, c.y);
+        EXPECT_EQ(q.id, 7);
+    }
+
+    // Matches lhal_if_v2_touch_rotate() for 0/90/180/270 degrees.
+    struct RotCase {
+        uint16_t deg;
+        uint32_t flags;
+    };
+    for (auto rc : {
+             RotCase{0u, LHAL_IF_V2_TOUCH_TRANSFORM_NONE},
+             RotCase{90u, LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY | LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X},
+             RotCase{180u, LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X | LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y},
+             RotCase{270u, LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY | LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y},
+         }) {
+        for (auto pt :
+             {base, lhal_if_v2_touch_point_t{0, 0, 1, 1, 1, 0}, lhal_if_v2_touch_point_t{w - 1, h - 1, 2, 1, 1, 0}}) {
+            auto r = pt;
+            auto t = pt;
+            ASSERT_EQ(lhal_if_v2_touch_rotate(&r, w, h, rc.deg), LHAL_IF_V2_OK);
+            ASSERT_EQ(lhal_if_v2_touch_apply_transform(&t, w, h, rc.flags), LHAL_IF_V2_OK);
+            EXPECT_EQ(t.x, r.x);
+            EXPECT_EQ(t.y, r.y);
+        }
+    }
+
+    // Errors leave point unchanged.
+    auto p_err = base;
+    EXPECT_EQ(lhal_if_v2_touch_apply_transform(nullptr, w, h, 0u), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(lhal_if_v2_touch_apply_transform(&p_err, 0, h, 0u), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(lhal_if_v2_touch_apply_transform(&p_err, w, -1, 0u), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(lhal_if_v2_touch_apply_transform(&p_err, w, h, 1u << 3), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_EQ(p_err.x, base.x);
+    EXPECT_EQ(p_err.y, base.y);
+
+    lhal_if_v2_touch_point_t p_ovf{INT32_MIN, 0, 0, 0, 0, 0};
+    EXPECT_EQ(lhal_if_v2_touch_apply_transform(&p_ovf, w, h, LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X),
+              LHAL_IF_V2_BUFFER_OVERFLOW);
+    EXPECT_EQ(p_ovf.x, INT32_MIN);
+
+    lhal_if_v2_touch_point_t p_ovf_y{0, INT32_MIN, 0, 0, 0, 0};
+    EXPECT_EQ(lhal_if_v2_touch_apply_transform(&p_ovf_y, w, h, LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y),
+              LHAL_IF_V2_BUFFER_OVERFLOW);
+    EXPECT_EQ(p_ovf_y.y, INT32_MIN);
+
+    lhal_if_v2_touch_point_t p_ovf_swap{0, INT32_MIN, 0, 0, 0, 0};
+    EXPECT_EQ(lhal_if_v2_touch_apply_transform(
+                  &p_ovf_swap, w, h, LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY | LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X),
+              LHAL_IF_V2_BUFFER_OVERFLOW);
+    EXPECT_EQ(p_ovf_swap.x, 0);
+    EXPECT_EQ(p_ovf_swap.y, INT32_MIN);
 }
 }  // namespace
 int main(int argc, char** argv)

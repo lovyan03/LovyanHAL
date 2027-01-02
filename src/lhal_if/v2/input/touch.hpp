@@ -26,10 +26,10 @@ inline const lhal_if_v2_touch_point_t* firstTouchContact(const lhal_if_v2_touch_
     return nullptr;
 }
 
-class TouchHandle {
+class TouchPanelHandle {
 public:
-    constexpr TouchHandle() noexcept = default;
-    constexpr TouchHandle(lhal_if_v2_touch_handle_t h) noexcept : _h{h}
+    constexpr TouchPanelHandle() noexcept = default;
+    constexpr TouchPanelHandle(lhal_if_v2_touch_panel_handle_t h) noexcept : _h{h}
     {
     }
     // Structural only. The provider checks the generation on each call.
@@ -41,11 +41,11 @@ public:
     {
         return valid();
     }
-    constexpr lhal_if_v2_touch_handle_t raw() const noexcept
+    constexpr lhal_if_v2_touch_panel_handle_t raw() const noexcept
     {
         return _h;
     }
-    lhal_if_v2_status_t getInfo(lhal_if_v2_touch_info_t& out) const noexcept
+    lhal_if_v2_status_t getInfo(lhal_if_v2_touch_panel_info_t& out) const noexcept
     {
         if (!valid()) return LHAL_IF_V2_CLOSED;
         return _h.ops->get_info(_h.ctx, _h.token, &out);
@@ -67,13 +67,13 @@ public:
     {
         return valid() && _h.ops->query_ext ? _h.ops->query_ext(_h.ctx, _h.token, id) : nullptr;
     }
-    const lhal_if_v2_touch_ext_power_t* extPower() const noexcept
+    const lhal_if_v2_touch_panel_ext_power_t* extPower() const noexcept
     {
-        return static_cast<const lhal_if_v2_touch_ext_power_t*>(queryExt(LHAL_IF_V2_TOUCH_EXT_POWER));
+        return static_cast<const lhal_if_v2_touch_panel_ext_power_t*>(queryExt(LHAL_IF_V2_TOUCH_PANEL_EXT_POWER));
     }
 
 private:
-    lhal_if_v2_touch_handle_t _h{};
+    lhal_if_v2_touch_panel_handle_t _h{};
 };
 }  // namespace lhal_if::v2
 #endif

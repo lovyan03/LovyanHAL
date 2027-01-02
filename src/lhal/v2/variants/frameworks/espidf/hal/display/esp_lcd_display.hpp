@@ -61,16 +61,27 @@ struct EspLcdDisplayConfig {
 
     constexpr EspLcdDisplayConfig(esp_lcd_panel_handle_t panel_, uint16_t width_, uint16_t height_,
                                   lhal_if_v2_pixel_format_t native_format_) noexcept
-        : panel(panel_), width(width_), height(height_), native_format(native_format_)
+        : panel(panel_), native_format(native_format_), width(width_), height(height_)
     {
     }
 
+    static constexpr size_t kMaxFrameBuffers = 3u;
+
+    /// Optional brightness output behind EXT_POWER::set_brightness(). It takes precedence over
+    /// `set_brightness_cb`, and `begin()` and `end()` leave its level alone.
+    lhal::v2::display::BrightnessHandle brightness{};
+
+    /// Optional 2D blitter handle (e.g. `EspPpaBlitter` or `FallbackBlitter`).
+    /// When set on a framebuffer-backed display (`direct_fb` or `frame_buffers`),
+    /// `write_rect()` routes pixel transfers through the blitter (enabling
+    /// non-native formats such as `RGB565_BE -> RGB565_LE`).
+    /// Lifetime: the blitter object MUST outlive `EspLcdDisplay` (or `end()`
+    /// must be called on `EspLcdDisplay` before destroying the blitter) because
+    /// `end()` drains any pending asynchronous blit.
+    lhal_if::v2::BlitterHandle blitter{};
+
     esp_lcd_panel_handle_t panel;             ///< Required non-owning panel handle
-    uint16_t width;                           ///< Initial panel width (before swap_xy)
-    uint16_t height;                          ///< Initial panel height (before swap_xy)
     lhal_if_v2_pixel_format_t native_format;  ///< Panel native pixel format descriptor
-    uint16_t align_x = 1u;                    ///< Required x & w alignment (>= 1)
-    uint16_t align_y = 1u;                    ///< Required y & h alignment (>= 1)
 
     /// Optional lhal memory allocator. When `staging_buf` is NULL, temporary
     /// DMA-capable SRAM is borrowed via `usage_t::Temp` per strided/fill
@@ -98,10 +109,6 @@ struct EspLcdDisplayConfig {
     /// your callback when `xSemaphoreGiveFromISR` wakes a task to avoid 1-tick stalls.
     lhal_if_v2_status_t (*wait_done_cb)(void* user_ctx, uint32_t timeout_us) = nullptr;
 
-    /// Optional brightness output behind EXT_POWER::set_brightness(). It takes precedence over
-    /// `set_brightness_cb`, and `begin()` and `end()` leave its level alone.
-    lhal::v2::display::BrightnessHandle brightness{};
-
     /// Optional brightness control callback (0..65535 normalized level).
     lhal_if_v2_status_t (*set_brightness_cb)(void* user_ctx, uint16_t level) = nullptr;
 
@@ -127,31 +134,17 @@ struct EspLcdDisplayConfig {
     lhal_if_v2_status_t (*fill_from_cb)(void* user_ctx, const lhal_if_v2_image_rect_t* rect, const uint8_t* pattern,
                                         size_t pattern_bytes, size_t total) = nullptr;
 
-    void* user_ctx       = nullptr;
-    bool allow_transform = true;  ///< Disable non-identity transforms for fixed panel offsets.
+    void* user_ctx = nullptr;
 
     /// Optional multi-framebuffer pool (2..3 non-owning panel framebuffers for
-    /// full-frame double/triple buffering; appended after existing members to
-    /// preserve positional aggregate initialization). When `num_frame_buffers >= 2`,
+    /// full-frame double/triple buffering). When `num_frame_buffers >= 2`,
     /// `CAP_DOUBLE_BUFFERED` is reported (next draw buffer contents are unspecified
     /// after present) and `flush()` rotates only when a non-empty write occurred.
     /// Supply `wait_vsync_cb` (or custom `present_cb`) for tear-free pacing; note
     /// that 2-FB with 2-VSYNC guard caps throughput at 1/2 refresh rate (use 3-FB
     /// for full refresh rate).
-    static constexpr size_t kMaxFrameBuffers = 3u;
     void* frame_buffers[kMaxFrameBuffers]{};
-    uint8_t num_frame_buffers         = 0u;
-    int32_t frame_buffer_stride       = 0;
-    bool expose_direct_fb_on_multi_fb = false;
-
-    /// Optional 2D blitter handle (e.g. `EspPpaBlitter` or `FallbackBlitter`).
-    /// When set on a framebuffer-backed display (`direct_fb` or `frame_buffers`),
-    /// `write_rect()` routes pixel transfers through the blitter (enabling
-    /// non-native formats such as `RGB565_BE -> RGB565_LE`).
-    /// Lifetime: the blitter object MUST outlive `EspLcdDisplay` (or `end()`
-    /// must be called on `EspLcdDisplay` before destroying the blitter) because
-    /// `end()` drains any pending asynchronous blit.
-    lhal_if::v2::BlitterHandle blitter{};
+    int32_t frame_buffer_stride = 0;
 
     /// Optional VSYNC wait hook for built-in multi-FB presentation (`present_cb == nullptr`).
     /// When `get_vsync_seq_cb` is also set, tracks the VSYNC sequence at which
@@ -159,11 +152,6 @@ struct EspLcdDisplayConfig {
     /// `vsync_guard_edges` VSYNC edges have elapsed before reusing that buffer.
     lhal_if_v2_status_t (*wait_vsync_cb)(void* user_ctx, uint32_t timeout_us) = nullptr;
     uint32_t (*get_vsync_seq_cb)(void* user_ctx)                              = nullptr;
-    /// Minimum VSYNC edges elapsed after a buffer leaves front scan-out before
-    /// reusing it (effective only when `get_vsync_seq_cb != nullptr`; `0` uses
-    /// default `2`, values >= 2 clamp to `2`). Guard `1` is safe when using
-    /// 3 frame buffers or when `on_refresh_done` fires after DMA buffer latch.
-    uint8_t vsync_guard_edges = 2u;
 
     /// Optional fixed panel mounting transform applied via `blitter` on
     /// framebuffer-backed displays (bitmask of `LHAL_IF_V2_DISPLAY_TRANSFORM_*`).
@@ -176,6 +164,20 @@ struct EspLcdDisplayConfig {
     /// `EXT_SOURCE`, map `flush()` `present_cb` hints to physical framebuffer
     /// coordinates, and lock runtime `set_transform()` to identity.
     uint32_t panel_transform = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+
+    uint16_t width;         ///< Initial panel width (before swap_xy)
+    uint16_t height;        ///< Initial panel height (before swap_xy)
+    uint16_t align_x = 1u;  ///< Required x & w alignment (>= 1)
+    uint16_t align_y = 1u;  ///< Required y & h alignment (>= 1)
+
+    bool allow_transform      = true;  ///< Disable non-identity transforms for fixed panel offsets.
+    uint8_t num_frame_buffers = 0u;    ///< Number of entries populated in `frame_buffers` (2..3 enables multi-FB).
+    bool expose_direct_fb_on_multi_fb = false;  ///< Expose EXT_DIRECT_FB even when `num_frame_buffers >= 2`.
+    /// Minimum VSYNC edges elapsed after a buffer leaves front scan-out before
+    /// reusing it (effective only when `get_vsync_seq_cb != nullptr`; `0` uses
+    /// default `2`, values >= 2 clamp to `2`). Guard `1` is safe when using
+    /// 3 frame buffers or when `on_refresh_done` fires after DMA buffer latch.
+    uint8_t vsync_guard_edges = 2u;
 
     constexpr EspLcdDisplayConfig& setAlign(uint16_t x, uint16_t y) & noexcept
     {
@@ -1579,6 +1581,23 @@ private:
         return self->_cfg.set_brightness_cb(self->_cfg.user_ctx, level);
     }
 
+    static lhal_if_v2_status_t extGetBrightness(void* ctx, uint64_t token, uint16_t* out_level) noexcept
+    {
+        auto* self = static_cast<EspLcdDisplay*>(ctx);
+        if (self == nullptr || !self->checkToken(token)) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (out_level == nullptr) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        if (self->_cfg.brightness.valid()) {
+            const lhal_if_v2_status_t st = self->_cfg.brightness.getLevel(*out_level);
+            // Do not report provider closure as display-handle closure.
+            return st == LHAL_IF_V2_CLOSED ? LHAL_IF_V2_IO_ERROR : st;
+        }
+        return LHAL_IF_V2_UNSUPPORTED;
+    }
+
     static constexpr lhal_if_v2_display_ops_t kOps = {
         &EspLcdDisplay::opGetInfo,
         &EspLcdDisplay::opWriteRect,
@@ -1604,6 +1623,7 @@ private:
         &EspLcdDisplay::extSetPower,
         &EspLcdDisplay::extSetSleep,
         &EspLcdDisplay::extSetBrightness,
+        &EspLcdDisplay::extGetBrightness,
     };
 
     static constexpr lhal_if_v2_display_ext_source_t kExtSource = {
@@ -1705,26 +1725,26 @@ private:
     uint32_t _transform           = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
     uint32_t _panel_blitter_flags = 0u;
     int32_t _fb_stride            = 0;
-    uint8_t _num_fbs              = 0u;
-    uint8_t _presented_fb         = 0u;
-    uint8_t _draw_fb              = 0u;
-    uint8_t _pending_vsync_rem    = 0u;
-    uint8_t _vsync_guard_edges    = 2u;
     uint32_t _fb_released_seq[EspLcdDisplayConfig::kMaxFrameBuffers]{};
-    bool _fb_has_released[EspLcdDisplayConfig::kMaxFrameBuffers]{};
-    bool _async_pending           = false;
-    bool _has_direct_fb           = false;
-    bool _has_fb_backing          = false;
-    bool _draw_dirty              = false;
-    bool _draw_cpu_dirty          = false;
-    bool _draw_blitter_dirty      = false;
-    bool _blitter_dma_vis         = false;
-    bool _blitter_transform       = false;
-    bool _blitter_async           = false;
-    bool _blitter_async_pending   = false;
-    bool _pending_vsync_wait      = false;
     uint32_t _blitter_async_depth = 1u;
     lhal::v2::display::detail::PrivateAsyncQueueExt _ext_async_queue{1u};
+    uint8_t _num_fbs           = 0u;
+    uint8_t _presented_fb      = 0u;
+    uint8_t _draw_fb           = 0u;
+    uint8_t _pending_vsync_rem = 0u;
+    uint8_t _vsync_guard_edges = 2u;
+    bool _fb_has_released[EspLcdDisplayConfig::kMaxFrameBuffers]{};
+    bool _async_pending         = false;
+    bool _has_direct_fb         = false;
+    bool _has_fb_backing        = false;
+    bool _draw_dirty            = false;
+    bool _draw_cpu_dirty        = false;
+    bool _draw_blitter_dirty    = false;
+    bool _blitter_dma_vis       = false;
+    bool _blitter_transform     = false;
+    bool _blitter_async         = false;
+    bool _blitter_async_pending = false;
+    bool _pending_vsync_wait    = false;
 };
 
 }  // namespace lhal::v2::variants::frameworks::espidf::display

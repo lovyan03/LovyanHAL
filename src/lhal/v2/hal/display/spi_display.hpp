@@ -500,6 +500,7 @@ public:
         }
         if (_has_bl) {
             (void)_bl_pin.write(_cfg.bl_active_high);
+            _bl_level = 65535u;
         }
         st = initPanel();
         if (st != LHAL_IF_V2_OK) {
@@ -537,6 +538,7 @@ public:
         if (_has_bl) {
             (void)_bl_pin.write(!_cfg.bl_active_high);
         }
+        _bl_level        = 0u;
         _bus             = spi::BusHandle{};
         _has_rst         = false;
         _has_bl          = false;
@@ -1675,6 +1677,35 @@ private:
         }
         const bool on = (level > 0u) ? self->_cfg.bl_active_high : !self->_cfg.bl_active_high;
         self->_bl_pin.write(on);
+        self->_bl_level = level;
+        return LHAL_IF_V2_OK;
+    }
+
+    static lhal_if_v2_status_t extGetBrightness(void* ctx, uint64_t token, uint16_t* out_level) noexcept
+    {
+        auto* self = static_cast<PortableSpiDisplay*>(ctx);
+        if (self == nullptr || !self->checkToken(token)) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (const lhal_if_v2_status_t sticky = self->stickyAccessError(); sticky != LHAL_IF_V2_OK) {
+            return sticky;
+        }
+        if (out_level == nullptr) {
+            return self->recordAccessError(LHAL_IF_V2_INVALID_ARGUMENT);
+        }
+        if (self->_cfg.brightness.valid()) {
+            const lhal_if_v2_status_t st = self->_cfg.brightness.getLevel(*out_level);
+            if (st == LHAL_IF_V2_OK) {
+                return st;
+            }
+            // Do not report provider closure as display-handle closure.
+            const lhal_if_v2_status_t mapped = (st == LHAL_IF_V2_CLOSED) ? LHAL_IF_V2_IO_ERROR : st;
+            return self->recordAccessError(mapped);
+        }
+        if (!self->_has_bl) {
+            return self->recordAccessError(LHAL_IF_V2_UNSUPPORTED);
+        }
+        *out_level = self->_bl_level;
         return LHAL_IF_V2_OK;
     }
 
@@ -1693,6 +1724,7 @@ private:
         &PortableSpiDisplay::extSetPower,
         &PortableSpiDisplay::extSetSleep,
         &PortableSpiDisplay::extSetBrightness,
+        &PortableSpiDisplay::extGetBrightness,
     };
 
     static constexpr lhal_if_v2_display_ext_source_t kExtSource = {
@@ -1702,25 +1734,26 @@ private:
     spi::BusHandle _bus{};
     spi::MasterAccessConfig _access_cfg{};
     std::optional<spi::MasterAccessor> _dev{};
-    SpiPanelConfig _cfg = SpiPanelConfig::withDcBit(0u, 0u);
-    uint8_t _caset_buf[4]{};
-    uint8_t _raset_buf[4]{};
-    bool _window_valid     = false;
+    SpiPanelConfig _cfg    = SpiPanelConfig::withDcBit(0u, 0u);
+    uint64_t _token        = 0u;
     gpio::GPIOGroup* _gpio = nullptr;
     std::shared_ptr<void> _resources_lifetime;  // the bus domain's resources, while held
     gpio::Pin _rst_pin{};
     gpio::Pin _bl_pin{};
+    uint32_t _transform    = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+    uint32_t _access_depth = 0u;
+    void* _stage           = nullptr;
+    size_t _stage_capacity = 0;
+    void* _deferred_stage  = nullptr;
+    std::optional<BorrowedDmaSource> _async_src{};
+    uint8_t _caset_buf[4]{};
+    uint8_t _raset_buf[4]{};
+    uint16_t _bl_level                       = 0u;
+    bool _window_valid                       = false;
     bool _has_rst                            = false;
     bool _has_bl                             = false;
     bool _use_stream_fill                    = false;
-    uint64_t _token                          = 0u;
-    uint32_t _transform                      = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
-    uint32_t _access_depth                   = 0u;
     lhal_if_v2_status_t _access_sticky_error = LHAL_IF_V2_OK;
-    void* _stage                             = nullptr;
-    size_t _stage_capacity                   = 0;
-    void* _deferred_stage                    = nullptr;
-    std::optional<BorrowedDmaSource> _async_src{};
 };
 
 }  // namespace lhal::v2::display

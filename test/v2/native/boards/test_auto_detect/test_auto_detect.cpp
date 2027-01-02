@@ -55,12 +55,12 @@ struct alignas(32) Fake : BoardDevices {
             return lhal::v2::make_unexpected(lhal::v2::error::error_t::IO_ERROR);
         }
         if (calls.touch) {
-            static const lhal_if_v2_touch_ops_t ops{
-                [](void*, uint64_t, lhal_if_v2_touch_info_t*) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; },
+            static const lhal_if_v2_touch_panel_ops_t ops{
+                [](void*, uint64_t, lhal_if_v2_touch_panel_info_t*) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; },
                 [](void*, uint64_t, lhal_if_v2_touch_point_t*, uint16_t,
                    lhal_if_v2_touch_frame_t*) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; },
                 nullptr};
-            touch_handle_ = lhal_if_v2_touch_handle_t{this, &ops, 1};
+            touch_handle_ = lhal_if_v2_touch_panel_handle_t{this, &ops, 1};
             touch_state_  = SlotState::Ready;
         } else {
             touch_handle_ = {};
@@ -155,9 +155,9 @@ TEST_F(Detection, RetryUntilSelectedThenKeepTypeEvenOnInitFailure)
     EXPECT_STREQ(board.lastError(), "power");
     EXPECT_EQ(board.detectStatus(), Status::InitFailed);
     EXPECT_EQ(board.panelState(), SlotState::NotStarted);
-    EXPECT_EQ(board.touchState(), SlotState::NotStarted);
+    EXPECT_EQ(board.touchPanelState(), SlotState::NotStarted);
     EXPECT_EQ(board.displayCount(), 0u);
-    EXPECT_EQ(board.touchCount(), 0u);
+    EXPECT_EQ(board.touchPanelCount(), 0u);
     B::calls.fail   = false;
     B::calls.result = Result::NoMatch;
     A::calls.result = Result::Match;
@@ -176,15 +176,15 @@ TEST_F(Detection, RestartAndPartialDiscovery)
         EXPECT_EQ(board.displayCount(), 0u);
         EXPECT_FALSE(board.display(0).valid());
         EXPECT_EQ(board.panelState(), SlotState::Failed);
-        EXPECT_EQ(board.touchState(), SlotState::Ready);
-        EXPECT_EQ(board.touchCount(), 1u);
-        EXPECT_TRUE(board.touch(0).valid());
-        EXPECT_FALSE(board.touch(1).valid());
-        EXPECT_FALSE(board.touchForDisplay(0).valid());
+        EXPECT_EQ(board.touchPanelState(), SlotState::Ready);
+        EXPECT_EQ(board.touchPanelCount(), 1u);
+        EXPECT_TRUE(board.touchPanel(0).valid());
+        EXPECT_FALSE(board.touchPanel(1).valid());
+        EXPECT_FALSE(board.touchPanelForDisplay(0).valid());
         board.end();
         board.end();
-        EXPECT_EQ(board.touchCount(), 0u);
-        EXPECT_EQ(board.touchState(), SlotState::NotStarted);
+        EXPECT_EQ(board.touchPanelCount(), 0u);
+        EXPECT_EQ(board.touchPanelState(), SlotState::NotStarted);
         A::calls.result = Result::NoMatch;
         C::calls.result = Result::Match;
         ASSERT_EQ(board.begin(), Status::Ok);
@@ -220,8 +220,8 @@ TEST_F(Detection, RetriesUncertainAndAmbiguousBeforeStartingOnExplicitHal)
     EXPECT_EQ(board.displayCount(), 1u);
     EXPECT_TRUE(board.display(0).valid());
     EXPECT_FALSE(board.display(1).valid());
-    EXPECT_TRUE(board.touchForDisplay(0).valid());
-    EXPECT_FALSE(board.touchForDisplay(1).valid());
+    EXPECT_TRUE(board.touchPanelForDisplay(0).valid());
+    EXPECT_FALSE(board.touchPanelForDisplay(1).valid());
     static AutoBoard<All>* current;
     current        = &board;
     A::calls.onEnd = []() { current->end(); };
@@ -232,7 +232,7 @@ TEST_F(Detection, RetriesUncertainAndAmbiguousBeforeStartingOnExplicitHal)
     EXPECT_STREQ(board.lastError(), "");
     EXPECT_TRUE(hal.end().has_value());
 }
-TEST_F(Detection, DisplayOnlyBoardHasInvalidTouchForDisplay)
+TEST_F(Detection, DisplayOnlyBoardHasInvalidTouchPanelForDisplay)
 {
     Hal hal;
     ASSERT_TRUE(hal.begin().has_value());
@@ -242,7 +242,7 @@ TEST_F(Detection, DisplayOnlyBoardHasInvalidTouchForDisplay)
     A::calls.touch  = false;
     ASSERT_EQ(board.begin(hal), Status::Ok);
     EXPECT_EQ(board.displayCount(), 1u);
-    EXPECT_EQ(board.touchCount(), 0u);
+    EXPECT_EQ(board.touchPanelCount(), 0u);
     EXPECT_EQ(board.boardId(), 2u);
     EXPECT_EQ(board.pmicKind(), PmicKind::Axp192);
     EXPECT_EQ(board.panelKind(), PanelKind::Ili9342E);
@@ -253,10 +253,10 @@ TEST_F(Detection, DisplayOnlyBoardHasInvalidTouchForDisplay)
     EXPECT_FALSE(board.brightnessForDisplay(1).valid());
     EXPECT_EQ(board.brightness(0).setLevel(1000u), LHAL_IF_V2_OK);
     EXPECT_TRUE(board.display(0).valid());
-    EXPECT_FALSE(board.touch(0).valid());
-    EXPECT_FALSE(board.touchForDisplay(0).valid());
+    EXPECT_FALSE(board.touchPanel(0).valid());
+    EXPECT_FALSE(board.touchPanelForDisplay(0).valid());
     EXPECT_EQ(board.panelState(), SlotState::Ready);
-    EXPECT_EQ(board.touchState(), SlotState::NotStarted);
+    EXPECT_EQ(board.touchPanelState(), SlotState::NotStarted);
     board.end();
     EXPECT_TRUE(hal.end().has_value());
 }
@@ -266,7 +266,7 @@ TEST_F(Detection, Empty)
     AutoBoard<BoardList<>> empty;
     EXPECT_EQ(empty.begin(), Status::NotFound);
     EXPECT_STREQ(empty.lastError(), "No matching board");
-    EXPECT_FALSE(empty.touch(0).valid());
+    EXPECT_FALSE(empty.touchPanel(0).valid());
     EXPECT_FALSE(empty.display(0).valid());
     empty.end();
 }
@@ -1809,24 +1809,22 @@ TEST(BoardHelpers, CoreStackProbeFastPathAndSdFallback)
         // Register absent AXP PMIC on internal I2C (21/22).
         auto i2c_fake          = std::make_unique<ProbeBus>();
         i2c_fake->addressError = Error::I2C_NO_ACK;
-        auto i2c_tok           = registry.acquireOrFind(
-            domain, v2::types::bus_kind_t::I2C, v2::bus::BusRole::Master,
-            v2::bus::ResourceKey::fromPins(v2::types::bus_kind_t::I2C, {22, 21}),
-            [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
-                return std::unique_ptr<v2::bus::IBus>(std::move(i2c_fake));
-            });
+        auto i2c_tok           = registry.acquireOrFind(domain, v2::types::bus_kind_t::I2C, v2::bus::BusRole::Master,
+                                                        v2::bus::ResourceKey::fromPins(v2::types::bus_kind_t::I2C, {22, 21}),
+                                                        [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
+                                                  return std::unique_ptr<v2::bus::IBus>(std::move(i2c_fake));
+                                              });
         ASSERT_TRUE(i2c_tok.has_value());
 
         // Pre-register Core SPI bus (18/23/19) so probe uses it without host pull-up probing.
-        auto spi_fake      = std::make_unique<CoreProbeSpiBus>();
-        auto* spi          = spi_fake.get();
-        const auto spi_key = v2::spi::BusTraits::identityFromConfig(
-            v2::spi::BusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19));
-        auto spi_tok = registry.acquireOrFind(
-            domain, v2::types::bus_kind_t::SPI, v2::bus::BusRole::Master, spi_key,
-            [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
-                return std::unique_ptr<v2::bus::IBus>(std::move(spi_fake));
-            });
+        auto spi_fake = std::make_unique<CoreProbeSpiBus>();
+        auto* spi     = spi_fake.get();
+        const auto spi_key =
+            v2::spi::BusTraits::identityFromConfig(v2::spi::BusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19));
+        auto spi_tok = registry.acquireOrFind(domain, v2::types::bus_kind_t::SPI, v2::bus::BusRole::Master, spi_key,
+                                              [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
+                                                  return std::unique_ptr<v2::bus::IBus>(std::move(spi_fake));
+                                              });
         ASSERT_TRUE(spi_tok.has_value());
 
         // 1) Immediate 0xE3 skips SD preparation and releases LCD_RST High without pulsing Low.
@@ -1865,7 +1863,8 @@ TEST(BoardHelpers, CoreStackProbeFastPathAndSdFallback)
         EXPECT_EQ(probe_gpio.mode(33), v2::types::gpio_mode_t::Output);
         EXPECT_FALSE(probe_gpio.wroteLow(33));
 
-        // 3) Persistent non-0xE3 after SD fallback returns NoMatch and restores GPIO 33, LCD_CS (14), SD_CS (4) to Input.
+        // 3) Persistent non-0xE3 after SD fallback returns NoMatch and restores GPIO 33, LCD_CS (14), SD_CS (4) to
+        // Input.
         spi->first_id          = 0xFFu;
         spi->retry_id          = 0xFFu;
         spi->first_rx_len      = 1u;
@@ -1880,7 +1879,8 @@ TEST(BoardHelpers, CoreStackProbeFastPathAndSdFallback)
         EXPECT_EQ(probe_gpio.mode(14), v2::types::gpio_mode_t::Input);
         EXPECT_EQ(probe_gpio.mode(4), v2::types::gpio_mode_t::Input);
 
-        // 4) SPI I/O error on initial read returns Indeterminate without SD prep, restores GPIO 33 & 14, preserves SD_CS (4).
+        // 4) SPI I/O error on initial read returns Indeterminate without SD prep, restores GPIO 33 & 14, preserves
+        // SD_CS (4).
         probe_gpio.setMode(14, v2::types::gpio_mode_t::Output);
         probe_gpio.setMode(4, v2::types::gpio_mode_t::Output);
         probe_gpio.setLevel(4, true);
@@ -1910,7 +1910,8 @@ TEST(BoardHelpers, CoreStackProbeFastPathAndSdFallback)
         EXPECT_EQ(probe_gpio.mode(14), v2::types::gpio_mode_t::Input);
         EXPECT_EQ(probe_gpio.mode(4), v2::types::gpio_mode_t::Input);
 
-        // 6) Short-length success (0 bytes) triggers SD fallback and recovers on retry; persistent short read returns NoMatch.
+        // 6) Short-length success (0 bytes) triggers SD fallback and recovers on retry; persistent short read returns
+        // NoMatch.
         spi->first_id          = 0xE3u;
         spi->retry_id          = 0xE3u;
         spi->first_rx_len      = 0u;
@@ -1953,12 +1954,11 @@ TEST(BoardHelpers, CoreStackProbeOwnedSpiPullUpPaths)
         // Register absent AXP PMIC on internal I2C (21/22).
         auto i2c_fake          = std::make_unique<ProbeBus>();
         i2c_fake->addressError = Error::I2C_NO_ACK;
-        auto i2c_tok           = registry.acquireOrFind(
-            domain, v2::types::bus_kind_t::I2C, v2::bus::BusRole::Master,
-            v2::bus::ResourceKey::fromPins(v2::types::bus_kind_t::I2C, {22, 21}),
-            [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
-                return std::unique_ptr<v2::bus::IBus>(std::move(i2c_fake));
-            });
+        auto i2c_tok           = registry.acquireOrFind(domain, v2::types::bus_kind_t::I2C, v2::bus::BusRole::Master,
+                                                        v2::bus::ResourceKey::fromPins(v2::types::bus_kind_t::I2C, {22, 21}),
+                                                        [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
+                                                  return std::unique_ptr<v2::bus::IBus>(std::move(i2c_fake));
+                                              });
         ASSERT_TRUE(i2c_tok.has_value());
         ASSERT_EQ(registry.occupiedCount(domain), 1u);
 
@@ -1993,6 +1993,103 @@ TEST(BoardHelpers, CoreStackProbeOwnedSpiPullUpPaths)
 
         EXPECT_TRUE(hal.I2C.close(v2::i2c::BusHandle{i2c_tok.value()}).has_value());
     }
+    EXPECT_TRUE(hal.end().has_value());
+}
+
+struct OptionsAwareFake : BoardDevices {
+    inline static Result probe_result = Result::NoMatch;
+    inline static int begins          = 0;
+    inline static BoardOptions last_opts{};
+
+    static Result probe(Hal&) noexcept
+    {
+        return probe_result;
+    }
+    const char* name() const noexcept
+    {
+        return "OptBoard";
+    }
+    lhal::v2::result_t<void> begin(Hal& hal)
+    {
+        return begin(hal, BoardOptions{});
+    }
+    lhal::v2::result_t<void> begin(Hal&, const BoardOptions& opts)
+    {
+        ++begins;
+        last_opts = opts;
+        if (opts.frame_buffer_count > 3u) {
+            std::snprintf(last_error_, sizeof(last_error_), "frame_buffer_count=%u exceeds max 3",
+                          static_cast<unsigned>(opts.frame_buffer_count));
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_ARGUMENT);
+        }
+        panel_state_ = SlotState::Ready;
+        return {};
+    }
+    void end() noexcept
+    {
+    }
+};
+
+TEST_F(Detection, BoardOptionsDefaultsAndForwarding)
+{
+    constexpr BoardOptions def{};
+    static_assert(def.frame_buffer_count == 1u);
+    static_assert(!def.vsync_wait);
+
+    constexpr auto built = BoardOptions{}.setFrameBufferCount(3u).setVsyncWait(true);
+    static_assert(built.frame_buffer_count == 3u);
+    static_assert(built.vsync_wait);
+
+    BoardOptions mut{};
+    mut.setFrameBufferCount(2u).setVsyncWait(true);
+    EXPECT_EQ(mut.frame_buffer_count, 2u);
+    EXPECT_TRUE(mut.vsync_wait);
+
+    Hal hal;
+    ASSERT_TRUE(hal.begin().has_value());
+
+    // 1) Board without begin(Hal&, BoardOptions) ignores options and starts normally.
+    A::calls.result = Result::Match;
+    AutoBoard<BoardList<A, OptionsAwareFake>> legacy_board;
+    OptionsAwareFake::probe_result = Result::NoMatch;
+    EXPECT_EQ(legacy_board.begin(hal, built), Status::Ok);
+    EXPECT_EQ(A::calls.begins, 1);
+    legacy_board.end();
+
+    // 2) Board with begin(Hal&, BoardOptions) receives options on initial start and restart.
+    A::calls.result                = Result::NoMatch;
+    OptionsAwareFake::probe_result = Result::Match;
+    OptionsAwareFake::begins       = 0;
+    OptionsAwareFake::last_opts    = BoardOptions{};
+    AutoBoard<BoardList<A, OptionsAwareFake>> opt_board;
+    EXPECT_EQ(opt_board.begin(hal), Status::Ok);
+    EXPECT_EQ(OptionsAwareFake::begins, 1);
+    EXPECT_EQ(OptionsAwareFake::last_opts.frame_buffer_count, 1u);
+    EXPECT_FALSE(OptionsAwareFake::last_opts.vsync_wait);
+
+    EXPECT_EQ(opt_board.begin(hal, built), Status::Ok);
+    EXPECT_EQ(OptionsAwareFake::begins, 2);
+    EXPECT_EQ(OptionsAwareFake::last_opts.frame_buffer_count, 3u);
+    EXPECT_TRUE(OptionsAwareFake::last_opts.vsync_wait);
+
+    // 3) Invalid options propagate InitFailed and lastError().
+    EXPECT_EQ(opt_board.begin(hal, BoardOptions{}.setFrameBufferCount(4u)), Status::InitFailed);
+    EXPECT_STREQ(opt_board.lastError(), "frame_buffer_count=4 exceeds max 3");
+    opt_board.end();
+
+    // 4) probeIds rejects lines held Low under pull-up as NoMatch without leaving a bus open.
+    lhal_test_support::MockGpio stuck_gpio{40u};
+    {
+        lhal_test_support::ScopedDeviceGpio gpio_guard{hal.Gpio, stuck_gpio};
+        ASSERT_TRUE(gpio_guard.attached());
+        stuck_gpio.setExternalPull(11, lhal_test_support::ExternalPull::Down);
+        stuck_gpio.setExternalPull(9, lhal_test_support::ExternalPull::None);
+        EXPECT_EQ(m5stack::probeIds(hal, 11, 9, 100000, {{0x6E, 0x00, 0x50}}), Result::NoMatch);
+        EXPECT_EQ(stuck_gpio.mode(11), v2::types::gpio_mode_t::Input);
+        EXPECT_EQ(stuck_gpio.mode(9), v2::types::gpio_mode_t::Input);
+        EXPECT_EQ(v2::bus::GlobalBusRegistry::instance().occupiedCount(hal.resourceDomain().ownerDomainId()), 0u);
+    }
+
     EXPECT_TRUE(hal.end().has_value());
 }
 }  // namespace

@@ -51,9 +51,9 @@ public:
         _observed        = false;
         _last_had_active = false;
         _sleeping        = false;
-        uint32_t caps =
-            LHAL_IF_V2_TOUCH_CAP_TRACKING_ID | LHAL_IF_V2_TOUCH_CAP_RELEASE_POINT | LHAL_IF_V2_TOUCH_CAP_POWER;
-        if (cfg.max_points > 1) caps |= LHAL_IF_V2_TOUCH_CAP_MULTI_TOUCH;
+        uint32_t caps    = LHAL_IF_V2_TOUCH_PANEL_CAP_TRACKING_ID | LHAL_IF_V2_TOUCH_PANEL_CAP_RELEASE_POINT |
+                        LHAL_IF_V2_TOUCH_PANEL_CAP_POWER;
+        if (cfg.max_points > 1) caps |= LHAL_IF_V2_TOUCH_PANEL_CAP_MULTI_TOUCH;
         return TouchDevice::begin({cfg.min_x, cfg.max_x, cfg.min_y, cfg.max_y, caps, cfg.max_points, 1, 1, 0},
                                   cfg.axis);
     }
@@ -99,8 +99,8 @@ public:
 
     const void* queryExtRaw(uint32_t id) noexcept
     {
-        static constexpr lhal_if_v2_touch_ext_power_t power{nullptr, setSleep};
-        return id == LHAL_IF_V2_TOUCH_EXT_POWER ? &power : nullptr;
+        static constexpr lhal_if_v2_touch_panel_ext_power_t power{nullptr, setSleep};
+        return id == LHAL_IF_V2_TOUCH_PANEL_EXT_POWER ? &power : nullptr;
     }
 
 private:
