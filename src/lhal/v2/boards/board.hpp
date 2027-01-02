@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <lhal/v2/hal/display/brightness.hpp>
+#include <lhal_if/v2/audio/input.hpp>
+#include <lhal_if/v2/audio/output.hpp>
 #include <lhal_if/v2/image/display.hpp>
 #include <lhal_if/v2/input/touch.hpp>
 #include <cstddef>
@@ -165,6 +167,30 @@ public:
     {
         return touch_state_;
     }
+    size_t audioOutCount() const noexcept
+    {
+        return audio_out_.valid() ? 1 : 0;
+    }
+    lhal_if::v2::AudioOutHandle audioOut(size_t i) const noexcept
+    {
+        return i == 0 ? audio_out_ : lhal_if::v2::AudioOutHandle{};
+    }
+    size_t audioInCount() const noexcept
+    {
+        return audio_in_.valid() ? 1 : 0;
+    }
+    lhal_if::v2::AudioInHandle audioIn(size_t i) const noexcept
+    {
+        return i == 0 ? audio_in_ : lhal_if::v2::AudioInHandle{};
+    }
+    SlotState audioOutState() const noexcept
+    {
+        return audio_out_state_;
+    }
+    SlotState audioInState() const noexcept
+    {
+        return audio_in_state_;
+    }
     const char* lastError() const noexcept
     {
         return last_error_;
@@ -177,8 +203,12 @@ protected:
     lhal_if::v2::DisplayHandle display_{};
     display::BrightnessHandle brightness_{};
     lhal_if::v2::TouchPanelHandle touch_handle_{};
-    SlotState panel_state_ = SlotState::NotStarted;
-    SlotState touch_state_ = SlotState::NotStarted;
+    lhal_if::v2::AudioOutHandle audio_out_{};
+    lhal_if::v2::AudioInHandle audio_in_{};
+    SlotState panel_state_     = SlotState::NotStarted;
+    SlotState touch_state_     = SlotState::NotStarted;
+    SlotState audio_out_state_ = SlotState::NotStarted;
+    SlotState audio_in_state_  = SlotState::NotStarted;
     char last_error_[128]{};
 };
 }  // namespace lhal::v2::boards

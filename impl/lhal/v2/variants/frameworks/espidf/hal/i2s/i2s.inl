@@ -10,6 +10,7 @@
 #include "lhal/v2/hal/bus/transfer_drain.hpp"
 
 #include <driver/gpio.h>
+#include <esp_attr.h>
 #include <esp_err.h>
 #include <freertos/FreeRTOS.h>
 
@@ -64,27 +65,28 @@ inline void decrementClamped(std::atomic<size_t>& counter, size_t dec_by)
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// static callback
+// static callback (runs in I2S ISR; must live in IRAM when CONFIG_I2S_ISR_IRAM_SAFE=y)
 // ---------------------------------------------------------------------------
-bool Bus_espidf::onSentCallback(::i2s_chan_handle_t /*handle*/, ::i2s_event_data_t* event, void* user_ctx)
+IRAM_ATTR bool Bus_espidf::onSentCallback(::i2s_chan_handle_t /*handle*/, ::i2s_event_data_t* event, void* user_ctx)
 {
     if (event == nullptr || user_ctx == nullptr) {
         return false;
     }
-    auto* self = static_cast<Bus_espidf*>(user_ctx);
+    auto* self           = static_cast<Bus_espidf*>(user_ctx);
+    const size_t sent_sz = event->size;
     // Clamped subtraction (CAS loop, ISR-safe): silence buffers played during
     // an underrun also land here, but must not push in-flight below zero.
     size_t cur = self->_dma_in_flight.load(std::memory_order_relaxed);
     while (cur != 0) {
-        if (self->_dma_in_flight.compare_exchange_weak(cur, detail_espidf_i2s::clampedSubtract(cur, event->size),
-                                                       std::memory_order_relaxed)) {
+        const size_t next = (sent_sz < cur) ? (cur - sent_sz) : 0u;
+        if (self->_dma_in_flight.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
             break;
         }
     }
     return false;
 }
 
-bool Bus_espidf::onRecvCallback(::i2s_chan_handle_t /*handle*/, ::i2s_event_data_t* event, void* user_ctx)
+IRAM_ATTR bool Bus_espidf::onRecvCallback(::i2s_chan_handle_t /*handle*/, ::i2s_event_data_t* event, void* user_ctx)
 {
     if (event == nullptr || user_ctx == nullptr) {
         return false;
@@ -97,9 +99,11 @@ bool Bus_espidf::onRecvCallback(::i2s_chan_handle_t /*handle*/, ::i2s_event_data
     // A zero capacity means "not sized yet" — unbounded, never clamp-to-zero.
     const size_t cap           = self->_dma_rx_capacity;
     const size_t effective_cap = (cap != 0) ? cap : static_cast<size_t>(-1);
+    const size_t add_sz        = event->size;
     size_t cur                 = self->_dma_rx_available.load(std::memory_order_relaxed);
     for (;;) {
-        const size_t next = detail_espidf_i2s::accumulateSaturating(cur, event->size, effective_cap);
+        const size_t next =
+            (cur >= effective_cap) ? effective_cap : ((add_sz >= effective_cap - cur) ? effective_cap : (cur + add_sz));
         if (next == cur) {
             break;
         }

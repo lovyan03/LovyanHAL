@@ -16,6 +16,17 @@ bool supportsAudioFormat(const AccessConfig& cfg)
 
 }  // namespace
 
+detail::ScopedReadTimeout::ScopedReadTimeout(RxAccessor& accessor, bus::Wait timeout)
+    : _accessor{accessor}, _saved{accessor._context.config.read_timeout}
+{
+    _accessor._context.config.read_timeout = timeout;
+}
+
+detail::ScopedReadTimeout::~ScopedReadTimeout()
+{
+    _accessor._context.config.read_timeout = _saved;
+}
+
 RxAccessor::RxAccessor(IBus& bus, const AccessConfig& access_config)
     : bus::IAccessor{bus}, _context{makeOperationContext(access_config)}
 {

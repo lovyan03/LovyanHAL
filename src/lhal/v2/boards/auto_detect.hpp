@@ -136,6 +136,30 @@ public:
     {
         return devices_ ? devices_->touchPanelState() : SlotState::NotStarted;
     }
+    size_t audioOutCount() const noexcept
+    {
+        return devices_ ? devices_->audioOutCount() : 0;
+    }
+    auto audioOut(size_t i) const noexcept
+    {
+        return devices_ ? devices_->audioOut(i) : lhal_if::v2::AudioOutHandle{};
+    }
+    size_t audioInCount() const noexcept
+    {
+        return devices_ ? devices_->audioInCount() : 0;
+    }
+    auto audioIn(size_t i) const noexcept
+    {
+        return devices_ ? devices_->audioIn(i) : lhal_if::v2::AudioInHandle{};
+    }
+    SlotState audioOutState() const noexcept
+    {
+        return devices_ ? devices_->audioOutState() : SlotState::NotStarted;
+    }
+    SlotState audioInState() const noexcept
+    {
+        return devices_ ? devices_->audioInState() : SlotState::NotStarted;
+    }
     const char* lastError() const noexcept
     {
         if (error_reason_) return error_reason_;

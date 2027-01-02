@@ -379,6 +379,7 @@ static_assert(LHAL_CONFIG_VARIANT_UART == LHAL_CONFIG_VARIANT_UART,
 // section). Callers reach sub-objects via `lovyan::hal::v2::Lovyan_Hal.Gpio.*`.
 #include "./lhal/v2/hal/hal_core.hpp"
 #include "./lhal/v2/hal/display/display.hpp"
+#include "./lhal/v2/hal/audio/audio.hpp"
 
 #endif  // LHAL_DETAIL_V2_ENTRY_COMMON_INCLUDED_
 
