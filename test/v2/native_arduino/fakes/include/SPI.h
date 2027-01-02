@@ -12,7 +12,8 @@
 inline constexpr uint8_t SPI_MODE0 = 0, SPI_MODE1 = 1, SPI_MODE2 = 2, SPI_MODE3 = 3;
 
 struct SPISettings {
-    SPISettings(uint32_t clock, uint8_t order, uint8_t mode) : clock{clock}, order{order}, mode{mode}
+    SPISettings(uint32_t clock_hz, uint8_t bit_order, uint8_t data_mode)
+        : clock{clock_hz}, order{bit_order}, mode{data_mode}
     {
     }
     uint32_t clock;

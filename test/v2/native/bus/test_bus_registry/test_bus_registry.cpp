@@ -1343,6 +1343,8 @@ TEST(TypedManagementWait, UnrepresentableSwapIsRejectedBeforeBackendChange)
     v2::i2c::Bus facade;
     auto rejected = facade.swapPending(v2::bus::WaitFor::ms(uint64_t{UINT32_MAX}));
     EXPECT_FALSE(rejected.has_value());
-    if (!rejected.has_value()) EXPECT_EQ(rejected.error(), v2::error::error_t::UNSUPPORTED);
+    if (!rejected.has_value()) {
+        EXPECT_EQ(rejected.error(), v2::error::error_t::UNSUPPORTED);
+    }
     EXPECT_TRUE(facade.swapPending(v2::bus::WaitFor::ms(0)).has_value());
 }

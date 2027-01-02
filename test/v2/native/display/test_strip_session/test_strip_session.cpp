@@ -743,7 +743,7 @@ TEST(StripSessionTest, DirtySubRectGenericAndDirectFb)
         while (auto s = session.borrow()) {
             EXPECT_EQ(s.x(), 8u);
             EXPECT_EQ(s.width(), 12u);
-            EXPECT_EQ(s.y(), static_cast<uint16_t>(6u + strips * 4u));
+            EXPECT_EQ(s.y(), static_cast<uint16_t>(6u + static_cast<unsigned>(strips) * 4u));
             for (uint16_t r = 0u; r < s.height(); ++r) {
                 auto* row = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(s.view().raw.data) +
                                                         static_cast<intptr_t>(r) * s.view().raw.stride_bytes);

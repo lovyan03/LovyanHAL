@@ -25,8 +25,10 @@ public:
     size_t requestFrom(uint8_t address, size_t size, bool send_stop);
     int read();
 
+#if !defined(LHAL_TEST_NO_WIRE_TIMEOUT)
 private:
     uint16_t _timeout_ms = 50;
+#endif
 };
 
 extern TwoWire Wire;

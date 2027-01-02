@@ -647,8 +647,8 @@ void RemoteSession::detachStream(uint8_t stream_id)
     }
     _enc->detach(stream_id);
     _dec->clearSink(stream_id);
-    _stream_used &= ~(1u << stream_id);
-    _stream_quarantined &= ~(1u << stream_id);
+    _stream_used &= static_cast<uint16_t>(~(1u << stream_id));
+    _stream_quarantined &= static_cast<uint16_t>(~(1u << stream_id));
 }
 
 result_t<size_t> RemoteSession::requestStreamConcurrent(
@@ -912,8 +912,8 @@ void RemoteSession::releaseQuarantineForSeq(uint8_t seq)
 {
     for (uint8_t i = 0; i < kMaxStreams; ++i) {
         if ((_stream_quarantined & (1u << i)) != 0 && _quarantine[i].seq == seq) {
-            _stream_quarantined &= ~(1u << i);
-            _stream_used &= ~(1u << i);
+            _stream_quarantined &= static_cast<uint16_t>(~(1u << i));
+            _stream_used &= static_cast<uint16_t>(~(1u << i));
         }
     }
 }
@@ -931,8 +931,8 @@ void RemoteSession::sweepExpiredQuarantine()
         // Same wraparound-safe unsigned-subtraction idiom as
         // awaitResponse()'s timeout check.
         if (static_cast<uint32_t>(now - _quarantine[i].start_ms) >= _config.stream_quarantine_ms) {
-            _stream_quarantined &= ~(1u << i);
-            _stream_used &= ~(1u << i);
+            _stream_quarantined &= static_cast<uint16_t>(~(1u << i));
+            _stream_used &= static_cast<uint16_t>(~(1u << i));
         }
     }
 }

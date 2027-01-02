@@ -1842,7 +1842,7 @@ TEST(SoftwareIBus, CoreTransferWaitsForItsOwnServiceCompletion)
 TEST(SoftwareIBus, CoreTransferErrorPublishesOnceAndUnregistersService)
 {
     ScopedServiceRunnerClear clear_services;
-    auto& gpio = softwareSpiGPIO();
+    (void)softwareSpiGPIO();
 
     lhal::v2::spi::Bus_software bus;
     spi::BusConfig bus_cfg;

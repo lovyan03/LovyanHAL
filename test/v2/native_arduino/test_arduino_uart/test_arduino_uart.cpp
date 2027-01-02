@@ -93,7 +93,7 @@ public:
     {
         room.emplace_back(nowMs + after_ms, bytes);
     }
-    int availableForWrite()
+    int availableForWrite() override
     {
         while (room.size() > 1 && room[1].first <= nowMs) room.pop_front();
         return room.empty() ? 128 : std::max(0, room.front().second);

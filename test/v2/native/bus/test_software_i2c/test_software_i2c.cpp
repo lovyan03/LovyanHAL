@@ -1373,7 +1373,7 @@ TEST(SoftwareIBus, AccessorTransferFailsWhenServiceRunnerIsFull)
     EXPECT_EQ(lhal_test_support::resultOperation(started), lhal::v2::error::error_t::OUT_OF_RESOURCE);
     EXPECT_FALSE(accessor.transferBusy());
 
-    auto ended = accessor.endAccess();
+    (void)accessor.endAccess();
     EXPECT_EQ(lhal::v2::Lovyan_Hal.Services.size(), lhal::v2::service::ServiceRunner::kMaxServices);
     (void)fillers;
 }
@@ -1633,7 +1633,7 @@ TEST(SlaveBusSoftwareRegistration, RegistersAndRemovesBusService)
     };
     class StubSlaveBus : public lhal::v2::i2c::ISlaveBus {
     public:
-        explicit StubSlaveBus(lhal::v2::service::IService* svc) : svc{svc}
+        explicit StubSlaveBus(lhal::v2::service::IService* service_ptr) : svc{service_ptr}
         {
         }
         lhal::v2::result_t<void> init(const lhal::v2::i2c::SlaveBusConfig&) override
@@ -1676,7 +1676,7 @@ TEST(SlaveBusSoftwareRegistration, RegistersAndRemovesBusService)
 
 TEST(SlaveBusSoftwareRegistration, RejectsNullOrDuplicateService)
 {
-    class IdleService : public lhal::v2::service::IService {
+    class IdleServiceLocal : public lhal::v2::service::IService {
     public:
         lhal::v2::service::ServicePoll serviceImpl(const lhal::v2::service::ServiceContext&) override
         {
@@ -1685,7 +1685,7 @@ TEST(SlaveBusSoftwareRegistration, RejectsNullOrDuplicateService)
     };
     class StubSlaveBus : public lhal::v2::i2c::ISlaveBus {
     public:
-        explicit StubSlaveBus(lhal::v2::service::IService* svc) : svc{svc}
+        explicit StubSlaveBus(lhal::v2::service::IService* service_ptr) : svc{service_ptr}
         {
         }
         lhal::v2::result_t<void> init(const lhal::v2::i2c::SlaveBusConfig&) override
@@ -1707,7 +1707,7 @@ TEST(SlaveBusSoftwareRegistration, RejectsNullOrDuplicateService)
         lhal::v2::service::IService* svc = nullptr;
     };
 
-    IdleService service;
+    IdleServiceLocal service;
     StubSlaveBus null_driver{nullptr};
     StubSlaveBus driver{&service};
     lhal::v2::service::ServiceRunner runner;

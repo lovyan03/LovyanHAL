@@ -542,7 +542,7 @@ protected:
 
 TEST_P(SoftwareSpiClock, EachDummyCycleIsOneSampleEdgeBetweenCommandAndData)
 {
-    for (const uint8_t dummies : {0, 1, 3, 8, 13}) {
+    for (const uint8_t dummies : {uint8_t{0}, uint8_t{1}, uint8_t{3}, uint8_t{8}, uint8_t{13}}) {
         SCOPED_TRACE(unsigned(dummies));
         log.clear();
         v2::spi::TransferDesc desc;

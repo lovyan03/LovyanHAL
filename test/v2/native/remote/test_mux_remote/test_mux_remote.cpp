@@ -30,10 +30,11 @@ TEST(MuxRemoteCallbackLifetime, SessionAndAdapterUnregisterFromALongerLivedDecod
     // observable without touching dead memory: nothing may still answer to
     // the destroyed object's address.
     SessionPair pair;
-    void* session_addr = nullptr;
+    uintptr_t session_addr_val = 0;
     {
         remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-        session_addr = &session;
+        void* const session_addr = &session;
+        session_addr_val         = reinterpret_cast<uintptr_t>(session_addr);
         // The constructor registered; prove that before relying on it below.
         EXPECT_TRUE(pair.dec_a.clearFrameHandler(session_addr)) << "the session did not register itself";
         EXPECT_TRUE(pair.dec_a.clearStaleDataObserver(session_addr));
@@ -42,19 +43,22 @@ TEST(MuxRemoteCallbackLifetime, SessionAndAdapterUnregisterFromALongerLivedDecod
     }
     // Comparing the address is safe; dereferencing it would not be. A `true`
     // here means the decoder would still have dispatched into dead storage.
-    EXPECT_FALSE(pair.dec_a.clearFrameHandler(session_addr))
+    void* const dead_session_addr = reinterpret_cast<void*>(session_addr_val);
+    EXPECT_FALSE(pair.dec_a.clearFrameHandler(dead_session_addr))
         << "the decoder still holds the destroyed session as its frame-handler context";
-    EXPECT_FALSE(pair.dec_a.clearStaleDataObserver(session_addr))
+    EXPECT_FALSE(pair.dec_a.clearStaleDataObserver(dead_session_addr))
         << "the decoder still holds the destroyed session as its stale-data context";
 
-    void* adapter_addr = nullptr;
+    uintptr_t adapter_addr_val = 0;
     {
         remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-        adapter_addr = &adapter;
+        void* const adapter_addr = &adapter;
+        adapter_addr_val         = reinterpret_cast<uintptr_t>(adapter_addr);
         EXPECT_TRUE(pair.dec_b.clearFrameHandler(adapter_addr)) << "the adapter did not register itself";
         pair.dec_b.setFrameHandler([](void*, const frame::View&) {}, adapter_addr);
     }
-    EXPECT_FALSE(pair.dec_b.clearFrameHandler(adapter_addr))
+    void* const dead_adapter_addr = reinterpret_cast<void*>(adapter_addr_val);
+    EXPECT_FALSE(pair.dec_b.clearFrameHandler(dead_adapter_addr))
         << "the decoder still holds the destroyed adapter as its frame-handler context";
 }
 
@@ -1062,7 +1066,7 @@ TEST(RemoteTransferWire, ClosedSessionHandleMakesExistingProxyReturnClosed)
     handle->bind(session);
     uart::Bus_remote bus{handle, 0, uart::IBusConfig{}};
 
-    handle->close();
+    ASSERT_TRUE(handle->close().has_value());
     uart::AccessConfig cfg{};
     uint8_t byte = 0x5A;
     data::MemorySource src{&byte, 1};

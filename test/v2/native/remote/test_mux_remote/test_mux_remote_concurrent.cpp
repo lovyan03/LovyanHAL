@@ -2779,9 +2779,9 @@ TEST(MuxRemote, ExternalPollHandlerErrorSurfacesAndRecoversViaService)
         bool fail    = true;
     } handler_ctx;
     adapter.setHandler(
-        [](void* ctx, frame::Kind, uint8_t, data::ConstDataSpan, data::MuxFrameEncoder&,
+        [](void* handler_arg, frame::Kind, uint8_t, data::ConstDataSpan, data::MuxFrameEncoder&,
            data::MuxFrameDecoder&) -> result_t<void> {
-            auto* h = static_cast<HandlerCtx*>(ctx);
+            auto* h = static_cast<HandlerCtx*>(handler_arg);
             ++h->calls;
             if (h->fail) {
                 return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);

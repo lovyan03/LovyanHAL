@@ -84,7 +84,7 @@ TEST(CopyRect, LongRowsMoveSideways)
     for (size_t i = 0u; i < original.size(); ++i) {
         original[i] = static_cast<uint8_t>((i * 2654435761u) >> 11);
     }
-    for (uint16_t width : {127u, 128u, 129u, 256u, 280u}) {
+    for (uint16_t width : {uint16_t{127}, uint16_t{128}, uint16_t{129}, uint16_t{256}, uint16_t{280}}) {
         for (uint16_t from = 0u; from + width <= kLong; from = static_cast<uint16_t>(from + 5u)) {
             for (uint16_t to = 0u; to + width <= kLong; to = static_cast<uint16_t>(to + 3u)) {
                 std::vector<uint8_t> got  = original;

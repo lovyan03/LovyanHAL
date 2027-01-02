@@ -11,7 +11,7 @@
 #include <deque>
 #include <vector>
 
-enum uart_port_t { UART_NUM_0, UART_NUM_1, UART_NUM_LP, UART_NUM_MAX };
+enum uart_port_t : int { UART_NUM_0, UART_NUM_1, UART_NUM_LP, UART_NUM_MAX };
 enum uart_word_length_t { UART_DATA_5_BITS, UART_DATA_6_BITS, UART_DATA_7_BITS, UART_DATA_8_BITS };
 enum uart_stop_bits_t { UART_STOP_BITS_1, UART_STOP_BITS_2 };
 enum uart_parity_t { UART_PARITY_DISABLE, UART_PARITY_EVEN, UART_PARITY_ODD };

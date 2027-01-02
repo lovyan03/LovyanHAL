@@ -719,8 +719,12 @@ protected:
     result_t<void> endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override
     {
         EXPECT_EQ(_source, nullptr);
-        if (observed_binding != nullptr) EXPECT_TRUE(observed_binding->used);
-        if (observed_decoder != nullptr) EXPECT_NE(observed_decoder->source(observed_stream_id), nullptr);
+        if (observed_binding != nullptr) {
+            EXPECT_TRUE(observed_binding->used);
+        }
+        if (observed_decoder != nullptr) {
+            EXPECT_NE(observed_decoder->source(observed_stream_id), nullptr);
+        }
         events.push_back(Event::End);
         if (end_stuck) {
             context.runtime.ending       = bus::EndState::Stuck;

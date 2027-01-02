@@ -14,15 +14,16 @@
 
 #include <cstdint>
 
-inline void gpio_ll_set_level(gpio_dev_t*, uint32_t gpio_num, uint32_t level)
+inline void gpio_ll_set_level(gpio_dev_t*, gpio_num_t gpio_num, uint32_t level)
 {
-    auto& trace = lhal_hostharness::gpioLevelTrace;
-    if (gpio_num >= 64u || (lhal_hostharness::gpioConfiguredMask & (1ULL << gpio_num)) == 0u) {
+    auto& trace         = lhal_hostharness::gpioLevelTrace;
+    const auto pin_num  = static_cast<int>(gpio_num);
+    if (pin_num < 0 || pin_num >= 64 || (lhal_hostharness::gpioConfiguredMask & (1ULL << pin_num)) == 0u) {
         trace.direct_write_to_unconfigured_pin = true;
         return;
     }
-    trace.record(static_cast<int>(gpio_num), level, true);
-    const uint64_t bit = 1ULL << gpio_num;
+    trace.record(pin_num, level, true);
+    const uint64_t bit = 1ULL << pin_num;
     lhal_hostharness::gpioHighMask =
         level != 0 ? (lhal_hostharness::gpioHighMask | bit) : (lhal_hostharness::gpioHighMask & ~bit);
 }

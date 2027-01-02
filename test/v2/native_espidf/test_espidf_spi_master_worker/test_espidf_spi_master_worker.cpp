@@ -332,7 +332,7 @@ std::vector<uint32_t> levelsWrittenTo(int pin, Step&& step)
 }
 
 struct TransferQueryProbe {
-    explicit TransferQueryProbe(Harness& harness) : harness{harness}
+    explicit TransferQueryProbe(Harness& target) : harness{target}
     {
     }
 
@@ -594,7 +594,9 @@ TEST(EspidfSpiMaster, PoolBounceReturnsAndFallbackIsReusedUntilClose)
     const auto reused                  = accessor.transfer(spi::TransferDesc{}, {tx.data(), tx.size()}, {});
     lhal_hostharness::denyDmaHeapAlloc = false;
     EXPECT_FALSE(rejected.has_value());
-    if (!rejected.has_value()) EXPECT_EQ(rejected.error(), error::error_t::OUT_OF_RESOURCE);
+    if (!rejected.has_value()) {
+        EXPECT_EQ(rejected.error(), error::error_t::OUT_OF_RESOURCE);
+    }
     ASSERT_TRUE(reused.has_value()) << error::toString(reused.error());
     EXPECT_EQ(allocator.freeTempBlocks(), 0u);
     ended = accessor.endAccess();
@@ -697,7 +699,9 @@ TEST(EspidfSpiMaster, LazyPoolAdvertisesCreditOnlyAfterSuccessfulAllocation)
     notifier.pump(out, in);
     auto pumped = in.pump(out.output());
     EXPECT_TRUE(pumped.has_value()) << error::toString(pumped.error());
-    if (pumped.has_value()) EXPECT_EQ(*pumped, 1u);
+    if (pumped.has_value()) {
+        EXPECT_EQ(*pumped, 1u);
+    }
     EXPECT_EQ(granted, 0u);
 
     lhal_hostharness::denyDmaHeapAlloc = false;
@@ -1000,7 +1004,7 @@ TEST(EspidfSpiMaster, TxChunksRespectAlignedSdkLimitWithByteRemainders)
     constexpr size_t chunk     = 1216;
     Harness harness{accessConfig(), busConfig(), 0, max_bits};
     auto& driver = lhal_hostharness::fakeSpiMaster();
-    EXPECT_EQ(driver.bus_max_transfer, 32704);
+    EXPECT_EQ(driver.bus_max_transfer, 32704u);
     ASSERT_TRUE(harness.accessor.endAccess().has_value());
     std::vector<uint8_t> tx;
     std::vector<size_t> expected_lengths;
@@ -1722,7 +1726,9 @@ TEST(EspidfSpiMaster, FailedCsReleaseIsEndingFailureAndCloseRetriesThePin)
     EXPECT_EQ(lhal_test_support::resultError(ended), error::error_t::INVALID_ARGUMENT);
     auto rejected = harness.accessor.beginAccess(bus::WaitFor::ms(0));
     EXPECT_FALSE(rejected.has_value());
-    if (!rejected.has_value()) EXPECT_EQ(rejected.error(), error::error_t::INVALID_ARGUMENT);
+    if (!rejected.has_value()) {
+        EXPECT_EQ(rejected.error(), error::error_t::INVALID_ARGUMENT);
+    }
     auto failed_close = harness.bus.close();
     EXPECT_FALSE(failed_close.has_value());
     lhal_hostharness::gpioFailLevelPin = -1;
@@ -1808,7 +1814,9 @@ TEST(EspidfSpiMaster, FailedDeferredReapKeepsDescriptorUntilExplicitRecovery)
     EXPECT_EQ(allocator.freeTempBlocks(), free_held);
     EXPECT_EQ(lhal_hostharness::heapFrees, frees_before);
     EXPECT_EQ(driver.queued.size(), 1u);
-    if (!driver.queued.empty()) EXPECT_EQ(driver.queued.front(), descriptor);
+    if (!driver.queued.empty()) {
+        EXPECT_EQ(driver.queued.front(), descriptor);
+    }
 
     driver.result_error_without_descriptor = ESP_OK;
     driver.ready                           = 1;
@@ -2601,7 +2609,9 @@ TEST(RuntimeTaskIdentity, NullSkipsSelfLockAndCloseChecks)
         spi::MasterAccessor contender{harness.bus, accessConfig()};
         auto busy = contender.beginAccess(bus::WaitFor::ms(0));
         EXPECT_FALSE(busy.has_value());
-        if (!busy.has_value()) EXPECT_EQ(busy.error(), error::error_t::TIMEOUT_ERROR);
+        if (!busy.has_value()) {
+            EXPECT_EQ(busy.error(), error::error_t::TIMEOUT_ERROR);
+        }
         auto ended = harness.accessor.endAccess();
         EXPECT_TRUE(ended.has_value()) << error::toString(lhal_test_support::resultOperation(ended))
                                        << " ending_error=" << error::toString(lhal_test_support::resultError(ended));
@@ -2794,13 +2804,14 @@ TEST(EspidfSpiMaster, SharedRunIsReturnedOnceTheReapAndTheTailReadAreDone)
     driver.result_error_without_descriptor = ESP_OK;
     const auto closed                      = harness.bus.close();
     ASSERT_TRUE(closed.has_value()) << error::toString(closed.error());
-    EXPECT_EQ(driver.transmitted, std::vector<uint8_t>(bytes.begin(), bytes.begin() + lent));
+    const auto lent_diff = static_cast<std::ptrdiff_t>(lent);
+    EXPECT_EQ(driver.transmitted, std::vector<uint8_t>(bytes.begin(), bytes.begin() + lent_diff));
     EXPECT_EQ(alloc.usedBlocks(), used);
 
     auto tail = rx.blocks->peek(1000);
     ASSERT_TRUE(tail.has_value()) << "err=" << error::toString(tail.error());
     ASSERT_EQ(tail->size, rest);
-    EXPECT_TRUE(std::equal(bytes.begin() + lent, bytes.end(), tail->data));
+    EXPECT_TRUE(std::equal(bytes.begin() + lent_diff, bytes.end(), tail->data));
     ASSERT_TRUE(rx.blocks->advance(rest).has_value());
     EXPECT_EQ(alloc.usedBlocks(), held.size());
     for (void* block : held) alloc.deallocate(block);
@@ -3847,7 +3858,9 @@ TEST(EspidfSpiMaster, UnboundedAccessHoldsSdkBusUntilEnd)
     // Taken before the settle and the data, given back after the last one.
     EXPECT_LT(acquired, callIndex(driver.call_order, "polling_transmit"));
     for (size_t i = acquired; i < driver.call_order.size(); ++i) {
-        if (driver.call_order[i] == "polling_transmit") EXPECT_LT(i, released);
+        if (driver.call_order[i] == "polling_transmit") {
+            EXPECT_LT(i, released);
+        }
     }
 
     // The next Access takes it again, and close can remove the device.
@@ -4400,7 +4413,7 @@ TEST(EspidfSpiMaster, StripSessionSpiPipelineOddHeightOutOfOrderAndFinish)
     base.driver.transmitted.clear();
     base.driver.tx_lengths.clear();
 
-    for (int f = 0; f < 2; ++f) {
+    for (unsigned f = 0; f < 2u; ++f) {
         ASSERT_EQ(session.beginFrame(), LHAL_IF_V2_OK);
         // Borrow first two strips and commit them out of order (strip 1 before strip 0).
         auto s0 = session.borrow();
@@ -4408,12 +4421,12 @@ TEST(EspidfSpiMaster, StripSessionSpiPipelineOddHeightOutOfOrderAndFinish)
         ASSERT_TRUE(static_cast<bool>(s0) && static_cast<bool>(s1));
         EXPECT_EQ(s0.y(), 0u);
         EXPECT_EQ(s1.y(), 1u);
-        std::memset(s0.data(), static_cast<uint8_t>(0x10 + f), kW * 2u);
-        std::memset(s1.data(), static_cast<uint8_t>(0x20 + f), kW * 2u);
+        std::memset(s0.data(), static_cast<uint8_t>(0x10u + f), kW * 2u);
+        std::memset(s1.data(), static_cast<uint8_t>(0x20u + f), kW * 2u);
         EXPECT_EQ(s1.commit(), LHAL_IF_V2_OK);
         EXPECT_EQ(s0.commit(), LHAL_IF_V2_OK);
         while (auto s = session.borrow()) {
-            std::memset(s.data(), static_cast<uint8_t>((s.y() + 1u) * 0x10 + f), kW * 2u);
+            std::memset(s.data(), static_cast<uint8_t>((s.y() + 1u) * 0x10u + f), kW * 2u);
             EXPECT_EQ(s.commit(), LHAL_IF_V2_OK);
         }
         EXPECT_EQ(session.endFrame(), LHAL_IF_V2_OK);
@@ -4426,10 +4439,10 @@ TEST(EspidfSpiMaster, StripSessionSpiPipelineOddHeightOutOfOrderAndFinish)
     constexpr size_t kFramePixels = static_cast<size_t>(kH) * kW * 2u;
     constexpr size_t kFrameWire   = 8u + kFramePixels;
     ASSERT_EQ(base.driver.transmitted.size(), 2u * kFrameWire);
-    for (int f = 0; f < 2; ++f) {
+    for (unsigned f = 0; f < 2u; ++f) {
         const size_t pix_off = static_cast<size_t>(f) * kFrameWire + 8u;
         for (uint16_t y = 0; y < kH; ++y) {
-            const uint8_t expected = static_cast<uint8_t>((y + 1u) * 0x10 + f);
+            const uint8_t expected = static_cast<uint8_t>((y + 1u) * 0x10u + f);
             for (size_t b = 0; b < kW * 2u; ++b) {
                 EXPECT_EQ(base.driver.transmitted[pix_off + y * kW * 2u + b], expected)
                     << "frame=" << f << " y=" << y << " b=" << b;

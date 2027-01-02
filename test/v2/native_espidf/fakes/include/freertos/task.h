@@ -111,8 +111,8 @@ inline BaseType_t xTaskCreate(TaskFunction_t function, const char*, configSTACK_
     lhal_hostharness::holdNewTasks = false;
     if (lhal_hostharness::releaseNextTaskOnYield) {
         lhal_hostharness::releaseNextTaskOnYield = false;
-        lhal_hostharness::nextTaskYield          = {[](void* arg) {
-                                                auto* deferred_task = static_cast<lhal_hostharness::HostTask*>(arg);
+        lhal_hostharness::nextTaskYield          = {[](void* task_arg) {
+                                                auto* deferred_task = static_cast<lhal_hostharness::HostTask*>(task_arg);
                                                 {
                                                     std::lock_guard<std::mutex> lock(deferred_task->mutex);
                                                     deferred_task->start_released = true;

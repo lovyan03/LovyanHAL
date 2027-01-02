@@ -102,7 +102,8 @@ public:
         }
         _sdl_video_inited = true;
 
-        const SDL_WindowFlags wflags = cfg.hidden ? SDL_WINDOW_HIDDEN : 0u;
+        const SDL_WindowFlags wflags =
+            cfg.hidden ? static_cast<SDL_WindowFlags>(SDL_WINDOW_HIDDEN) : SDL_WindowFlags{0};
         _window = SDL_CreateWindow(cfg.title ? cfg.title : "LHAL Display", static_cast<int>(cfg.width) * _cfg.scale,
                                    static_cast<int>(cfg.height) * _cfg.scale, wflags);
         if (_window == nullptr) {

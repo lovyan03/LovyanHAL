@@ -66,7 +66,29 @@ jobs:
             echo "Error: expected at least 17 non-TSan test_* envs, found $count" >&2
             exit 1
           fi
-          pio test "${envs[@]}" --without-uploading
+          pio test "${envs[@]}" --without-uploading 2>&1 | tee /tmp/pio_native_test.log
+          warn_file="$(mktemp)"
+          filtered="$(mktemp)"
+          trap 'rm -f "$warn_file" "$filtered"' EXIT
+          grep_rc=0
+          grep -E '(^|/)([^[:space:]:]+:[0-9]+(:[0-9]+)?:|cc1(plus)?:) warning:' /tmp/pio_native_test.log > "$warn_file" || grep_rc=$?
+          if [ "$grep_rc" -gt 1 ]; then
+            echo "warning scan failed (grep exit $grep_rc)" >&2
+            exit 1
+          fi
+          filt_rc=0
+          grep -vE 'googlemock/include/gmock/gmock-function-mocker\.h:' "$warn_file" > "$filtered" || filt_rc=$?
+          if [ "$filt_rc" -gt 1 ]; then
+            echo "warning filter failed (grep exit $filt_rc)" >&2
+            exit 1
+          fi
+          warn_count="$(wc -l < "$filtered" | tr -d ' ')"
+          echo "Compiler warnings: $warn_count"
+          if [ "$warn_count" -ne 0 ]; then
+            echo "=== Compiler warnings (unique) ===" >&2
+            sort -u "$filtered" >&2
+            exit 1
+          fi
 
   tsan:
     name: PlatformIO TSan (registry gate)
@@ -95,4 +117,27 @@ jobs:
         run: pip3 install -U platformio
 
       - name: Run test_native_registry_gate_tsan
-        run: pio test -e test_native_registry_gate_tsan --without-uploading
+        run: |
+          pio test -e test_native_registry_gate_tsan --without-uploading 2>&1 | tee /tmp/pio_tsan_test.log
+          warn_file="$(mktemp)"
+          filtered="$(mktemp)"
+          trap 'rm -f "$warn_file" "$filtered"' EXIT
+          grep_rc=0
+          grep -E '(^|/)([^[:space:]:]+:[0-9]+(:[0-9]+)?:|cc1(plus)?:) warning:' /tmp/pio_tsan_test.log > "$warn_file" || grep_rc=$?
+          if [ "$grep_rc" -gt 1 ]; then
+            echo "warning scan failed (grep exit $grep_rc)" >&2
+            exit 1
+          fi
+          filt_rc=0
+          grep -vE 'googlemock/include/gmock/gmock-function-mocker\.h:' "$warn_file" > "$filtered" || filt_rc=$?
+          if [ "$filt_rc" -gt 1 ]; then
+            echo "warning filter failed (grep exit $filt_rc)" >&2
+            exit 1
+          fi
+          warn_count="$(wc -l < "$filtered" | tr -d ' ')"
+          echo "Compiler warnings: $warn_count"
+          if [ "$warn_count" -ne 0 ]; then
+            echo "=== Compiler warnings (unique) ===" >&2
+            sort -u "$filtered" >&2
+            exit 1
+          fi

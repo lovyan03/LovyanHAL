@@ -1410,7 +1410,9 @@ TEST(RemoteAtomicTransfer, SpiEndUsesTheSamePublicProjectionAsThePeer)
         EXPECT_EQ(observed.ending(), item.ending);
         auto ended = bus::detail::accessEndResult(observed);
         EXPECT_EQ(ended.has_value(), item.expected == E::OK);
-        if (!ended.has_value()) EXPECT_EQ(ended.error(), item.expected);
+        if (!ended.has_value()) {
+            EXPECT_EQ(ended.error(), item.expected);
+        }
         EXPECT_FALSE(host.inAccess());
     }
 }
@@ -1687,7 +1689,7 @@ protected:
         // Rising edge of SCL: sample data bit (bits 0..7)
         if (!prev_scl && cur_scl) {
             if (_bit_idx < 8) {
-                _cur_byte = static_cast<uint8_t>((_cur_byte << 1) | (cur_sda ? 1u : 0u));
+                _cur_byte = static_cast<uint8_t>((static_cast<unsigned>(_cur_byte) << 1) | (cur_sda ? 1u : 0u));
                 ++_bit_idx;
             }
         }

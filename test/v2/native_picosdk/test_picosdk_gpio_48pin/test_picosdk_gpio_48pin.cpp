@@ -36,9 +36,9 @@ TEST(PicoSdkGpio48Pin, LocatePinIndividualIoAndBoundaryReject)
     EXPECT_EQ(loc47.bit_index, 15u);
 
     for (const uint16_t pin_num : {uint16_t{31u}, uint16_t{32u}, uint16_t{47u}}) {
-        auto* port = mcu_gpio->portForPin(pin_num);
+        auto* port = mcu_gpio->portForPin(static_cast<lhal::v2::types::gpio_local_pin_t>(pin_num));
         ASSERT_NE(port, nullptr);
-        auto pin = port->getPin(pin_num);
+        auto pin = port->getPin(static_cast<lhal::v2::types::gpio_local_pin_t>(pin_num));
         ASSERT_TRUE(pin.isValid());
         auto r = pin.setMode(lhal::v2::types::gpio_mode_t::Output);
         ASSERT_TRUE(r.has_value()) << lhal::v2::error::toString(r.error());

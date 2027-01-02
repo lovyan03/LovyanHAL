@@ -921,15 +921,14 @@ result_t<bool> Bus_espidf::ensureDevice(const spi::MasterAccessConfig& cfg)
         _device = nullptr;
         return lhal::v2::make_unexpected(mapped);
     }
+    uint32_t effective_freq_hz = 0;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
     // From here the device exists: a later failure must remove it again
     // instead of leaking the SDK device handle.
     auto fail_after_add = [this](error::error_t err) -> result_t<bool> {
         (void)removeDevice();
         return lhal::v2::make_unexpected(err);
     };
-
-    uint32_t effective_freq_hz = 0;
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
     // For a DMA bus the SDK bounds this by SPI_LL_DMA_MAX_BIT_LEN / 8.
     size_t max_bytes  = 0;
     auto limit_status = impl_espidf::mapEspErr(::spi_bus_get_max_transaction_len(_host, &max_bytes));

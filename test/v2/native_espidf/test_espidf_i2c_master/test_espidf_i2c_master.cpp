@@ -824,8 +824,8 @@ TEST(EspidfI2cNative, BorrowedTransferWaitsForQueuedCompletion)
 #endif
     for (const auto& [error, ending] : cases) {
         i2cMaster.calls.clear();
-        i2cMaster.wire_hook = [&, error = error] {
-            if (i2cMaster.calls.back() == "write" && i2cMaster.calls.size() == 1) i2cMaster.wire_error = error;
+        i2cMaster.wire_hook = [&, err = error] {
+            if (i2cMaster.calls.back() == "write" && i2cMaster.calls.size() == 1) i2cMaster.wire_error = err;
         };
         ASSERT_TRUE(accessor.beginAccess(bus::WaitFor::ms(1000)).has_value());
         (void)accessor.write(data::ConstDataSpan{&byte, 1});
@@ -951,7 +951,9 @@ TEST(EspidfI2cMaster, OccupiedCandidateIsPreservedAcrossSelectionAndReconfigurat
     i2c::Bus_espidf peer;
     auto exhausted = peer.init(wiring(19, 18));
     EXPECT_FALSE(exhausted.has_value());
-    if (!exhausted.has_value()) EXPECT_EQ(exhausted.error(), error::error_t::OUT_OF_RESOURCE);
+    if (!exhausted.has_value()) {
+        EXPECT_EQ(exhausted.error(), error::error_t::OUT_OF_RESOURCE);
+    }
     auto reconfigured = bus.init(wiring(19, 18));
     EXPECT_TRUE(reconfigured.has_value()) << error::toString(reconfigured.error());
     EXPECT_EQ(bus.controllerId(), 1);

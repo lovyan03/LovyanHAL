@@ -40,12 +40,22 @@ void operator delete(void* ptr) noexcept
     std::free(ptr);
 }
 
+void operator delete(void* ptr, std::size_t) noexcept
+{
+    std::free(ptr);
+}
+
 void* operator new[](std::size_t size)
 {
     return ::operator new(size);
 }
 
 void operator delete[](void* ptr) noexcept
+{
+    ::operator delete(ptr);
+}
+
+void operator delete[](void* ptr, std::size_t) noexcept
 {
     ::operator delete(ptr);
 }

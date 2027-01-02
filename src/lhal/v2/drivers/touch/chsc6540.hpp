@@ -51,9 +51,10 @@ public:
         if (status != LHAL_IF_V2_OK) {
             return status;
         }
-        _observed           = false;
-        _last_had_active    = false;
-        const uint32_t caps = (cfg.max_points > 1u) ? LHAL_IF_V2_TOUCH_PANEL_CAP_MULTI_TOUCH : 0u;
+        _observed        = false;
+        _last_had_active = false;
+        const uint32_t caps =
+            (cfg.max_points > 1u) ? static_cast<uint32_t>(LHAL_IF_V2_TOUCH_PANEL_CAP_MULTI_TOUCH) : 0u;
         return TouchDevice::begin({cfg.min_x, cfg.max_x, cfg.min_y, cfg.max_y, caps, cfg.max_points, 1u, 1u, 0u},
                                   cfg.axis);
     }
@@ -113,8 +114,8 @@ public:
         for (unsigned i = 0u; i < records; ++i) {
             const uint8_t* d = &data[1u + 6u * i];
             auto& p          = points[count++];
-            p.x              = ((d[0] & 0x0Fu) << 8) | d[1];
-            p.y              = ((d[2] & 0x0Fu) << 8) | d[3];
+            p.x              = static_cast<int32_t>(((d[0] & 0x0Fu) << 8) | d[1]);
+            p.y              = static_cast<int32_t>(((d[2] & 0x0Fu) << 8) | d[3]);
             p.id             = static_cast<uint16_t>(i);
             p.size           = 1u;
             p.pressure       = 1u;  // Binary contact indicator (unmeasured).

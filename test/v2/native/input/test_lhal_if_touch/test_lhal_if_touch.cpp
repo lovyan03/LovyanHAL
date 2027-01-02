@@ -430,10 +430,14 @@ TEST(TouchTransform, Overflow)
 }
 TEST(TouchTransform, ApplyTransformFlags)
 {
-    static_assert(LHAL_IF_V2_TOUCH_TRANSFORM_NONE == LHAL_IF_V2_DISPLAY_TRANSFORM_NONE);
-    static_assert(LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY == LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY);
-    static_assert(LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X == LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X);
-    static_assert(LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y == LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y);
+    static_assert(static_cast<uint32_t>(LHAL_IF_V2_TOUCH_TRANSFORM_NONE) ==
+                  static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_TRANSFORM_NONE));
+    static_assert(static_cast<uint32_t>(LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY) ==
+                  static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_TRANSFORM_SWAP_XY));
+    static_assert(static_cast<uint32_t>(LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_X) ==
+                  static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_X));
+    static_assert(static_cast<uint32_t>(LHAL_IF_V2_TOUCH_TRANSFORM_MIRROR_Y) ==
+                  static_cast<uint32_t>(LHAL_IF_V2_DISPLAY_TRANSFORM_MIRROR_Y));
 
     constexpr int32_t w = 20;
     constexpr int32_t h = 10;
