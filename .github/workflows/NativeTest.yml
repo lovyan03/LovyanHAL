@@ -11,6 +11,7 @@ on:
       - 'impl/**'
       - 'test/v2/**'
       - 'examples/v2/Advanced/BytecodeAsync/scripts.hpp'
+      - 'examples/v2/SDL3/**'
       - 'platformio.ini'
       - '.github/workflows/NativeTest.yml'
   pull_request:
@@ -23,6 +24,10 @@ defaults:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+
+env:
+  SDL3_VERSION: 3.4.22
+  SDL3_SHA256: 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
 
 jobs:
   native-and-fake:
@@ -141,3 +146,83 @@ jobs:
             sort -u "$filtered" >&2
             exit 1
           fi
+
+  sdl3-example:
+    name: Linux GCC + SDL3 3.4.22 (headless example)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Cache SDL3 ${{ env.SDL3_VERSION }}
+        id: cache-sdl3
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/sdl3
+          key: ${{ runner.os }}-sdl3-headless-${{ env.SDL3_VERSION }}-v1
+
+      - name: Build and install minimal headless SDL3 ${{ env.SDL3_VERSION }}
+        if: steps.cache-sdl3.outputs.cache-hit != 'true'
+        run: |
+          tarball="${RUNNER_TEMP}/SDL3-${SDL3_VERSION}.tar.gz"
+          src_dir="${RUNNER_TEMP}/sdl3-src"
+          build_dir="${RUNNER_TEMP}/sdl3-build"
+          install_dir="${RUNNER_TEMP}/sdl3"
+          trap 'rm -rf "$tarball" "$src_dir" "$build_dir"' EXIT
+          curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz" -o "$tarball"
+          echo "${SDL3_SHA256}  ${tarball}" | sha256sum -c -
+          mkdir -p "$src_dir"
+          tar -xzf "$tarball" --strip-components=1 -C "$src_dir"
+          cmake -S "$src_dir" -B "$build_dir" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$install_dir" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DSDL_SHARED=ON \
+            -DSDL_STATIC=OFF \
+            -DSDL_TEST_LIBRARY=OFF \
+            -DSDL_TESTS=OFF \
+            -DSDL_EXAMPLES=OFF \
+            -DSDL_VIDEO=ON \
+            -DSDL_AUDIO=ON \
+            -DSDL_RENDER=ON \
+            -DSDL_DUMMYVIDEO=ON \
+            -DSDL_DUMMYAUDIO=ON \
+            -DSDL_UNIX_CONSOLE_BUILD=ON \
+            -DSDL_X11=OFF \
+            -DSDL_WAYLAND=OFF \
+            -DSDL_KMSDRM=OFF \
+            -DSDL_OPENGL=OFF \
+            -DSDL_OPENGLES=OFF \
+            -DSDL_VULKAN=OFF \
+            -DSDL_GPU=OFF \
+            -DSDL_ALSA=OFF \
+            -DSDL_PULSEAUDIO=OFF \
+            -DSDL_PIPEWIRE=OFF \
+            -DSDL_JACK=OFF \
+            -DSDL_SNDIO=OFF \
+            -DSDL_OSS=OFF \
+            -DSDL_DBUS=OFF \
+            -DSDL_IBUS=OFF \
+            -DSDL_LIBUDEV=OFF \
+            -DSDL_LIBURING=OFF \
+            -DSDL_JOYSTICK=OFF \
+            -DSDL_HAPTIC=OFF \
+            -DSDL_HIDAPI=OFF \
+            -DSDL_CAMERA=OFF \
+            -DSDL_SENSOR=OFF \
+            -DSDL_TRAY=OFF \
+            -DSDL_DIALOG=OFF
+          cmake --build "$build_dir" --parallel "$(nproc)"
+          cmake --install "$build_dir"
+
+      - name: Build and run SDL3 headless example (GCC -Werror)
+        run: |
+          export PKG_CONFIG_PATH="${RUNNER_TEMP}/sdl3/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+          export LD_LIBRARY_PATH="${RUNNER_TEMP}/sdl3/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          g++ --version
+          sdl_ver="$(pkg-config --modversion sdl3)"
+          echo "sdl3 version: ${sdl_ver}"
+          test "${sdl_ver}" = "${SDL3_VERSION}"
+          out_log="${RUNNER_TEMP}/sdl3_example_check.log"
+          make -C examples/v2/SDL3 CXX=g++ check 2>&1 | tee "$out_log"
+          grep -qE '^SDL3_DEMO_EXIT rc=0 frames=5 out_frames=[1-9][0-9]* ' "$out_log"
