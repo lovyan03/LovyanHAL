@@ -14,6 +14,7 @@
 #include "lhal/v2/hal/bus/transfer_drain.hpp"
 
 #include <driver/gpio.h>
+#include <esp_attr.h>
 #include <esp_err.h>
 
 namespace lhal::v2::pdm {
@@ -29,16 +30,20 @@ error::error_t mapEspErr(esp_err_t err)
 }
 }  // namespace
 
-bool Bus_espidf::onRecvCallback(i2s_chan_handle_t, i2s_event_data_t* event, void* user_ctx)
+IRAM_ATTR bool Bus_espidf::onRecvCallback(i2s_chan_handle_t, i2s_event_data_t* event, void* user_ctx)
 {
     if (event == nullptr || user_ctx == nullptr) {
         return false;
     }
-    auto* self       = static_cast<Bus_espidf*>(user_ctx);
-    const size_t cap = self->_dma_capacity;
-    size_t current   = self->_dma_available.load(std::memory_order_relaxed);
+    auto* self          = static_cast<Bus_espidf*>(user_ctx);
+    const size_t cap    = self->_dma_capacity;
+    const size_t add_sz = event->size;
+    size_t current      = self->_dma_available.load(std::memory_order_relaxed);
     for (;;) {
-        const size_t next = i2s::detail_espidf_i2s::accumulateSaturating(current, event->size, cap);
+        const size_t next = (current >= cap) ? cap : ((add_sz >= cap - current) ? cap : (current + add_sz));
+        if (next == current) {
+            break;
+        }
         if (self->_dma_available.compare_exchange_weak(current, next, std::memory_order_relaxed)) {
             break;
         }

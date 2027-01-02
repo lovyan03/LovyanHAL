@@ -72,6 +72,12 @@ public:
         _backend = backend;
     }
 
+    /*! @brief Return whether this view is backed by a local resource domain (false for remote or unbound). */
+    bool hasLocalDomain() const noexcept
+    {
+        return _backend != nullptr && _backend->localResourceDomain() != nullptr;
+    }
+
     /*!
       @brief Acquire from the selected provider using only portable fields.
 

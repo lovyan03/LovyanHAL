@@ -330,6 +330,12 @@ struct IAccessor {
     /*! @brief Return whether the concrete accessor currently owns an operation. */
     bool inAccess(void) const;
 
+    /*! @brief Return whether the last Access lock release failed (bus fenced broken). */
+    bool accessUnlockFailed(void) const noexcept
+    {
+        return _access_unlock_failed;
+    }
+
     /*!
       @brief Sibling accessor sharing one logical lock scope with this one
              (combined-accessor plumbing — e.g. the TX/RX children of

@@ -3,6 +3,7 @@
 
 #include "../i2c_util.hpp"
 
+#include <lhal/v2/hal/audio/audio.hpp>
 #include <lhal/v2/hal/bus/bus_view.hpp>
 #include <lhal/v2/hal/display/display.hpp>
 #include <lhal/v2/drivers/display/ili9342e.hpp>
@@ -78,6 +79,11 @@ public:
         if (brightness_.valid()) {
             (void)brightness_.setLevel(0u);
         }
+        audio_out_device_.end();
+        audio_in_device_.end();
+        audio_out_       = {};
+        audio_in_        = {};
+        spk_pa_token_    = 0u;
         brightness_      = {};
         backlight_token_ = 0u;
         backlight_level_ = 0u;
@@ -95,8 +101,8 @@ public:
         panel_kind_         = PanelKind::Unknown;
         panel_probe_failed_ = false;
         board_name_         = "M5Stack Core2";
-        panel_state_ = touch_state_ = SlotState::NotStarted;
-        last_error_[0]              = 0;
+        panel_state_ = touch_state_ = audio_out_state_ = audio_in_state_ = SlotState::NotStarted;
+        last_error_[0]                                                   = 0;
     }
 
 private:
@@ -105,6 +111,7 @@ private:
     const char* board_name_   = "M5Stack Core2";
     uint64_t backlight_token_ = 0u;
     uint16_t backlight_level_ = 0u;
+    uint64_t spk_pa_token_    = 0u;
 
     static constexpr int kScreenW                    = 320;
     static constexpr int kScreenH                    = 240;
@@ -116,6 +123,40 @@ private:
     bool touch_int_ok_ = false;
     bus::OwnedBus<spi::BusHandle> spi_bus_{};
     display::PortableSpiDisplay display_device_{};
+    // Core2/Tough share GPIO 0 between I2S WS (speaker) and PDM CLK (mic), so
+    // playback and capture are mutually exclusive half-duplex streams.
+    audio::I2sDuplexCoordinator audio_coord_{true};
+    audio::I2sAudioOut audio_out_device_{};
+    audio::PdmAudioIn audio_in_device_{};
+
+    static lhal_if_v2_status_t opSetSpeakerPa(void* ctx, uint64_t token, bool on) noexcept
+    {
+        auto* self = static_cast<Core2*>(ctx);
+        if (self == nullptr || self->spk_pa_token_ == 0u || self->spk_pa_token_ != token || !self->i2c_bus_.valid()) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        i2c::MasterAccessor axp{self->i2c_bus_.handle(), i2c::MasterAccessConfig{}.setAddress(0x34).setFreq(400000)};
+        result_t<void> res{};
+        if (self->pmic_kind_ == PmicKind::Axp192) {
+            // AXP192 GPIO2 (reg 0x93): 0x06 = floating/high (PA ON), 0x05 = LOW (PA OFF).
+            auto wr = axp.writeRegister8(0x93, on ? 0x06u : 0x05u);
+            if (!wr.has_value()) res = make_unexpected(wr.error());
+        } else if (self->pmic_kind_ == PmicKind::Axp2101) {
+            // AXP2101 ALDO3 (reg 0x94 voltage, reg 0x90 bit 2 enable): 3.3V = 0x1C.
+            if (on) {
+                auto wr = axp.writeRegister8(0x94, 0x1Cu);
+                if (!wr.has_value()) res = make_unexpected(wr.error());
+                if (res.has_value()) res = axp.modifyRegister8(0x90, 0x00u, 0x04u);
+            } else {
+                res = axp.modifyRegister8(0x90, 0x04u, 0x00u);
+            }
+        } else {
+            return LHAL_IF_V2_UNSUPPORTED;
+        }
+        return res.has_value() ? LHAL_IF_V2_OK : static_cast<lhal_if_v2_status_t>(res.error());
+    }
+
+    static constexpr audio::PaSwitchOps kSpeakerPaOps = {&Core2::opSetSpeakerPa};
 
     static lhal_if_v2_status_t opSetBacklightLevel(void* ctx, uint64_t token, uint16_t level) noexcept
     {
@@ -230,8 +271,10 @@ private:
 
         int64_t rst_release_us = 0;
         if (pmic_kind_ == PmicKind::Axp192) {
-            // Keep both DCDC3 (Core2 BL) and LDO3 (Tough BL) off through reset and clear.
+            // Keep both DCDC3 (Core2 BL) and LDO3 (Tough BL) off through reset and clear,
+            // and keep speaker PA (GPIO2) off until audioOut().start() runs.
             step(axp, 0x12, 0x0A, 0x00);
+            wr(axp, 0x93, 0x05);          // GPIO2 LOW (SPK_EN off)
             step(axp, 0x95, 0x8D, 0x84);  // GPIO4 output
             step(axp, 0x28, 0x00, 0xF0);  // LDO2 3.3V
             step(axp, 0x12, 0x00, 0x04);  // LDO2 enable
@@ -245,8 +288,8 @@ private:
             if (!res.has_value()) return res;
             rst_release_us = esp_timer_get_time();
         } else {
-            // Core2 v1.1 (AXP2101): keep BLDO1 (backlight) off, pulse ALDO2 (LCD_RST).
-            step(axp, 0x90, 0x10, 0x00);
+            // Core2 v1.1 (AXP2101): keep BLDO1 (backlight) and ALDO3 (SPK_EN) off, pulse ALDO2 (LCD_RST).
+            step(axp, 0x90, 0x14, 0x00);
             step(axp, 0x23, 0x1F, 0x00);
             step(axp, 0x90, 0x00, 0x08);  // ALDO4
             step(axp, 0x80, 0x00, 0x05);
@@ -331,6 +374,36 @@ private:
             touch_state_ = initToughTouch(hal) ? SlotState::Ready : SlotState::Failed;
         } else {
             touch_state_ = initTouch(hal) ? SlotState::Ready : SlotState::Failed;
+        }
+        initAudio(hal);
+    }
+
+    void initAudio(Hal& hal)
+    {
+        spk_pa_token_ = audio::nextToken();
+        audio::I2sAudioOutConfig out_cfg{};
+        out_cfg.default_format      = {44100u, LHAL_IF_V2_AUDIO_SAMPLE_FMT_S16_LE, 1u, 0u};
+        out_cfg.pa_switch           = audio::PaSwitchHandle{this, &kSpeakerPaOps, spk_pa_token_};
+        out_cfg.pa_enable_delay_ms  = 20u;
+        out_cfg.pa_disable_delay_ms = 5u;
+        out_cfg.coordinator         = &audio_coord_;
+        const auto i2s_cfg          = i2s::BusConfig{}.setPinBclk(12).setPinWs(0).setPinDout(2);
+        if (audio_out_device_.begin(hal.I2S, i2s_cfg, out_cfg) == LHAL_IF_V2_OK) {
+            audio_out_       = audio_out_device_.handle();
+            audio_out_state_ = SlotState::Ready;
+        } else {
+            audio_out_state_ = SlotState::Failed;
+        }
+
+        audio::PdmAudioInConfig in_cfg{};
+        in_cfg.default_format = {16000u, LHAL_IF_V2_AUDIO_SAMPLE_FMT_S16_LE, 1u, 0u};
+        in_cfg.coordinator    = &audio_coord_;
+        const auto pdm_cfg    = pdm::BusConfig{}.setPinClk(0).setPinDin(34);
+        if (audio_in_device_.begin(hal.PDM, pdm_cfg, in_cfg) == LHAL_IF_V2_OK) {
+            audio_in_       = audio_in_device_.handle();
+            audio_in_state_ = SlotState::Ready;
+        } else {
+            audio_in_state_ = SlotState::Failed;
         }
     }
 

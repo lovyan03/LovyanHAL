@@ -16,6 +16,10 @@
 
 namespace lhal::v2::pdm {
 
+namespace detail {
+class ScopedReadTimeout;
+}
+
 /*! @brief Opaque 8-byte handle to a PDM bus owned by the global bus registry. */
 using BusHandle = bus::TypedBusHandle<types::bus_kind_t::PDM, bus::BusRole::Master>;
 
@@ -370,6 +374,7 @@ struct RxAccessor : public bus::IAccessor, public data::StreamReader {
 
 private:
     friend struct bus::detail::AccessEnd;
+    friend class detail::ScopedReadTimeout;
     bus::EndResult endAccessInternal();
 
 public:
@@ -391,6 +396,24 @@ private:
     bus::TransferStatus _last_transfer_status{};
     uint32_t _next_transfer_id = 0;
 };
+
+namespace detail {
+
+/*! @brief Internal per-call RX timeout override that also works inside an open Access. */
+class ScopedReadTimeout {
+public:
+    ScopedReadTimeout(RxAccessor& accessor, bus::Wait timeout);
+    ~ScopedReadTimeout();
+
+    ScopedReadTimeout(const ScopedReadTimeout&)            = delete;
+    ScopedReadTimeout& operator=(const ScopedReadTimeout&) = delete;
+
+private:
+    RxAccessor& _accessor;
+    bus::Wait _saved;
+};
+
+}  // namespace detail
 
 struct IBus : public bus::IBus {
     const IBusConfig& getConfig() const override

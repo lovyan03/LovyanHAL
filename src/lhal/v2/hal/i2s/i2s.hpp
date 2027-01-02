@@ -51,7 +51,8 @@ namespace lhal::v2::i2s {
 
 namespace detail {
 class ScopedWriteTimeout;
-}
+class ScopedReadTimeout;
+}  // namespace detail
 
 /*! @brief Opaque 8-byte handle to an I2S bus owned by the global bus registry. */
 using BusHandle = bus::TypedBusHandle<types::bus_kind_t::I2S, bus::BusRole::Master>;
@@ -656,6 +657,8 @@ private:
     uint32_t _next_transfer_id  = 0;
 };
 
+struct RxAccessor;
+
 namespace detail {
 
 /*! @brief Internal per-call TX timeout override that also works inside an open Access. */
@@ -669,6 +672,20 @@ public:
 
 private:
     TxAccessor& _accessor;
+    bus::Wait _saved;
+};
+
+/*! @brief Internal per-call RX timeout override that also works inside an open Access. */
+class ScopedReadTimeout {
+public:
+    ScopedReadTimeout(RxAccessor& accessor, bus::Wait timeout);
+    ~ScopedReadTimeout();
+
+    ScopedReadTimeout(const ScopedReadTimeout&)            = delete;
+    ScopedReadTimeout& operator=(const ScopedReadTimeout&) = delete;
+
+private:
+    RxAccessor& _accessor;
     bus::Wait _saved;
 };
 
@@ -740,6 +757,7 @@ struct RxAccessor : public bus::IAccessor, public data::StreamReader {
 
 private:
     friend struct bus::detail::AccessEnd;
+    friend class detail::ScopedReadTimeout;
     bus::EndResult endAccessInternal();
 
 public:
@@ -856,6 +874,7 @@ struct Accessor {
 
 private:
     friend struct bus::detail::AccessEnd;
+    friend class detail::ScopedReadTimeout;
     bus::EndResult endAccessInternal();
 
 public:

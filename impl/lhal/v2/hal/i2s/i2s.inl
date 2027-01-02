@@ -27,6 +27,17 @@ detail::ScopedWriteTimeout::~ScopedWriteTimeout()
     _accessor._context.config.write_timeout = _saved;
 }
 
+detail::ScopedReadTimeout::ScopedReadTimeout(RxAccessor& accessor, bus::Wait timeout)
+    : _accessor{accessor}, _saved{accessor._context.config.read_timeout}
+{
+    _accessor._context.config.read_timeout = timeout;
+}
+
+detail::ScopedReadTimeout::~ScopedReadTimeout()
+{
+    _accessor._context.config.read_timeout = _saved;
+}
+
 TxAccessor::TxAccessor(IBus& bus, const AccessConfig& access_config)
     : bus::IAccessor{bus}, _context{makeOperationContext(access_config)}
 {
