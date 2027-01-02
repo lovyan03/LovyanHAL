@@ -250,6 +250,16 @@ private:
         return pw->set_brightness(self->_target.raw.ctx, self->_target.raw.token, level);
     }
 
+    static lhal_if_v2_status_t opGetBrightness(void* ctx, uint64_t token, uint16_t* out_level) noexcept
+    {
+        auto* self = static_cast<AlignedFramebufferDisplay*>(ctx);
+        if (self == nullptr || !self->checkToken(token)) return LHAL_IF_V2_CLOSED;
+        if (out_level == nullptr) return LHAL_IF_V2_INVALID_ARGUMENT;
+        const auto* pw = self->_target.extPower();
+        if (pw == nullptr || pw->get_brightness == nullptr) return LHAL_IF_V2_UNSUPPORTED;
+        return pw->get_brightness(self->_target.raw.ctx, self->_target.raw.token, out_level);
+    }
+
     static lhal_if_v2_status_t opSetSleep(void* ctx, uint64_t token, uint8_t sleep) noexcept
     {
         auto* self = static_cast<AlignedFramebufferDisplay*>(ctx);
@@ -277,6 +287,7 @@ private:
         opSetPower,
         opSetSleep,
         opSetBrightness,
+        opGetBrightness,
     };
 
     static constexpr lhal_if_v2_display_ops_t kOps = {

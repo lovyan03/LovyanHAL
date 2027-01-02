@@ -9,7 +9,7 @@
 namespace lhal::v2::boards {
 enum class ProbeResult : uint8_t { NoMatch, Match, Indeterminate };
 // Ok and a succeeded board begin() indicate platform initialization only.
-// Check displayCount(), panelState() and touchState() for device availability.
+// Check displayCount(), panelState() (display) and touchPanelState() for device availability.
 // Parameterless begin() starts the default local Hal if unbound; begin(Hal&) and
 // candidate boards' probe(Hal&) borrow an already-connected local Hal and reject
 // unbound, ending, or external bindings before I/O without stopping an active board.
@@ -88,6 +88,10 @@ public:
     {
         return i == 0 ? display_ : lhal_if::v2::DisplayHandle{};
     }
+    // Board-level wiring helper. After a display is initialized, prefer
+    // `display(i).extPower()` (outside any begin_access/end_access scope, from
+    // the drawing task) for normal brightness control so OLEDs and LCDs share
+    // one contract.
     size_t brightnessCount() const noexcept
     {
         return brightness_.valid() ? 1 : 0;
@@ -100,26 +104,26 @@ public:
     {
         return (i == 0 && display_.valid()) ? brightness_ : display::BrightnessHandle{};
     }
-    size_t touchCount() const noexcept
+    size_t touchPanelCount() const noexcept
     {
         return touch_handle_.valid() ? 1 : 0;
     }
-    lhal_if::v2::TouchHandle touch(size_t i) const noexcept
+    lhal_if::v2::TouchPanelHandle touchPanel(size_t i) const noexcept
     {
-        return i == 0 ? touch_handle_ : lhal_if::v2::TouchHandle{};
+        return i == 0 ? touch_handle_ : lhal_if::v2::TouchPanelHandle{};
     }
-    // The index k in touch(k) is not guaranteed to match a display index.
-    // Use touchForDisplay(i) to get the primary touch input for display(i),
+    // The index k in touchPanel(k) is not guaranteed to match a display index.
+    // Use touchPanelForDisplay(i) to get the primary touch panel for display(i),
     // or an invalid handle if either is unavailable.
-    lhal_if::v2::TouchHandle touchForDisplay(size_t i) const noexcept
+    lhal_if::v2::TouchPanelHandle touchPanelForDisplay(size_t i) const noexcept
     {
-        return (i == 0 && display_.valid()) ? touch_handle_ : lhal_if::v2::TouchHandle{};
+        return (i == 0 && display_.valid()) ? touch_handle_ : lhal_if::v2::TouchPanelHandle{};
     }
     SlotState panelState() const noexcept
     {
         return panel_state_;
     }
-    SlotState touchState() const noexcept
+    SlotState touchPanelState() const noexcept
     {
         return touch_state_;
     }
@@ -134,7 +138,7 @@ protected:
     PanelKind panel_kind_ = PanelKind::Unknown;
     lhal_if::v2::DisplayHandle display_{};
     display::BrightnessHandle brightness_{};
-    lhal_if::v2::TouchHandle touch_handle_{};
+    lhal_if::v2::TouchPanelHandle touch_handle_{};
     SlotState panel_state_ = SlotState::NotStarted;
     SlotState touch_state_ = SlotState::NotStarted;
     char last_error_[128]{};

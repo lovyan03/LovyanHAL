@@ -275,7 +275,7 @@ private:
         return self && token && self->touch_handle_.raw().token == token ? self : nullptr;
     }
 
-    static lhal_if_v2_status_t getInfo(void* ctx, uint64_t token, lhal_if_v2_touch_info_t* info) noexcept
+    static lhal_if_v2_status_t getInfo(void* ctx, uint64_t token, lhal_if_v2_touch_panel_info_t* info) noexcept
     {
         auto* self = checked(ctx, token);
         if (!self) return LHAL_IF_V2_CLOSED;
@@ -312,8 +312,8 @@ private:
     static const void* queryExt(void* ctx, uint64_t token, uint32_t id) noexcept
     {
         auto* self = checked(ctx, token);
-        if (!self || id != LHAL_IF_V2_TOUCH_EXT_POWER) return nullptr;
-        static constexpr lhal_if_v2_touch_ext_power_t power{nullptr, sleepTouch};
+        if (!self || id != LHAL_IF_V2_TOUCH_PANEL_EXT_POWER) return nullptr;
+        static constexpr lhal_if_v2_touch_panel_ext_power_t power{nullptr, sleepTouch};
         return self->touch_.handle().extPower() ? &power : nullptr;
     }
 
@@ -340,8 +340,8 @@ private:
             std::snprintf(last_error_, sizeof(last_error_), "Ft6336uTouch.begin err=%d", static_cast<int>(rc));
             return false;
         }
-        static constexpr lhal_if_v2_touch_ops_t ops{getInfo, read, queryExt};
-        touch_handle_ = lhal_if_v2_touch_handle_t{this, &ops, input::nextTouchToken()};
+        static constexpr lhal_if_v2_touch_panel_ops_t ops{getInfo, read, queryExt};
+        touch_handle_ = lhal_if_v2_touch_panel_handle_t{this, &ops, input::nextTouchToken()};
         clearAw9523Int();
         return true;
     }

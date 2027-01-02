@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Portable update and strip-rendering scene using only DisplayHandle,
-// StripSession, and TouchHandle (no Web/Emscripten dependencies).
+// StripSession, and TouchPanelHandle (no Web/Emscripten dependencies).
 // The pixels are RGB565 big endian. For a display with another native format,
 // change packRgb565Be() and the pixel type in renderStrip().
 #ifndef LHAL_EXAMPLE_WEB_DEMO_HPP_
@@ -36,7 +36,7 @@ struct SceneState {
     int32_t touch_x = 0, touch_y = 0;
 };
 
-inline SceneState computeState(uint16_t width, uint16_t height, uint32_t frame, lhal_if::v2::TouchHandle touch) noexcept
+inline SceneState computeState(uint16_t width, uint16_t height, uint32_t frame, lhal_if::v2::TouchPanelHandle touch) noexcept
 {
     SceneState s{};
     const int32_t span = (width > kBoxSize) ? (static_cast<int32_t>(width) - kBoxSize) : 1;
@@ -79,7 +79,7 @@ inline void renderStrip(const lhal::v2::display::StripSession::Strip& strip, con
     }
 }
 
-inline lhal_if_v2_status_t renderFrame(lhal_if::v2::DisplayHandle display, lhal_if::v2::TouchHandle touch,
+inline lhal_if_v2_status_t renderFrame(lhal_if::v2::DisplayHandle display, lhal_if::v2::TouchPanelHandle touch,
                                        uint32_t frame) noexcept
 {
     lhal_if_v2_display_info_t info{};

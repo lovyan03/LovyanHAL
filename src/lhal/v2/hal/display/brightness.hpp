@@ -32,12 +32,18 @@ struct BrightnessOps {
     lhal_if_v2_status_t (*get_level)(void* ctx, uint64_t token, uint16_t* out_level) noexcept = nullptr;
 };
 
-/// Non-owning value handle for the brightness of one display (`0..65535`). It is the same whether a
-/// backlight (GPIO, PWM or power IC) or the panel itself (OLED) makes the light.
+/// Non-owning value handle for wiring a brightness source (`0..65535`) during board and driver
+/// assembly (for example, keeping an independent backlight off across power-up, reset, and failure
+/// cleanup, or injecting it into a display provider). It is the same whether a backlight (GPIO, PWM
+/// or power IC) or the panel itself (OLED) makes the light.
 ///
-/// Not synchronized. `EXT_POWER::set_brightness()` of the display reaches the same output, so make
-/// all calls through either way, and `begin()` / `end()` of the board, from one task or under one
-/// lock. An OLED shares its bus device with drawing: use the drawing task there.
+/// Once a display is initialized, callers should control brightness through
+/// `DisplayHandle::extPower()` (outside any `begin_access()`/`end_access()` scope, from the drawing
+/// task) so OLED and LCD panels share one contract.
+///
+/// Not synchronized. `EXT_POWER::set_brightness()` / `get_brightness()` of the display reach the
+/// same output, so make all calls through either way, and `begin()` / `end()` of the board, from
+/// one task or under one lock. An OLED shares its bus device with drawing: use the drawing task there.
 class BrightnessHandle {
 public:
     constexpr BrightnessHandle() noexcept = default;
@@ -71,6 +77,7 @@ public:
         return setLevel(on ? on_level : 0u);
     }
 
+    /// Returns the initial level or the last requested level whose set succeeded.
     lhal_if_v2_status_t getLevel(uint16_t& out) const noexcept
     {
         if (!valid()) {

@@ -106,25 +106,25 @@ public:
     {
         return devices_ ? devices_->brightnessForDisplay(i) : display::BrightnessHandle{};
     }
-    size_t touchCount() const noexcept
+    size_t touchPanelCount() const noexcept
     {
-        return devices_ ? devices_->touchCount() : 0;
+        return devices_ ? devices_->touchPanelCount() : 0;
     }
-    auto touch(size_t i) const noexcept
+    auto touchPanel(size_t i) const noexcept
     {
-        return devices_ ? devices_->touch(i) : lhal_if::v2::TouchHandle{};
+        return devices_ ? devices_->touchPanel(i) : lhal_if::v2::TouchPanelHandle{};
     }
-    auto touchForDisplay(size_t i) const noexcept
+    auto touchPanelForDisplay(size_t i) const noexcept
     {
-        return devices_ ? devices_->touchForDisplay(i) : lhal_if::v2::TouchHandle{};
+        return devices_ ? devices_->touchPanelForDisplay(i) : lhal_if::v2::TouchPanelHandle{};
     }
     SlotState panelState() const noexcept
     {
         return devices_ ? devices_->panelState() : SlotState::NotStarted;
     }
-    SlotState touchState() const noexcept
+    SlotState touchPanelState() const noexcept
     {
-        return devices_ ? devices_->touchState() : SlotState::NotStarted;
+        return devices_ ? devices_->touchPanelState() : SlotState::NotStarted;
     }
     const char* lastError() const noexcept
     {

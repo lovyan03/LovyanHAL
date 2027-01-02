@@ -34,7 +34,7 @@ protected:
     int resets = 0, wakes = 0, delays = 0;
     lhal_if_v2_touch_point_t p[5]{};
     lhal_if_v2_touch_frame_t f{};
-    lhal_if_v2_touch_info_t info{};
+    lhal_if_v2_touch_panel_info_t info{};
 
     static lhal_if_v2_status_t transfer(void* ctx, uint64_t token, const lhal_if_v2_i2c_target_t* target,
                                         const lhal_if_v2_i2c_msg_t* m, size_t n)
@@ -136,7 +136,7 @@ protected:
     {
         steps.push_back({0x58, {0xd0, 0, 2, 0xab}, {}, status});
     }
-    lhal_if_v2_status_t read(TouchHandle h)
+    lhal_if_v2_status_t read(TouchPanelHandle h)
     {
         return h.read(p, 5, f);
     }
@@ -178,9 +178,9 @@ TEST_F(Drivers, FtEvents)
     auto h = ft.handle();
     ASSERT_EQ(h.getInfo(info), LHAL_IF_V2_OK);
     EXPECT_EQ(info.max_points, 2);
-    EXPECT_NE(info.caps & LHAL_IF_V2_TOUCH_CAP_POWER, 0u);
+    EXPECT_NE(info.caps & LHAL_IF_V2_TOUCH_PANEL_CAP_POWER, 0u);
     // Unmeasured size and pressure are binary: full scale 1, no CAP bit.
-    EXPECT_EQ(info.caps & (LHAL_IF_V2_TOUCH_CAP_SIZE | LHAL_IF_V2_TOUCH_CAP_PRESSURE), 0u);
+    EXPECT_EQ(info.caps & (LHAL_IF_V2_TOUCH_PANEL_CAP_SIZE | LHAL_IF_V2_TOUCH_PANEL_CAP_PRESSURE), 0u);
     EXPECT_EQ(info.max_size, 1);
     EXPECT_EQ(info.max_pressure, 1);
     active = false;
@@ -340,8 +340,8 @@ TEST_F(Drivers, CstRecords)
     auto h = cst.handle();
     ASSERT_EQ(h.getInfo(info), LHAL_IF_V2_OK);
     EXPECT_EQ(info.max_points, 5);
-    EXPECT_EQ(info.caps & LHAL_IF_V2_TOUCH_CAP_POWER, 0u);
-    EXPECT_EQ(info.caps & (LHAL_IF_V2_TOUCH_CAP_SIZE | LHAL_IF_V2_TOUCH_CAP_PRESSURE), 0u);
+    EXPECT_EQ(info.caps & LHAL_IF_V2_TOUCH_PANEL_CAP_POWER, 0u);
+    EXPECT_EQ(info.caps & (LHAL_IF_V2_TOUCH_PANEL_CAP_SIZE | LHAL_IF_V2_TOUCH_PANEL_CAP_PRESSURE), 0u);
     EXPECT_EQ(info.max_size, 1);
     EXPECT_EQ(info.max_pressure, 1);
     EXPECT_EQ(h.extPower(), nullptr);
@@ -571,7 +571,7 @@ TEST_F(Drivers, Chsc6540BeginAndFailures)
     auto old = chsc.handle();
     ASSERT_EQ(old.getInfo(info), LHAL_IF_V2_OK);
     EXPECT_EQ(info.max_points, 2u);
-    EXPECT_EQ(info.caps, LHAL_IF_V2_TOUCH_CAP_MULTI_TOUCH);
+    EXPECT_EQ(info.caps, LHAL_IF_V2_TOUCH_PANEL_CAP_MULTI_TOUCH);
     EXPECT_EQ(info.max_size, 1u);
     EXPECT_EQ(info.max_pressure, 1u);
 
@@ -791,8 +791,8 @@ TEST_F(Drivers, Cst9217InitDecodeAndAck)
     auto h = cst9.handle();
     ASSERT_EQ(h.getInfo(info), LHAL_IF_V2_OK);
     EXPECT_EQ(info.max_points, 2u);
-    EXPECT_NE(info.caps & LHAL_IF_V2_TOUCH_CAP_MULTI_TOUCH, 0u);
-    EXPECT_NE(info.caps & LHAL_IF_V2_TOUCH_CAP_TRACKING_ID, 0u);
+    EXPECT_NE(info.caps & LHAL_IF_V2_TOUCH_PANEL_CAP_MULTI_TOUCH, 0u);
+    EXPECT_NE(info.caps & LHAL_IF_V2_TOUCH_PANEL_CAP_TRACKING_ID, 0u);
 
     // 2 valid points: p0 id=0 (x=0x123=291, y=0x145=325), p1 id=1 (x=0x050=80, y=0x060=96).
     Bytes report(15u, 0u);

@@ -4,7 +4,7 @@ Runs a LovyanHAL v2 display + touch scene in a web browser (WebAssembly) without
 
 ## Structure
 
-- `demo.hpp` — portable update and strip-rendering logic using only `DisplayHandle`, `StripSession`, and `TouchHandle` (no Web/Emscripten headers; reusable on hardware targets).
+- `demo.hpp` — portable update and strip-rendering logic using only `DisplayHandle`, `StripSession`, and `TouchPanelHandle` (no Web/Emscripten headers; reusable on hardware targets).
 - `main.cpp` — WebAssembly host adapter owning the RGB565 (BE) framebuffer, `FramebufferDisplay`, and a single-point `input::TouchDevice` that latches tap (press+release between frames) so the pressed state is delivered for at least one frame.
 - `index.html`, `app.js` — zero-dependency browser page that blits the RGB565 (BE) framebuffer to a `<canvas>` (recreating the typed-array view every frame so `ALLOW_MEMORY_GROWTH` never uses a detached buffer) and maps pointer coordinates across arbitrary non-integer scaling.
 - `check.js` — headless Node.js pixel and coordinate verification script.

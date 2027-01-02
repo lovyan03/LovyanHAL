@@ -200,9 +200,9 @@ typedef struct lhal_if_v2_display_ops_s {
      *   inner end_access() (which still pops its level) returns that same
      *   first error immediately after token validation without side effects
      *   (including empty rectangles, read_rect(), flush(), set_brightness(),
-     *   and nested begin_access()). Errors of get_info() itself are never
-     *   latched (it does not touch the bus). BUSY is not latched; the call returns BUSY
-     *   and the scope remains open for retry.
+     *   get_brightness(), and nested begin_access()). Errors of get_info()
+     *   itself are never latched (it does not touch the bus). BUSY is not
+     *   latched; the call returns BUSY and the scope remains open for retry.
      * - After an error is returned inside a scope, callers must not free or
      *   overwrite pixel buffers passed to draws in that scope until the
      *   outermost end_access() has consumed the scope (*out_consumed = 1) and
@@ -287,10 +287,29 @@ typedef struct lhal_if_v2_display_ext_transform_s {
 #define LHAL_IF_V2_DISPLAY_EXT_POWER 0x44535003u
 
 typedef struct lhal_if_v2_display_ext_power_s {
-    /* Individual entries may be NULL or return LHAL_IF_V2_UNSUPPORTED. */
+    /*
+     * Individual entries may be NULL or return LHAL_IF_V2_UNSUPPORTED.
+     *
+     * LHAL_IF_V2_DISPLAY_CAP_POWER and non-NULL function pointers indicate that
+     * a call may be attempted; actual support is confirmed by the first call's
+     * return value (distinguish LHAL_IF_V2_UNSUPPORTED from I/O errors).
+     *
+     * Call power and brightness entries outside begin_access()/end_access()
+     * scopes and from the drawing task: non-OK, non-BUSY errors inside a scope
+     * (including UNSUPPORTED) latch as the scope's sticky error and halt
+     * subsequent draws, and self-emissive panels share the drawing bus.
+     *
+     * get_brightness returns the initial brightness level or the last
+     * requested level whose set succeeded (0..65535; failed sets do not
+     * overwrite it) and returns LHAL_IF_V2_INVALID_ARGUMENT if out_level is
+     * NULL. Providers that delegate to an injected brightness source do not
+     * cache a separate copy and return LHAL_IF_V2_UNSUPPORTED when the source
+     * cannot read back.
+     */
     lhal_if_v2_status_t (*set_power)(void* ctx, uint64_t token, uint8_t on);
     lhal_if_v2_status_t (*set_sleep)(void* ctx, uint64_t token, uint8_t sleep);
     lhal_if_v2_status_t (*set_brightness)(void* ctx, uint64_t token, uint16_t level); /* 0..65535 */
+    lhal_if_v2_status_t (*get_brightness)(void* ctx, uint64_t token, uint16_t* out_level);
 } lhal_if_v2_display_ext_power_t;
 
 /* --- EXT 4: Palette (for INDEX1/2/4/8 displays / CLUT) --- */

@@ -14,7 +14,7 @@ Do not look for these in this repository; handle them in your application or ano
 
 - **No 2D/3D software renderer, font engine, image decoder, or UI framework.**
   LovyanHAL provides display transport (`DisplayHandle`, `StripSession`, `writeRect(Source)`),
-  hardware 2D blitters (`BlitterHandle`), and touch input (`TouchHandle`). Drawing pixels,
+  hardware 2D blitters (`BlitterHandle`), and touch input (`TouchPanelHandle`). Drawing pixels,
   fonts, and layout belong to your renderer or application.
 - **No application frame loop, networking stack, or filesystem.**
   Wi-Fi, HTTP, SNTP, NVS, and FAT/LittleFS come from the target SDK.
@@ -45,7 +45,7 @@ Look at `examples/v2/` before writing boilerplate from scratch:
 |---|---|
 | Acquire GPIO / I2C / SPI / UART / I2S / PDM | `src/LovyanHAL.hpp`, `examples/v2/HowToUse/` |
 | Auto-detect a supported board (display + touch) | `src/lhal/v2/boards/m5stack/candidates.hpp` (`m5stack::AutoBoard`), `src/lhal/v2/boards/auto_detect.hpp`, `examples/v2/HowToUse/BoardAutoDetect/` |
-| Control the brightness of a display (backlight by GPIO, PWM or PMIC, or an OLED) | `BrightnessHandle` in `src/lhal/v2/hal/display/brightness.hpp`, `brightnessForDisplay()` of a board, `src/lhal/v2/variants/frameworks/espidf/hal/display/esp_ledc_backlight.hpp` |
+| Control the brightness of a display (backlight by GPIO, PWM or PMIC, or an OLED) | `DisplayHandle::extPower()` after display init (outside `begin_access()`/`end_access()`, from the drawing task); `BrightnessHandle` in `src/lhal/v2/hal/display/brightness.hpp` for board/driver wiring and pre-init/failure cleanup |
 | Drive an SPI or `esp_lcd` display | `src/lhal_if/v2/image/display.hpp`, `examples/v2/HowToUse/Display/` |
 | Drive a CO5300 QSPI AMOLED, or a panel that needs aligned windows | `src/lhal/v2/drivers/display/co5300.hpp`, `src/lhal/v2/hal/display/aligned_framebuffer.hpp` |
 | Preview on a PC window with mouse input as touch (SDL3) | `src/lhal/v2/variants/frameworks/posix/hal/display/sdl3_display.hpp` |
@@ -84,7 +84,7 @@ Look at `examples/v2/` before writing boilerplate from scratch:
   `AutoBoard` pins the detected type to the first local `Hal` instance (`UnsupportedBinding`
   covers both external bindings and switching to a different `Hal`; inspect `lastError()`
   for details). `end()` never calls `hal.end()`. Inspect `lastError()` on failure, and even
-  on success check `panelState()`, `touchState()`, and handle `valid()` because display and touch
+  on success check `panelState()`, `touchPanelState()`, and handle `valid()` because display and touch
   initialize independently (see `src/lhal/v2/boards/auto_detect.hpp`).
 - **Share a board's internal I2C bus with ESP-IDF drivers** (camera SCCB, codecs): create it with
   `i2c_new_master_bus()` and `trans_queue_depth = 0`, keep the handle in an `i2c::NativeMasterBus`
@@ -93,9 +93,9 @@ Look at `examples/v2/` before writing boilerplate from scratch:
   close it. Keep it open while the board is in use, and do not let a driver use it from another
   task during HAL calls that access it (probing, `begin()`, touch, backlight, `end()`): after a
   timeout or bus error the HAL resets the bus, which would break the other transfer.
-- **Touch `read()` buffer contract**: `TouchHandle::read()` requires `capacity >= info.max_points`
+- **Touch `read()` buffer contract**: `TouchPanelHandle::read()` requires `capacity >= info.max_points`
   (smaller buffers return `LHAL_IF_V2_BUFFER_OVERFLOW` before I/O). Check `getInfo()` once and
-  use `TouchHandle::read(points, frame)` with `firstTouchContact(points, frame.count)` for
+  use `TouchPanelHandle::read(points, frame)` with `firstTouchContact(points, frame.count)` for
   single-touch apps (see `src/lhal_if/v2/input/touch.hpp`).
 - **ESP32-P4 `esp_lcd` component `REQUIRES`**: in ESP-IDF on ESP32-P4, `CMakeLists.txt`
   automatically adds `esp_lcd` (and PPA/MM helpers when present) to public `REQUIRES`, which

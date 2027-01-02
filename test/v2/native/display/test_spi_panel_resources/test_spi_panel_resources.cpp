@@ -479,11 +479,22 @@ TEST(SpiPanelResources, AttachAndSinglePurposeApisAndBacklightDelegation)
     auto* power = disp.handle().extPower();
     ASSERT_NE(power, nullptr);
     ASSERT_NE(power->set_brightness, nullptr);
+    ASSERT_NE(power->get_brightness, nullptr);
     auto raw = disp.handle().raw;
     ASSERT_EQ(power->set_brightness(raw.ctx, raw.token, 51400u), LHAL_IF_V2_OK);
     uint16_t got_lvl = 0u;
     ASSERT_EQ(bl.handle().getLevel(got_lvl), LHAL_IF_V2_OK);
     EXPECT_EQ(got_lvl, 51400u);
+    uint16_t ext_lvl = 0u;
+    ASSERT_EQ(power->get_brightness(raw.ctx, raw.token, &ext_lvl), LHAL_IF_V2_OK);
+    EXPECT_EQ(ext_lvl, 51400u);
+    // Direct change through BrightnessHandle is reflected immediately by get_brightness().
+    ASSERT_EQ(bl.handle().setLevel(0u), LHAL_IF_V2_OK);
+    ASSERT_EQ(power->get_brightness(raw.ctx, raw.token, &ext_lvl), LHAL_IF_V2_OK);
+    EXPECT_EQ(ext_lvl, 0u);
+    EXPECT_EQ(power->get_brightness(raw.ctx, raw.token, nullptr), LHAL_IF_V2_INVALID_ARGUMENT);
+    EXPECT_FALSE(level(domain.gpio(), kBl));
+    ASSERT_EQ(power->set_brightness(raw.ctx, raw.token, 51400u), LHAL_IF_V2_OK);
     EXPECT_TRUE(level(domain.gpio(), kBl));
 
     disp.end();
@@ -678,18 +689,120 @@ TEST(SpiPanelResources, ActiveLowBacklightAndMutualExclusionAndClosedMapping)
     disp.end();
     ASSERT_EQ(disp.begin(bus, pin_bl_cfg), LHAL_IF_V2_OK);
     EXPECT_FALSE(level(domain.gpio(), kBl));  // on (active-low)
+    {
+        auto* pwr_bl = disp.handle().extPower();
+        ASSERT_NE(pwr_bl, nullptr);
+        auto raw_bl      = disp.handle().raw;
+        uint16_t pin_lvl = 0u;
+        ASSERT_EQ(pwr_bl->get_brightness(raw_bl.ctx, raw_bl.token, &pin_lvl), LHAL_IF_V2_OK);
+        EXPECT_EQ(pin_lvl, 65535u);
+        ASSERT_EQ(pwr_bl->set_brightness(raw_bl.ctx, raw_bl.token, 12345u), LHAL_IF_V2_OK);
+        ASSERT_EQ(pwr_bl->get_brightness(raw_bl.ctx, raw_bl.token, &pin_lvl), LHAL_IF_V2_OK);
+        EXPECT_EQ(pin_lvl, 12345u);
+    }
     disp.end();
     EXPECT_TRUE(level(domain.gpio(), kBl));  // off after end()
+    // Re-attaching after end() resets cached level to 0 (no stale 12345 left behind).
+    ASSERT_EQ(disp.attach(bus, pin_bl_cfg), LHAL_IF_V2_OK);
+    {
+        auto* pwr_bl     = disp.handle().extPower();
+        auto raw_bl      = disp.handle().raw;
+        uint16_t pin_lvl = 0xBEEFu;
+        ASSERT_EQ(pwr_bl->get_brightness(raw_bl.ctx, raw_bl.token, &pin_lvl), LHAL_IF_V2_OK);
+        EXPECT_EQ(pin_lvl, 0u);
+    }
+    disp.end();
 
-    // Ended BrightnessHandle maps CLOSED -> IO_ERROR through EXT_POWER::set_brightness().
+    // No backlight source: get_brightness() returns UNSUPPORTED and latches inside beginAccess().
+    SpiPanelConfig no_bl_cfg = SpiPanelConfig::withDcPin(15, 320u, 240u);
+    no_bl_cfg.setPinCs(5);
+    ASSERT_EQ(disp.attach(bus, no_bl_cfg), LHAL_IF_V2_OK);
+    {
+        auto h_nobl      = disp.handle();
+        auto* pwr_nobl   = h_nobl.extPower();
+        uint16_t out_lvl = 0u;
+        ASSERT_NE(pwr_nobl, nullptr);
+        EXPECT_EQ(pwr_nobl->get_brightness(h_nobl.raw.ctx, h_nobl.raw.token, &out_lvl), LHAL_IF_V2_UNSUPPORTED);
+        ASSERT_EQ(h_nobl.beginAccess(), LHAL_IF_V2_OK);
+        EXPECT_EQ(pwr_nobl->get_brightness(h_nobl.raw.ctx, h_nobl.raw.token, &out_lvl), LHAL_IF_V2_UNSUPPORTED);
+        // Existing sticky error takes precedence over nullptr argument validation.
+        EXPECT_EQ(pwr_nobl->get_brightness(h_nobl.raw.ctx, h_nobl.raw.token, nullptr), LHAL_IF_V2_UNSUPPORTED);
+        EXPECT_EQ(h_nobl.flush(), LHAL_IF_V2_UNSUPPORTED);
+        EXPECT_EQ(h_nobl.endAccess(), LHAL_IF_V2_UNSUPPORTED);
+    }
+    disp.end();
+
+    // With an injected source, a prior sticky error skips get_level() and leaves out_level untouched.
+    {
+        struct CountingBl {
+            uint16_t level = 4242u;
+            int get_calls  = 0;
+        } cnt_bl;
+        static constexpr v2::display::BrightnessOps kCountingOps{
+            [](void* ctx, uint64_t, uint16_t lvl) noexcept -> lhal_if_v2_status_t {
+                static_cast<CountingBl*>(ctx)->level = lvl;
+                return LHAL_IF_V2_OK;
+            },
+            [](void* ctx, uint64_t, uint16_t* out) noexcept -> lhal_if_v2_status_t {
+                auto* b = static_cast<CountingBl*>(ctx);
+                ++b->get_calls;
+                *out = b->level;
+                return LHAL_IF_V2_OK;
+            },
+        };
+        SpiPanelConfig cnt_cfg = SpiPanelConfig::withDcPin(15, 320u, 240u);
+        cnt_cfg.setPinCs(5).setBrightness({&cnt_bl, &kCountingOps, 1u});
+        ASSERT_EQ(disp.attach(bus, cnt_cfg), LHAL_IF_V2_OK);
+        auto h_cnt = disp.handle();
+        ASSERT_EQ(h_cnt.beginAccess(), LHAL_IF_V2_OK);
+        // Latch INVALID_ARGUMENT inside scope via NULL out_level, then verify get_level is not invoked.
+        EXPECT_EQ(h_cnt.extPower()->get_brightness(h_cnt.raw.ctx, h_cnt.raw.token, nullptr),
+                  LHAL_IF_V2_INVALID_ARGUMENT);
+        uint16_t out_lvl = 0xBEEFu;
+        EXPECT_EQ(h_cnt.extPower()->get_brightness(h_cnt.raw.ctx, h_cnt.raw.token, &out_lvl),
+                  LHAL_IF_V2_INVALID_ARGUMENT);
+        EXPECT_EQ(cnt_bl.get_calls, 0);
+        EXPECT_EQ(out_lvl, 0xBEEFu);
+        EXPECT_EQ(h_cnt.endAccess(), LHAL_IF_V2_INVALID_ARGUMENT);
+        disp.end();
+    }
+
+    // BrightnessHandle without get_level returns UNSUPPORTED (no duplicate caching).
+    struct WriteOnlyBl {
+        uint16_t level = 0u;
+    } wo_bl;
+    static constexpr v2::display::BrightnessOps kWriteOnlyOps{
+        [](void* ctx, uint64_t, uint16_t lvl) noexcept -> lhal_if_v2_status_t {
+            static_cast<WriteOnlyBl*>(ctx)->level = lvl;
+            return LHAL_IF_V2_OK;
+        },
+        nullptr,
+    };
+    SpiPanelConfig wo_bl_cfg = SpiPanelConfig::withDcPin(15, 320u, 240u);
+    wo_bl_cfg.setPinCs(5).setBrightness({&wo_bl, &kWriteOnlyOps, 1u});
+    ASSERT_EQ(disp.attach(bus, wo_bl_cfg), LHAL_IF_V2_OK);
+    {
+        auto* pwr_wo     = disp.handle().extPower();
+        auto raw_wo      = disp.handle().raw;
+        uint16_t out_lvl = 0xBEEFu;
+        ASSERT_EQ(pwr_wo->set_brightness(raw_wo.ctx, raw_wo.token, 30000u), LHAL_IF_V2_OK);
+        EXPECT_EQ(wo_bl.level, 30000u);
+        EXPECT_EQ(pwr_wo->get_brightness(raw_wo.ctx, raw_wo.token, &out_lvl), LHAL_IF_V2_UNSUPPORTED);
+        EXPECT_EQ(out_lvl, 0xBEEFu);
+    }
+    disp.end();
+
+    // Ended BrightnessHandle maps CLOSED -> IO_ERROR through EXT_POWER::set_brightness() / get_brightness().
     SpiPanelConfig ext_bl_cfg = SpiPanelConfig::withDcPin(15, 320u, 240u);
     ext_bl_cfg.setPinCs(5).setBrightness(h);
     ASSERT_EQ(disp.attach(bus, ext_bl_cfg), LHAL_IF_V2_OK);
     bl.end();
     auto* power = disp.handle().extPower();
     ASSERT_NE(power, nullptr);
-    auto raw = disp.handle().raw;
+    auto raw         = disp.handle().raw;
+    uint16_t out_lvl = 0u;
     EXPECT_EQ(power->set_brightness(raw.ctx, raw.token, 1000u), LHAL_IF_V2_IO_ERROR);
+    EXPECT_EQ(power->get_brightness(raw.ctx, raw.token, &out_lvl), LHAL_IF_V2_IO_ERROR);
 
     disp.end();
     wire->records.clear();
@@ -804,6 +917,7 @@ TEST(Co5300AndAlignedFb, FramingAlignmentAndBacklight)
     };
     struct QspiBus final : v2::spi::IBus {
         std::vector<QspiRec> recs;
+        bool fail_next = false;
         v2::bus::CloseOutcome closeBackend() override
         {
             return v2::bus::CloseOutcome::success();
@@ -824,6 +938,10 @@ TEST(Co5300AndAlignedFb, FramingAlignmentAndBacklight)
                                            const v2::spi::TransferDesc& desc, v2::data::Source* src, size_t tx_len,
                                            v2::data::Sink*, size_t) override
         {
+            if (fail_next) {
+                fail_next = false;
+                return v2::make_unexpected(v2::error::error_t::IO_ERROR);
+            }
             QspiRec r{};
             r.cmd_bytes  = desc.command_bytes;
             r.cmd        = desc.command;
@@ -890,7 +1008,14 @@ TEST(Co5300AndAlignedFb, FramingAlignmentAndBacklight)
     EXPECT_EQ(panel.handle().fillRect({1u, 0u, 4u, 4u}, 0xFFFFu), LHAL_IF_V2_INVALID_ARGUMENT);
     EXPECT_EQ(panel.handle().fillRect({0u, 0u, 3u, 4u}, 0xFFFFu), LHAL_IF_V2_INVALID_ARGUMENT);
 
-    // BrightnessHandle emits 0x51 with scaled byte.
+    // BrightnessHandle emits 0x51 with scaled byte. Initial brightness set by begin() (~0xA0 / 255).
+    {
+        uint16_t init_lvl = 0xBEEFu;
+        ASSERT_EQ(
+            panel.handle().extPower()->get_brightness(panel.handle().raw.ctx, panel.handle().raw.token, &init_lvl),
+            LHAL_IF_V2_OK);
+        EXPECT_EQ(init_lvl, 41120u);
+    }
     auto bl = panel.brightnessHandle();
     ASSERT_TRUE(bl.valid());
     wire->recs.clear();
@@ -937,11 +1062,57 @@ TEST(Co5300AndAlignedFb, FramingAlignmentAndBacklight)
     // EXT_POWER forwarded through AlignedFramebufferDisplay.
     auto* pwr = afb.handle().extPower();
     ASSERT_NE(pwr, nullptr);
+    ASSERT_NE(pwr->get_brightness, nullptr);
+    uint16_t br_lvl = 0xBEEFu;
+    ASSERT_EQ(pwr->get_brightness(afb.handle().raw.ctx, afb.handle().raw.token, &br_lvl), LHAL_IF_V2_OK);
+    EXPECT_EQ(br_lvl, 41120u);  // Matches level previously set via BrightnessHandle.
+    EXPECT_EQ(pwr->get_brightness(afb.handle().raw.ctx, afb.handle().raw.token, nullptr), LHAL_IF_V2_INVALID_ARGUMENT);
+    wire->recs.clear();
+    EXPECT_EQ(pwr->set_brightness(afb.handle().raw.ctx, afb.handle().raw.token, 40000u), LHAL_IF_V2_OK);
+    ASSERT_EQ(pwr->get_brightness(afb.handle().raw.ctx, afb.handle().raw.token, &br_lvl), LHAL_IF_V2_OK);
+    EXPECT_EQ(br_lvl, 40000u);
+    // Failed set_brightness leaves the last succeeded brightness level intact.
+    wire->fail_next = true;
+    EXPECT_EQ(pwr->set_brightness(afb.handle().raw.ctx, afb.handle().raw.token, 12345u), LHAL_IF_V2_IO_ERROR);
+    ASSERT_EQ(pwr->get_brightness(afb.handle().raw.ctx, afb.handle().raw.token, &br_lvl), LHAL_IF_V2_OK);
+    EXPECT_EQ(br_lvl, 40000u);
     wire->recs.clear();
     EXPECT_EQ(pwr->set_brightness(afb.handle().raw.ctx, afb.handle().raw.token, 0u), LHAL_IF_V2_OK);
     ASSERT_EQ(wire->recs.size(), 1u);
     EXPECT_EQ(wire->recs[0].addr, 0x005100u);
     EXPECT_EQ(wire->recs[0].tx, (std::vector<uint8_t>{0x00u}));
+    ASSERT_EQ(pwr->get_brightness(afb.handle().raw.ctx, afb.handle().raw.token, &br_lvl), LHAL_IF_V2_OK);
+    EXPECT_EQ(br_lvl, 0u);
+    EXPECT_EQ(panel.handle().extPower()->get_brightness(panel.handle().raw.ctx, panel.handle().raw.token, nullptr),
+              LHAL_IF_V2_INVALID_ARGUMENT);
+
+    // AlignedFramebufferDisplay reports UNSUPPORTED when the underlying EXT_POWER omits get_brightness.
+    {
+        static constexpr lhal_if_v2_display_ext_power_t kNoGetPower{nullptr, nullptr, nullptr, nullptr};
+        static const auto kDummyGetInfo = [](void*, uint64_t,
+                                             lhal_if_v2_display_info_t* out) noexcept -> lhal_if_v2_status_t {
+            *out = {8u, 8u, lhal_if_v2_pixel_format_rgb565_be(), LHAL_IF_V2_DISPLAY_CAP_POWER, 1u, 1u};
+            return LHAL_IF_V2_OK;
+        };
+        static const auto kDummyWrite = [](void*, uint64_t, uint16_t, uint16_t, const lhal_if_v2_image_const_view_t*,
+                                           uint32_t) noexcept -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
+        static const auto kDummyFlush = [](void*, uint64_t, const lhal_if_v2_image_rect_t*, uint32_t,
+                                           uint32_t) noexcept -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
+        static const auto kDummyQuery = [](void*, uint64_t, uint32_t id) noexcept -> const void* {
+            return id == LHAL_IF_V2_DISPLAY_EXT_POWER ? &kNoGetPower : nullptr;
+        };
+        static constexpr lhal_if_v2_display_ops_t kDummyOps{
+            kDummyGetInfo, kDummyWrite, nullptr, nullptr, kDummyFlush, kDummyQuery, nullptr, nullptr,
+        };
+        std::vector<uint8_t> dummy_buf(8u * 8u * 2u);
+        v2::display::AlignedFramebufferDisplay dummy_afb;
+        ASSERT_EQ(dummy_afb.begin(lhal_if::v2::DisplayHandle{{nullptr, &kDummyOps, 1u}}, dummy_buf.data(), 16),
+                  LHAL_IF_V2_OK);
+        uint16_t dummy_lvl = 0u;
+        auto dh            = dummy_afb.handle();
+        EXPECT_EQ(dh.extPower()->get_brightness(dh.raw.ctx, dh.raw.token, &dummy_lvl), LHAL_IF_V2_UNSUPPORTED);
+        dummy_afb.end();
+    }
 
     // FLUSH_NO_PRESENT drains target without presenting or clearing dirty rect.
     ASSERT_EQ(afb.handle().fillRect({2u, 2u, 2u, 2u}, 0xFFFFu), LHAL_IF_V2_OK);

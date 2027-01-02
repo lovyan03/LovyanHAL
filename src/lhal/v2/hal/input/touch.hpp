@@ -8,7 +8,7 @@
 namespace lhal::v2::input {
 using lhal_if::v2::isTouchContact;
 using lhal_if::v2::isTouchHover;
-using lhal_if::v2::TouchHandle;
+using lhal_if::v2::TouchPanelHandle;
 
 struct TouchAxisConfig {
     bool swap_xy  = false;
@@ -57,13 +57,14 @@ public:
     // are scale references and must be >= 1, exactly 1 without the matching
     // CAP bit. A zero is rejected, not normalized, so a provider that never
     // declared a scale cannot pass as a binary one.
-    lhal_if_v2_status_t begin(lhal_if_v2_touch_info_t info, TouchAxisConfig axis = {}) noexcept
+    lhal_if_v2_status_t begin(lhal_if_v2_touch_panel_info_t info, TouchAxisConfig axis = {}) noexcept
     {
         if (!info.max_points || info.max_points > MaxPoints || info.min_x > info.max_x || info.min_y > info.max_y)
             return LHAL_IF_V2_INVALID_ARGUMENT;
         if (!info.max_size || !info.max_pressure) return LHAL_IF_V2_INVALID_ARGUMENT;
-        if (!(info.caps & LHAL_IF_V2_TOUCH_CAP_SIZE) && info.max_size != 1) return LHAL_IF_V2_INVALID_ARGUMENT;
-        if (!(info.caps & LHAL_IF_V2_TOUCH_CAP_PRESSURE) && info.max_pressure != 1) return LHAL_IF_V2_INVALID_ARGUMENT;
+        if (!(info.caps & LHAL_IF_V2_TOUCH_PANEL_CAP_SIZE) && info.max_size != 1) return LHAL_IF_V2_INVALID_ARGUMENT;
+        if (!(info.caps & LHAL_IF_V2_TOUCH_PANEL_CAP_PRESSURE) && info.max_pressure != 1)
+            return LHAL_IF_V2_INVALID_ARGUMENT;
         if (axis.swap_xy) {
             std::swap(info.min_x, info.min_y);
             std::swap(info.max_x, info.max_y);
@@ -82,10 +83,10 @@ public:
     }
     // Reacquire after each begin(). Earlier handles, including those obtained
     // before begin() or after end(), never become live again.
-    TouchHandle handle() noexcept
+    TouchPanelHandle handle() noexcept
     {
-        static constexpr lhal_if_v2_touch_ops_t ops{getInfo, read, queryExt};
-        return lhal_if_v2_touch_handle_t{static_cast<Derived*>(this), &ops, _token};
+        static constexpr lhal_if_v2_touch_panel_ops_t ops{getInfo, read, queryExt};
+        return lhal_if_v2_touch_panel_handle_t{static_cast<Derived*>(this), &ops, _token};
     }
     bool accepts(uint64_t token) const noexcept
     {
@@ -121,7 +122,7 @@ protected:
     }
 
 private:
-    static lhal_if_v2_status_t getInfo(void* ctx, uint64_t token, lhal_if_v2_touch_info_t* out) noexcept
+    static lhal_if_v2_status_t getInfo(void* ctx, uint64_t token, lhal_if_v2_touch_panel_info_t* out) noexcept
     {
         auto* self        = static_cast<Derived*>(ctx);
         TouchDevice* base = self;
@@ -187,7 +188,7 @@ private:
     uint64_t _token     = 0;
     bool _pending_empty = false;
     TouchAxisConfig _axis{};
-    lhal_if_v2_touch_info_t _info{};
+    lhal_if_v2_touch_panel_info_t _info{};
     lhal_if_v2_touch_frame_t _frame{};
     lhal_if_v2_touch_point_t _snapshot[MaxPoints]{};
 };

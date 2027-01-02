@@ -574,6 +574,15 @@ private:
         return self->setSleep(sleep != 0u);
     }
 
+    static lhal_if_v2_status_t opGetBrightness(void* ctx, uint64_t token, uint16_t* out_level) noexcept
+    {
+        auto* self = static_cast<Co5300QspiDisplay*>(ctx);
+        if (self == nullptr || !self->checkToken(token)) return LHAL_IF_V2_CLOSED;
+        if (out_level == nullptr) return LHAL_IF_V2_INVALID_ARGUMENT;
+        *out_level = self->_brightness;
+        return LHAL_IF_V2_OK;
+    }
+
     static const void* opQueryExt(void* ctx, uint64_t token, uint32_t ext_id) noexcept
     {
         auto* self = static_cast<Co5300QspiDisplay*>(ctx);
@@ -602,6 +611,7 @@ private:
         nullptr,
         opSetSleep,
         opSetBrightness,
+        opGetBrightness,
     };
 
     static constexpr lhal_if_v2_display_ops_t kOps = {

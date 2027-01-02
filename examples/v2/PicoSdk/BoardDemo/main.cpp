@@ -104,10 +104,10 @@ int main()
         }
         prev_btns = btns;
 #else
-        if (board.touchCount() > 0u) {
+        if (board.touchPanelCount() > 0u) {
             lhal_if_v2_touch_point_t pt{};
             lhal_if_v2_touch_frame_t frame{};
-            if (board.touch(0u).read(&pt, 1u, frame) == LHAL_IF_V2_OK) {
+            if (board.touchPanel(0u).read(&pt, 1u, frame) == LHAL_IF_V2_OK) {
                 const bool touched = (frame.count > 0u);
                 if (touched && !prev_touched) {
                     color_idx = (color_idx + 1u) % (sizeof(kPaletteBe) / sizeof(kPaletteBe[0]));

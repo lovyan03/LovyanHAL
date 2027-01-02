@@ -302,10 +302,13 @@ TEST(EspLcdDisplayTest, BrightnessHandleBehindExtPower)
     // Without an output the call is unsupported.
     ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
     DisplayHandle h = disp.handle();
+    uint16_t level  = 0xBEEFu;
     EXPECT_EQ(h.extPower()->set_brightness(h.raw.ctx, h.raw.token, 1u), LHAL_IF_V2_UNSUPPORTED);
+    EXPECT_EQ(h.extPower()->get_brightness(h.raw.ctx, h.raw.token, &level), LHAL_IF_V2_UNSUPPORTED);
+    EXPECT_EQ(h.extPower()->get_brightness(h.raw.ctx, h.raw.token, nullptr), LHAL_IF_V2_INVALID_ARGUMENT);
     disp.end();
 
-    cfg.setBrightness({&out, &ops, 7u});
+    // Callback-only brightness does not cache a separate value for get_brightness().
     cfg.user_ctx          = &out;
     cfg.set_brightness_cb = [](void* c, uint16_t) -> lhal_if_v2_status_t {
         ++static_cast<Provider*>(c)->cb_calls;
@@ -313,10 +316,21 @@ TEST(EspLcdDisplayTest, BrightnessHandleBehindExtPower)
     };
     ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
     h = disp.handle();
+    EXPECT_EQ(h.extPower()->set_brightness(h.raw.ctx, h.raw.token, 22222u), LHAL_IF_V2_OK);
+    EXPECT_EQ(out.cb_calls, 1);
+    EXPECT_EQ(h.extPower()->get_brightness(h.raw.ctx, h.raw.token, &level), LHAL_IF_V2_UNSUPPORTED);
+    disp.end();
+    out.cb_calls = 0;
+
+    // BrightnessHandle without get_level returns UNSUPPORTED.
+    cfg.setBrightness({&out, &ops, 7u});
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    h = disp.handle();
     EXPECT_EQ(out.level, 1234u);  // begin() leaves the level alone.
     EXPECT_EQ(h.extPower()->set_brightness(h.raw.ctx, h.raw.token, 51400u), LHAL_IF_V2_OK);
     EXPECT_EQ(out.level, 51400u);
     EXPECT_EQ(out.cb_calls, 0);
+    EXPECT_EQ(h.extPower()->get_brightness(h.raw.ctx, h.raw.token, &level), LHAL_IF_V2_UNSUPPORTED);
 
     // A closed output is an I/O error, not a closed display.
     out.token = 8u;
@@ -325,6 +339,27 @@ TEST(EspLcdDisplayTest, BrightnessHandleBehindExtPower)
     disp.end();
     EXPECT_EQ(h.extPower(), nullptr);
     EXPECT_EQ(out.level, 51400u);
+
+    // With get_level implemented, get_brightness delegates directly to the source.
+    static constexpr lhal::v2::display::BrightnessOps ops_rw{
+        ops.set_level, [](void* c, uint64_t token, uint16_t* out_level) noexcept -> lhal_if_v2_status_t {
+            auto* p = static_cast<Provider*>(c);
+            if (p->token != token) return LHAL_IF_V2_CLOSED;
+            *out_level = p->level;
+            return LHAL_IF_V2_OK;
+        }};
+    cfg.setBrightness({&out, &ops_rw, 7u});
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    h     = disp.handle();
+    level = 0u;
+    ASSERT_EQ(h.extPower()->get_brightness(h.raw.ctx, h.raw.token, &level), LHAL_IF_V2_OK);
+    EXPECT_EQ(level, 51400u);
+    out.level = 0u;  // Direct change on source is reflected immediately.
+    ASSERT_EQ(h.extPower()->get_brightness(h.raw.ctx, h.raw.token, &level), LHAL_IF_V2_OK);
+    EXPECT_EQ(level, 0u);
+    out.token = 9u;
+    EXPECT_EQ(h.extPower()->get_brightness(h.raw.ctx, h.raw.token, &level), LHAL_IF_V2_IO_ERROR);
+    disp.end();
 }
 
 TEST(EspLcdDisplayTest, DirectFbModeForRgbDpiPanels)

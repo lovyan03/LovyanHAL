@@ -31,7 +31,7 @@ constexpr uint16_t kMaxTouchPoints = 5u;
 
 lhal::v2::boards::m5stack::AutoBoard g_board;
 lhal::v2::display::DisplayHandle g_display{};
-lhal::v2::input::TouchHandle g_touch{};
+lhal::v2::input::TouchPanelHandle g_touch{};
 
 inline uint16_t rgb565ForFormat(lhal_if_v2_pixel_format_t fmt, uint8_t r8, uint8_t g8, uint8_t b8)
 {
@@ -71,12 +71,12 @@ void setup()
     }
 
     LHAL_LOGI("app", "Detected board: %s (displays=%u, touches=%u)", g_board.name(),
-              static_cast<unsigned>(g_board.displayCount()), static_cast<unsigned>(g_board.touchCount()));
+              static_cast<unsigned>(g_board.displayCount()), static_cast<unsigned>(g_board.touchPanelCount()));
 
     g_display = g_board.display(0);
-    g_touch   = g_board.touchForDisplay(0);
+    g_touch   = g_board.touchPanelForDisplay(0);
     if (g_touch.valid()) {
-        lhal_if_v2_touch_info_t tinfo{};
+        lhal_if_v2_touch_panel_info_t tinfo{};
         const auto trc = g_touch.getInfo(tinfo);
         if (trc != LHAL_IF_V2_OK) {
             LHAL_LOGW("app", "Touch disabled (getInfo err=%d)", static_cast<int>(trc));

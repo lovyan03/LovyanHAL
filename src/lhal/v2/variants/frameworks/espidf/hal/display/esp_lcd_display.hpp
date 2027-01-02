@@ -1581,6 +1581,23 @@ private:
         return self->_cfg.set_brightness_cb(self->_cfg.user_ctx, level);
     }
 
+    static lhal_if_v2_status_t extGetBrightness(void* ctx, uint64_t token, uint16_t* out_level) noexcept
+    {
+        auto* self = static_cast<EspLcdDisplay*>(ctx);
+        if (self == nullptr || !self->checkToken(token)) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (out_level == nullptr) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        if (self->_cfg.brightness.valid()) {
+            const lhal_if_v2_status_t st = self->_cfg.brightness.getLevel(*out_level);
+            // Do not report provider closure as display-handle closure.
+            return st == LHAL_IF_V2_CLOSED ? LHAL_IF_V2_IO_ERROR : st;
+        }
+        return LHAL_IF_V2_UNSUPPORTED;
+    }
+
     static constexpr lhal_if_v2_display_ops_t kOps = {
         &EspLcdDisplay::opGetInfo,
         &EspLcdDisplay::opWriteRect,
@@ -1606,6 +1623,7 @@ private:
         &EspLcdDisplay::extSetPower,
         &EspLcdDisplay::extSetSleep,
         &EspLcdDisplay::extSetBrightness,
+        &EspLcdDisplay::extGetBrightness,
     };
 
     static constexpr lhal_if_v2_display_ext_source_t kExtSource = {

@@ -171,13 +171,13 @@ public:
         return lhal_if::v2::DisplayHandle{lhal_if_v2_display_handle_t{this, &kOps, _token}};
     }
 
-    /// Borrowed touch/pointer handle fed by mouse events processed in pollEvents() / handleEvent().
-    lhal_if::v2::TouchHandle touchHandle() noexcept
+    /// Borrowed touch panel handle fed by mouse events processed in pollEvents() / handleEvent().
+    lhal_if::v2::TouchPanelHandle touchPanelHandle() noexcept
     {
         if (_touch_token == 0u) {
-            return lhal_if::v2::TouchHandle{};
+            return lhal_if::v2::TouchPanelHandle{};
         }
-        return lhal_if::v2::TouchHandle{lhal_if_v2_touch_handle_t{this, &kTouchOps, _touch_token}};
+        return lhal_if::v2::TouchPanelHandle{lhal_if_v2_touch_panel_handle_t{this, &kTouchOps, _touch_token}};
     }
 
     uint32_t windowId() const noexcept
@@ -735,6 +735,19 @@ private:
         return LHAL_IF_V2_OK;
     }
 
+    static lhal_if_v2_status_t extGetBrightness(void* ctx, uint64_t token, uint16_t* out_level) noexcept
+    {
+        auto* self = static_cast<Sdl3Display*>(ctx);
+        if (self == nullptr || !self->checkToken(token)) {
+            return LHAL_IF_V2_CLOSED;
+        }
+        if (out_level == nullptr) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
+        *out_level = self->_brightness;
+        return LHAL_IF_V2_OK;
+    }
+
     static lhal_if_v2_status_t extSetPalette(void* ctx, uint64_t token, uint16_t start_index,
                                              const lhal_if_v2_palette_view_t* palette) noexcept
     {
@@ -757,7 +770,7 @@ private:
         return h.extPalette()->get_palette(h.raw.ctx, h.raw.token, start_index, out_palette);
     }
 
-    static lhal_if_v2_status_t touchGetInfo(void* ctx, uint64_t token, lhal_if_v2_touch_info_t* out_info) noexcept
+    static lhal_if_v2_status_t touchGetInfo(void* ctx, uint64_t token, lhal_if_v2_touch_panel_info_t* out_info) noexcept
     {
         auto* self = static_cast<Sdl3Display*>(ctx);
         if (self == nullptr || !self->checkTouchToken(token)) {
@@ -766,12 +779,13 @@ private:
         if (out_info == nullptr) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
-        *out_info = lhal_if_v2_touch_info_t{
+        *out_info = lhal_if_v2_touch_panel_info_t{
             0,
             static_cast<int32_t>(self->_cfg.width) - 1,
             0,
             static_cast<int32_t>(self->_cfg.height) - 1,
-            LHAL_IF_V2_TOUCH_CAP_TRACKING_ID | LHAL_IF_V2_TOUCH_CAP_HOVER | LHAL_IF_V2_TOUCH_CAP_RELEASE_POINT,
+            LHAL_IF_V2_TOUCH_PANEL_CAP_TRACKING_ID | LHAL_IF_V2_TOUCH_PANEL_CAP_HOVER |
+                LHAL_IF_V2_TOUCH_PANEL_CAP_RELEASE_POINT,
             1u,
             1u,
             1u,
@@ -830,6 +844,7 @@ private:
         &Sdl3Display::extSetPower,
         &Sdl3Display::extSetSleep,
         &Sdl3Display::extSetBrightness,
+        &Sdl3Display::extGetBrightness,
     };
 
     static constexpr lhal_if_v2_display_ext_palette_t kExtPalette = {
@@ -837,7 +852,7 @@ private:
         &Sdl3Display::extGetPalette,
     };
 
-    static constexpr lhal_if_v2_touch_ops_t kTouchOps = {
+    static constexpr lhal_if_v2_touch_panel_ops_t kTouchOps = {
         &Sdl3Display::touchGetInfo,
         &Sdl3Display::touchRead,
         &Sdl3Display::touchQueryExt,
