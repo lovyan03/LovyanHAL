@@ -211,6 +211,16 @@ inline uint32_t freqToClockDiv(uint32_t hz)
            (static_cast<uint32_t>(best_n - 1) << SPI_CLKCNT_L_S);
 }
 
+template <typename StateT>
+inline uint32_t cachedFreqToClockDiv(StateT* st, uint32_t hz)
+{
+    if (st->cached_clk_freq != hz || st->cached_clk_freq == 0u) {
+        st->cached_clk_div  = freqToClockDiv(hz);
+        st->cached_clk_freq = hz;
+    }
+    return st->cached_clk_div;
+}
+
 #if LHAL_DETAIL_ESP32_SPI_DUAL_CORE
 inline bool isCallerPinnedToCore(int want_core)
 {
@@ -321,6 +331,9 @@ struct Bus_esp32::RegState {
     detail_esp32_spi::FastRingState ring{};
     detail_esp32_spi::SavedSdkRegs saved{};
     detail_esp32_spi::FastStats stats{};
+
+    uint32_t cached_clk_freq = 0u;
+    uint32_t cached_clk_div  = 0u;
 
     data::Source* tx_src = nullptr;
     size_t tx_remaining  = 0;

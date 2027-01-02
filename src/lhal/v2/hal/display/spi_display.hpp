@@ -1702,25 +1702,25 @@ private:
     spi::BusHandle _bus{};
     spi::MasterAccessConfig _access_cfg{};
     std::optional<spi::MasterAccessor> _dev{};
-    SpiPanelConfig _cfg = SpiPanelConfig::withDcBit(0u, 0u);
-    uint8_t _caset_buf[4]{};
-    uint8_t _raset_buf[4]{};
-    bool _window_valid     = false;
+    SpiPanelConfig _cfg    = SpiPanelConfig::withDcBit(0u, 0u);
+    uint64_t _token        = 0u;
     gpio::GPIOGroup* _gpio = nullptr;
     std::shared_ptr<void> _resources_lifetime;  // the bus domain's resources, while held
     gpio::Pin _rst_pin{};
     gpio::Pin _bl_pin{};
+    uint32_t _transform    = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+    uint32_t _access_depth = 0u;
+    void* _stage           = nullptr;
+    size_t _stage_capacity = 0;
+    void* _deferred_stage  = nullptr;
+    std::optional<BorrowedDmaSource> _async_src{};
+    uint8_t _caset_buf[4]{};
+    uint8_t _raset_buf[4]{};
+    bool _window_valid                       = false;
     bool _has_rst                            = false;
     bool _has_bl                             = false;
     bool _use_stream_fill                    = false;
-    uint64_t _token                          = 0u;
-    uint32_t _transform                      = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
-    uint32_t _access_depth                   = 0u;
     lhal_if_v2_status_t _access_sticky_error = LHAL_IF_V2_OK;
-    void* _stage                             = nullptr;
-    size_t _stage_capacity                   = 0;
-    void* _deferred_stage                    = nullptr;
-    std::optional<BorrowedDmaSource> _async_src{};
 };
 
 }  // namespace lhal::v2::display

@@ -57,24 +57,14 @@ struct SpiPanelConfig {
         return SpiPanelConfig(-1, spi::DcMode::Bit, width_, height_);
     }
 
-    types::gpio_number_t pin_cs = -1;   ///< Chip select GPIO (-1 if tied low / external)
-    types::gpio_number_t pin_dc;        ///< Data/Command GPIO (required when `dc_mode == spi::DcMode::Pin`; -1 for Bit)
-    spi::DcMode dc_mode;                ///< D/C signaling mode (`Pin` for 4-wire, `Bit` for 9-bit 3-wire)
-    types::gpio_number_t pin_rst = -1;  ///< Hardware reset GPIO (-1 if unused)
-    types::gpio_number_t pin_bl  = -1;  ///< Backlight enable GPIO (-1 if unused)
+    /// Optional independent brightness output wired through EXT_POWER::set_brightness().
+    /// Mutually exclusive with `pin_bl >= 0` (setting both returns INVALID_ARGUMENT).
+    /// When used, `begin()` does not turn it on and `end()` does not turn it
+    /// off; callers control power-on/off timing directly or via EXT_POWER::set_brightness().
+    BrightnessHandle brightness{};
 
-    uint32_t freq_hz = 40000000u;  ///< SPI clock frequency in Hz
-    uint8_t spi_mode = 0u;         ///< SPI mode (0..3)
-
-    uint16_t width;                                                                 ///< Physical panel width in pixels
-    uint16_t height;                                                                ///< Physical panel height in pixels
-    uint16_t offset_x                       = 0u;                                   ///< Panel GRAM column offset
-    uint16_t offset_y                       = 0u;                                   ///< Panel GRAM row offset
+    uint32_t freq_hz                        = 40000000u;                            ///< SPI clock frequency in Hz
     lhal_if_v2_pixel_format_t native_format = lhal_if_v2_pixel_format_rgb565_be();  ///< RGB565 BE red is raw 0x00F8.
-
-    bool bgr_order      = false;  ///< True for BGR subpixel order (MADCTL bit 3)
-    bool invert_color   = false;  ///< True to issue INVON (0x21) instead of INVOFF (0x20)
-    bool bl_active_high = true;   ///< True if backlight turns on with logic HIGH
 
     /// Optional custom initialization command table (NULL uses default MIPI DCS
     /// sequence: SWRESET -> SLPOUT -> COLMOD -> MADCTL -> INV -> DISPON).
@@ -102,11 +92,21 @@ struct SpiPanelConfig {
     /// INVALID_ARGUMENT for RST / BL without a group.
     lhal::v2::gpio::GPIOGroup* gpio = nullptr;
 
-    /// Optional independent brightness output wired through EXT_POWER::set_brightness().
-    /// Mutually exclusive with `pin_bl >= 0` (setting both returns INVALID_ARGUMENT).
-    /// When used, `begin()` does not turn it on and `end()` does not turn it
-    /// off; callers control power-on/off timing directly or via EXT_POWER::set_brightness().
-    BrightnessHandle brightness{};
+    types::gpio_number_t pin_cs = -1;   ///< Chip select GPIO (-1 if tied low / external)
+    types::gpio_number_t pin_dc;        ///< Data/Command GPIO (required when `dc_mode == spi::DcMode::Pin`; -1 for Bit)
+    types::gpio_number_t pin_rst = -1;  ///< Hardware reset GPIO (-1 if unused)
+    types::gpio_number_t pin_bl  = -1;  ///< Backlight enable GPIO (-1 if unused)
+
+    uint16_t width;          ///< Physical panel width in pixels
+    uint16_t height;         ///< Physical panel height in pixels
+    uint16_t offset_x = 0u;  ///< Panel GRAM column offset
+    uint16_t offset_y = 0u;  ///< Panel GRAM row offset
+
+    spi::DcMode dc_mode;          ///< D/C signaling mode (`Pin` for 4-wire, `Bit` for 9-bit 3-wire)
+    uint8_t spi_mode    = 0u;     ///< SPI mode (0..3)
+    bool bgr_order      = false;  ///< True for BGR subpixel order (MADCTL bit 3)
+    bool invert_color   = false;  ///< True to issue INVON (0x21) instead of INVOFF (0x20)
+    bool bl_active_high = true;   ///< True if backlight turns on with logic HIGH
 
     /// Hint for async-capable backends (e.g. ESP-IDF esp_lcd SPI transaction queue depth).
     uint8_t trans_queue_depth = 10u;
@@ -331,7 +331,7 @@ struct SpiPanelConfig {
 
 private:
     SpiPanelConfig(types::gpio_number_t pin_dc_, spi::DcMode dc_mode_, uint16_t width_, uint16_t height_) noexcept
-        : pin_dc(pin_dc_), dc_mode(dc_mode_), width(width_), height(height_)
+        : pin_dc(pin_dc_), width(width_), height(height_), dc_mode(dc_mode_)
     {
     }
 };

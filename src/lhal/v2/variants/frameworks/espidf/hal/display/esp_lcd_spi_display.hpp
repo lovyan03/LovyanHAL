@@ -467,25 +467,25 @@ private:
         return LHAL_IF_V2_OK;
     }
 
-    Mode _mode = Mode::None;
     EspLcdDisplay _esp_disp{};
     lhal::v2::display::PortableSpiDisplay _portable{};
+    bus::BusHandleToken _wire_token{};
     esp_lcd_panel_io_handle_t _io_handle = nullptr;
     esp_lcd_panel_handle_t _panel_handle = nullptr;
     SemaphoreHandle_t _done_sem          = nullptr;
     gpio::Pin _bl_pin{};
-    bool _has_bl         = false;
-    bool _bl_active_high = true;
-    bus::BusHandleToken _wire_token{};
-    bool _wire_retained           = false;
     memory::Allocator* _allocator = nullptr;
     size_t _max_face_bytes        = 0u;
-    uint16_t _offset_x            = 0u;
-    uint16_t _offset_y            = 0u;
-    uint8_t _pixel_bytes          = 0u;
-    types::gpio_number_t _pin_cs  = -1;
-    types::gpio_number_t _pin_dc  = -1;
     std::shared_ptr<void> _resources_lifetime;  // the bus domain's resources, while held
+    uint16_t _offset_x           = 0u;
+    uint16_t _offset_y           = 0u;
+    types::gpio_number_t _pin_cs = -1;
+    types::gpio_number_t _pin_dc = -1;
+    Mode _mode                   = Mode::None;
+    bool _has_bl                 = false;
+    bool _bl_active_high         = true;
+    bool _wire_retained          = false;
+    uint8_t _pixel_bytes         = 0u;
 };
 
 }  // namespace lhal::v2::variants::frameworks::espidf::display
